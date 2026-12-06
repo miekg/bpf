@@ -6,7 +6,8 @@ Write the kernel side of an eBPF program in ordinary Go. `go2bpf` compiles it st
 There is no C, no LLVM, nor clang.
 
 Disclaimer: this was Claude generated, and I'm trying to work out how useful it is and what can be removed and
-or added. See generated README-dev.md for more information.
+or added. See generated README-dev.md for more information. I tried doing this myself last year, and even
+though I know a few things, writing a compiler and outputting an ELF object was beyond my ability.
 
 Example in `examples/execsnoop`:
 
