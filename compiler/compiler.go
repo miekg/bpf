@@ -12,6 +12,8 @@ import (
 	"go/build/constraint"
 	"go/token"
 	"go/types"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -33,14 +35,24 @@ const Tag = "bpf"
 // Map describes a package-level map or channel variable.
 type Map struct {
 	Name       string       // Go variable name
-	Type       ebpf.MapType // Hash, LRUHash or RingBuf
+	Type       ebpf.MapType // Hash, LRUHash, PerCPUHash, LRUCPUHash or RingBuf
 	Key        types.Type   // nil for channels
 	Value      types.Type   // element type (pointer removed for map[K]*V)
 	ValuePtr   bool         // declared as map[K]*V
+	PerCPU     bool         // //bpf:percpu: one value per CPU
 	KeySize    uint32
 	ValueSize  uint32
 	MaxEntries uint32
 	Pos        token.Pos
+}
+
+// attachTo is the kernel function or tracepoint a BTF-typed program is
+// checked against when it is loaded.
+func (p *Program) attachTo() string {
+	if p.Type == ebpf.Tracing {
+		return p.Attach
+	}
+	return ""
 }
 
 // DataMap is the name of the array map that holds the package-level
@@ -60,14 +72,24 @@ type Global struct {
 // Program is one compiled entry point.
 type Program struct {
 	Name   string
-	Kind   string // xdp, tracepoint, raw_tracepoint, kprobe, kretprobe
-	Attach string // tracepoint "group/name", raw tracepoint name or kprobe symbol
+	Kind   string // xdp, tracepoint, raw_tracepoint, tp_btf, kprobe, kretprobe, fentry, fexit
+	Attach string // tracepoint "group/name", tracepoint name or kernel function
 	Type   ebpf.ProgramType
-	Insns  asm.Instructions
+
+	// AttachType is set for fentry, fexit and tp_btf programs, which the
+	// kernel type-checks against the function or tracepoint in Attach.
+	AttachType ebpf.AttachType
+	Insns      asm.Instructions
 
 	// Relos lists the instructions that add a kernel struct field offset,
 	// to be filled in from the running kernel's BTF when loading.
 	Relos []rt.Relo
+
+	// Lines maps instructions back to source lines and Funcs names the
+	// functions in the instruction stream. Both are handed to the kernel,
+	// which quotes the source line in verifier errors.
+	Lines []rt.Line
+	Funcs []rt.Func
 }
 
 // Result is the output of compiling one package.
@@ -115,9 +137,12 @@ func (r *Result) CollectionSpec() (*ebpf.CollectionSpec, error) {
 		if err := rt.Relocate(insns, p.Relos); err != nil {
 			return nil, fmt.Errorf("%s: %w", p.Name, err)
 		}
+		rt.Annotate(insns, p.Lines, p.Funcs)
 		spec.Programs[p.Name] = &ebpf.ProgramSpec{
 			Name:         p.Name,
 			Type:         p.Type,
+			AttachType:   p.AttachType,
+			AttachTo:     p.attachTo(),
 			Instructions: insns,
 			License:      r.License,
 		}
@@ -134,6 +159,8 @@ type compiler struct {
 	errs  []error
 	seen  map[string]bool
 
+	btfProg  bool                       // the program being compiled is fentry, fexit or tp_btf
+	sources  map[string][]string        // source files, by line
 	kernel   map[*types.TypeName]string // //bpf:kernel structs
 	inits    map[*types.Var]ast.Expr    // initialisers of package-level variables
 	globals  map[*types.Var]*Global
@@ -195,6 +222,7 @@ func Compile(dir string) (*Result, error) {
 		maps:  map[*types.Var]*Map{},
 		seen:  map[string]bool{},
 
+		sources: map[string][]string{},
 		kernel:  map[*types.TypeName]string{},
 		inits:   map[*types.Var]ast.Expr{},
 		globals: map[*types.Var]*Global{},
@@ -255,8 +283,18 @@ func Compile(dir string) (*Result, error) {
 			if e.attach == "" {
 				c.errorf(e.decl.Pos(), "//bpf:%s needs a kernel symbol", e.kind)
 			}
+		case "fentry", "fexit", "tp_btf":
+			p.Type = ebpf.Tracing
+			p.AttachType = map[string]ebpf.AttachType{
+				"fentry": ebpf.AttachTraceFEntry,
+				"fexit":  ebpf.AttachTraceFExit,
+				"tp_btf": ebpf.AttachTraceRawTp,
+			}[e.kind]
+			if e.attach == "" {
+				c.errorf(e.decl.Pos(), "//bpf:%s needs the name of a kernel function or tracepoint, for example //bpf:fentry do_sys_openat2", e.kind)
+			}
 		default:
-			c.errorf(e.decl.Pos(), "unknown directive //bpf:%s (want xdp, tracepoint, raw_tracepoint, kprobe or kretprobe)", e.kind)
+			c.errorf(e.decl.Pos(), "unknown directive //bpf:%s (want xdp, tracepoint, raw_tracepoint, tp_btf, kprobe, kretprobe, fentry or fexit)", e.kind)
 			continue
 		}
 		if e.decl.Recv != nil {
@@ -272,7 +310,7 @@ func Compile(dir string) (*Result, error) {
 			c.errorf(e.decl.Pos(), "a BPF program takes exactly one parameter, the context pointer")
 			continue
 		}
-		p.Insns, p.Relos = c.compileProgram(fn)
+		c.compileProgram(fn, p)
 		res.Progs = append(res.Progs, p)
 	}
 	if len(entries) == 0 {
@@ -326,13 +364,24 @@ func (c *compiler) collectVars(d *ast.GenDecl, res *Result) {
 			switch t := obj.Type().Underlying().(type) {
 			case *types.Map:
 				m := &Map{Name: obj.Name(), Type: ebpf.Hash, Key: t.Key(), Value: t.Elem(), MaxEntries: 1024, Pos: name.Pos()}
+				lru := false
 				for _, dir := range dirs {
 					switch dir {
 					case "lru":
-						m.Type = ebpf.LRUHash
+						lru = true
+					case "percpu":
+						m.PerCPU = true
 					default:
-						c.errorf(name.Pos(), "unknown map directive //bpf:%s (want lru)", dir)
+						c.errorf(name.Pos(), "unknown map directive //bpf:%s (want lru or percpu)", dir)
 					}
+				}
+				switch {
+				case lru && m.PerCPU:
+					m.Type = ebpf.LRUCPUHash
+				case lru:
+					m.Type = ebpf.LRUHash
+				case m.PerCPU:
+					m.Type = ebpf.PerCPUHash
 				}
 				if p, ok := t.Elem().Underlying().(*types.Pointer); ok {
 					m.Value, m.ValuePtr = p.Elem(), true
@@ -516,7 +565,8 @@ func (c *compiler) global(g *fgen, gl *ssa.Global) *Global {
 
 // compileProgram compiles entry and every function it calls into one
 // instruction stream.
-func (c *compiler) compileProgram(entry *ssa.Function) (asm.Instructions, []rt.Relo) {
+func (c *compiler) compileProgram(entry *ssa.Function, p *Program) {
+	c.btfProg = p.Type == ebpf.Tracing
 	e := &emitter{alias: map[string]string{}}
 	queue := []*ssa.Function{entry}
 	seen := map[*ssa.Function]bool{entry: true}
@@ -532,5 +582,48 @@ func (c *compiler) compileProgram(entry *ssa.Function) (asm.Instructions, []rt.R
 			}
 		}
 	}
-	return e.finish(), e.relos
+	p.Insns, p.Relos, p.Funcs = e.finish(), e.relos, e.funcs
+
+	// One line record wherever the source line changes, and one at the
+	// start of every function, which the kernel requires.
+	starts := map[int]bool{}
+	for _, f := range e.funcs {
+		starts[f.Insn] = true
+	}
+	last := ""
+	for i, pos := range e.pos {
+		if !pos.IsValid() {
+			if starts[i] {
+				p.Lines = append(p.Lines, rt.Line{Insn: i})
+				last = ""
+			}
+			continue
+		}
+		at := c.fset.Position(pos)
+		key := fmt.Sprintf("%s:%d", at.Filename, at.Line)
+		if key == last && !starts[i] {
+			continue
+		}
+		last = key
+		p.Lines = append(p.Lines, rt.Line{
+			Insn: i,
+			File: filepath.Base(at.Filename),
+			Line: at.Line,
+			Text: c.sourceLine(at.Filename, at.Line),
+		})
+	}
+}
+
+// sourceLine returns the text of a source line, without indentation.
+func (c *compiler) sourceLine(file string, line int) string {
+	lines, ok := c.sources[file]
+	if !ok {
+		data, _ := os.ReadFile(file)
+		lines = strings.Split(string(data), "\n")
+		c.sources[file] = lines
+	}
+	if line < 1 || line > len(lines) {
+		return ""
+	}
+	return strings.TrimSpace(lines[line-1])
 }

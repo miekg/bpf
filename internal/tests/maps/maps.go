@@ -35,6 +35,13 @@ var (
 
 	//bpf:lru
 	Recent = make(map[uint8]uint8, 8)
+	// One value per CPU in the kernel; as plain Go, an ordinary map.
+	//
+	//bpf:percpu
+	PerProto = make(map[uint8]uint64, 16)
+
+	//bpf:percpu
+	PerFlow = make(map[Flow]*Stats, 1024)
 )
 
 // Package-level variables live in memory shared with userland.
@@ -99,5 +106,14 @@ func Run(ctx *bpf.XDP) int {
 		}
 	}
 	Recent[first&3] = proto
+
+	// Per-CPU maps: plain increments are safe, each CPU has its own value.
+	PerProto[proto] += uint64(first)
+	if ps := PerFlow[key]; ps != nil {
+		ps.Packets++
+		ps.Last = first
+	} else {
+		PerFlow[key] = &Stats{Packets: 1, Last: first}
+	}
 	return bpf.XDPPass
 }

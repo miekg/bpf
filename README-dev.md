@@ -103,6 +103,7 @@ unit-tests an XDP program with no kernel involved.
 | Go                                                                                                                 | BPF                                                                                         |
 | ------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------- |
 | `var m = make(map[K]V, n)` at package level                                                                        | hash map with `n` entries (`//bpf:lru` above it for an LRU map), with BTF for key and value |
+| `//bpf:percpu` above a map | per-CPU hash map: every CPU has its own value, so `m[k]++` never loses a count |
 | `v := m[k]`, `v, ok := m[k]`                                                                                       | `bpf_map_lookup_elem`; a missing key gives the zero value, as in Go                         |
 | `m[k] = v`, `m[k]++`, `delete(m, k)`                                                                               | `bpf_map_update_elem`, `bpf_map_delete_elem`                                                |
 | `map[K]*V`: `p := m[k]; if p != nil { p.N++ }`                                                                     | the pointer into the map value; the nil check is the one the verifier demands               |
@@ -120,6 +121,7 @@ unit-tests an XDP program with no kernel involved.
 | `if`, `for`, `switch`, `&&`, `                                                                                     |                                                                                             | `   | jumps; loops must be bounded for the verifier |
 | a run-time panic (index out of range, division by zero)                                                            | the program returns 0, which is `XDP_ABORTED` for XDP                                       |
 | `//bpf:xdp`, `//bpf:tracepoint group/name`, `//bpf:raw_tracepoint name`, `//bpf:kprobe sym`, `//bpf:kretprobe sym` | program type and attach point                                                               |
+| `//bpf:fentry func`, `//bpf:fexit func`, `//bpf:tp_btf name` | BTF-typed tracing programs: arguments are typed, kernel struct fields are plain loads |
 
 Integer semantics follow Go, not C: fixed-width wraparound, signed and
 unsigned comparisons, shifts by 64 or more, division by zero.
@@ -170,6 +172,34 @@ parent := task.RealParent.ProcessID
 - `bpf.CurrentTask[T]()` gives the current task; `bpf.KernelPointer[T](addr)`
   turns an address from a register or tracepoint argument into a pointer.
 
+### Direct loads in fentry, fexit and tp_btf programs
+
+In these program types the kernel knows the type of every argument, and the
+verifier tracks pointers to kernel structs. The context is `*bpf.Tracing`:
+
+```go
+//bpf:kernel open_how
+type OpenHow struct{ Flags, Mode uint64 }
+
+// long do_sys_openat2(int dfd, const char __user *filename, struct open_how *how)
+//
+//bpf:fentry do_sys_openat2
+func open(ctx *bpf.Tracing) int {
+	dfd := int32(ctx.Args[0])           // integer argument
+	how := bpf.Arg[OpenHow](ctx, 2)     // pointer argument, typed
+	flags := how.Flags                  // one load instruction
+	...
+}
+```
+
+Reading a field through `bpf.Arg`, through `bpf.CurrentTask`, or through a
+pointer loaded from such a struct (`task.RealParent.Tgid`) compiles to a load
+instruction whose offset is filled in at load time, with no helper call. The
+compiler falls back to `bpf_probe_read_kernel` where the verifier would not
+know the pointer's type: arrays, run-time indexes, pointers passed to another
+function, and `bpf.KernelPointer`. An fexit program finds the function's
+result after its arguments, here `ctx.Args[3]`.
+
 This is the same idea as CO-RE, done by the Go loader. It is not libbpf's
 `.BTF.ext` relocation format, and it covers field offsets only.
 
@@ -183,7 +213,11 @@ This is the same idea as CO-RE, done by the Go loader. It is not libbpf's
 - A panic inside a helper function returns 0 to its caller instead of ending
   the program.
 - `m[k]++` and `n++` are a read followed by a write, so concurrent CPUs can
-  lose counts. Use `atomic.Add` when that matters.
+  lose counts. Use `atomic.Add` or a `//bpf:percpu` map when that matters.
+- A `//bpf:percpu` map behaves like any other map in kernel code, but each
+  CPU sees its own values. Userland gets an `*rt.PerCPUMap[K, V]`, whose
+  `Get` and `All` return one value per CPU; `rt.Sum` adds up counters. Run
+  as plain Go, it is an ordinary map with a single value per key.
 - Reading through a nil or bad kernel pointer gives zero instead of a panic.
 - As plain Go, `bpf.CurrentTask` returns nil, so code that reads kernel
   structs cannot be unit-tested without a kernel.
@@ -199,16 +233,31 @@ value on the stack, programs are 20 to 30 percent smaller. They are still
 larger than clang's output: packet slices, structs and values that do not get
 one of the four registers go through memory.
 
+## Source lines in verifier errors
+
+Every program is loaded with BTF line and function information, so when the
+verifier rejects a program its log quotes the Go line it was working on:
+
+```
+; bump(ctx) @ reject.go:17
+; func bump(ctx *bpf.XDP) { @ reject.go:7
+; ctx.IngressIfindex++ // the XDP context is read-only @ reject.go:8
+24: (63) *(u32 *)(r9 +12) = r8
+invalid bpf_context access off=12 size=4
+```
+
+Print a load error with `%+v` to see the whole log. The generated `zbpf.go`
+carries the same lines as comments between the instructions, and the function
+names show up in `bpftool prog` and in stack traces.
+
 ## Limits
 
 Not supported yet: strings, floating point, slices other than the packet,
 interfaces, closures, goroutines, `defer`, ranging over maps, functions with
-several results, and most of the standard library. Per-CPU maps, arrays as
-maps, tail calls and BTF-typed program types (fentry, `tp_btf`, LSM) are not
-implemented. Kernel struct access cannot read bitfields or kernel module
-types, and there is no check for a field's existence other than failing the
-load. Programs carry no BTF line or function information, so verifier logs
-and `bpftool prog dump` show no source lines.
+several results, and most of the standard library. Per-CPU arrays, arrays as
+maps, tail calls and LSM programs are not implemented. Kernel struct access
+cannot read bitfields or kernel module types, and there is no check for a
+field's existence other than failing the load.
 
 A function with many live values can exceed BPF's 512-byte stack; the compiler
 reports that. Targets are assumed little-endian and 64-bit. Signed division

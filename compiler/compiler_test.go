@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"math/rand"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"syscall"
@@ -14,6 +16,7 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
+	"github.com/cilium/ebpf/link"
 	"github.com/cilium/ebpf/rlimit"
 
 	"github.com/miekg/bpf/bpf"
@@ -149,6 +152,46 @@ func TestMaps(t *testing.T) {
 		byFlow[k] = *v
 	}
 	equal(t, "ByFlow", rt.NewMap[maps.Flow, maps.Stats](coll.Maps["ByFlow"]), byFlow)
+
+	// Per-CPU maps: the test program ran on whichever CPUs the scheduler
+	// picked, so the values of all CPUs together must give the Go value.
+	perProto := map[uint8]uint64{}
+	cpusUsed := map[int]bool{}
+	for k, vals := range rt.NewPerCPUMap[uint8, uint64](coll.Maps["PerProto"]).All() {
+		perProto[k] = rt.Sum(vals)
+		for cpu, v := range vals {
+			if v != 0 {
+				cpusUsed[cpu] = true
+			}
+		}
+	}
+	if !reflect.DeepEqual(perProto, maps.PerProto) || len(perProto) == 0 {
+		t.Errorf("PerProto: kernel %v, Go %v", perProto, maps.PerProto)
+	}
+	perFlow := rt.NewPerCPUMap[maps.Flow, maps.Stats](coll.Maps["PerFlow"])
+	seen := 0
+	for k, vals := range perFlow.All() {
+		seen++
+		var packets uint64
+		for _, v := range vals {
+			packets += v.Packets
+		}
+		if want := maps.PerFlow[k]; want == nil || packets != want.Packets {
+			t.Errorf("PerFlow[%v]: kernel counts %d packets over all CPUs, Go %+v", k, packets, want)
+		}
+	}
+	if seen != len(maps.PerFlow) || seen == 0 {
+		t.Errorf("PerFlow: kernel has %d keys, Go has %d", seen, len(maps.PerFlow))
+	}
+	// Userland can write all CPUs' values and read them back.
+	k := maps.Flow{Proto: 99, Port: 9}
+	if err := perFlow.Put(k, []maps.Stats{{Packets: 5}, {Packets: 7}}[:min(2, perFlow.CPUs())]); err != nil {
+		t.Fatal(err)
+	}
+	if vals, ok := perFlow.Get(k); !ok || len(vals) != perFlow.CPUs() || vals[0].Packets != 5 {
+		t.Errorf("PerFlow round trip: got %+v, found %v", vals, ok)
+	}
+	t.Logf("per-CPU maps: %d CPUs possible, the program ran on %d", perFlow.CPUs(), len(cpusUsed))
 
 	// The channel: the kernel ring buffer must deliver the events the Go
 	// channel holds, in order.
@@ -365,4 +408,222 @@ func TestRelocateErrors(t *testing.T) {
 	if err != nil || insns[0].Constant != 4 {
 		t.Errorf("sock_common.skc_rcv_saddr: offset %d, error %v; want offset 4", insns[0].Constant, err)
 	}
+}
+
+// TestLineInfo checks that programs carry their source lines and function
+// names into the kernel, and that a verifier error quotes the Go line at
+// fault.
+func TestLineInfo(t *testing.T) {
+	_, coll := load(t, "../internal/tests/arith")
+	info, err := coll.Programs["Run"].Info()
+	if err != nil {
+		t.Fatal(err)
+	}
+	funcs, err := info.FuncInfos()
+	if err != nil {
+		t.Skip("cannot read function info back:", err)
+	}
+	names := map[string]bool{}
+	for _, f := range funcs {
+		names[f.Func.Name] = true
+	}
+	for _, want := range []string{"Run", "mix", "clamp", "sum", "fill"} {
+		if !names[want] {
+			t.Errorf("function %s is missing from the kernel's function info: %v", want, names)
+		}
+	}
+	lines, err := info.LineInfos()
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, l := range lines {
+		if l.Line.FileName() == "arith.go" && l.Line.LineNumber() > 0 && l.Line.Line() == "h = mix(h, uint64(sum(pkt, 12)))" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("no line info quotes the source of arith.go (%d records)", len(lines))
+	}
+
+	// A program the verifier rejects.
+	r, err := Compile("../internal/tests/reject")
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec, err := r.CollectionSpec()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = ebpf.NewCollection(spec)
+	var ve *ebpf.VerifierError
+	if !errors.As(err, &ve) {
+		t.Fatalf("expected a verifier error, got %v", err)
+	}
+	log := fmt.Sprintf("%+v", ve)
+	t.Logf("\n%s", log)
+	for _, want := range []string{
+		"; ctx.IngressIfindex++ // the XDP context is read-only @ reject.go:8",
+		"; bump(ctx) @ reject.go:17",
+	} {
+		if !strings.Contains(log, want) {
+			t.Errorf("the verifier log does not quote %q", want)
+		}
+	}
+}
+
+// vars gives access to the package-level variables of a loaded package.
+type vars struct {
+	data   *ebpf.Memory
+	offset map[string]int64
+}
+
+func newVars(t *testing.T, r *Result, coll *ebpf.Collection) vars {
+	t.Helper()
+	data, err := coll.Maps[DataMap].Memory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := vars{data: data, offset: map[string]int64{}}
+	for _, g := range r.Globals {
+		v.offset[g.Name] = g.Offset
+	}
+	return v
+}
+
+func get[T any](v vars, name string) T { return rt.NewVar[T](v.data, v.offset[name]).Load() }
+
+// loads counts the kernel struct fields read with a load instruction and
+// the calls to bpf_probe_read_kernel.
+func loads(p *Program) (direct, calls int) {
+	for _, rl := range p.Relos {
+		if rl.Offset {
+			direct++
+		}
+	}
+	for _, ins := range p.Insns {
+		if ins.IsBuiltinCall() && ins.Constant == int64(asm.FnProbeReadKernel) {
+			calls++
+		}
+	}
+	return direct, calls
+}
+
+// TestTracing loads two tp_btf programs, checks that kernel struct fields
+// are read with direct loads, attaches them and compares what they saw with
+// what the operating system reports.
+func TestTracing(t *testing.T) {
+	if _, err := os.Stat("/sys/kernel/btf/vmlinux"); err != nil {
+		t.Skip("the kernel does not expose its type information")
+	}
+	r, coll := load(t, "../internal/tests/tracing")
+
+	// Scalar and pointer fields are direct loads; only the Comm array is
+	// read with the helper.
+	for _, p := range r.Progs {
+		direct, calls := loads(p)
+		want := map[string][2]int{"Enter": {5, 1}, "Exec": {3, 0}}[p.Name]
+		if direct != want[0] || calls != want[1] {
+			t.Errorf("%s: %d direct loads and %d bpf_probe_read_kernel calls, want %d and %d", p.Name, direct, calls, want[0], want[1])
+		}
+	}
+
+	v := newVars(t, r, coll)
+	rt.NewVar[uint32](v.data, v.offset["Target"]).Store(uint32(os.Getpid()))
+	for _, name := range []string{"Enter", "Exec"} {
+		l, err := link.AttachTracing(link.TracingOptions{Program: coll.Programs[name]})
+		if err != nil {
+			t.Fatalf("attach %s: %v", name, err)
+		}
+		defer l.Close()
+	}
+
+	// Any system call triggers Enter; running a command triggers Exec.
+	cmd := exec.Command("/bin/true")
+	if err := cmd.Run(); err != nil {
+		t.Skip("cannot run /bin/true:", err)
+	}
+
+	tids := map[int32]bool{}
+	entries, _ := os.ReadDir("/proc/self/task")
+	for _, e := range entries {
+		var tid int32
+		fmt.Sscan(e.Name(), &tid)
+		tids[tid] = true
+	}
+	comm, _ := os.ReadFile("/proc/self/comm")
+	var wantComm [16]byte
+	copy(wantComm[:], strings.TrimSpace(string(comm)))
+
+	if get[uint64](v, "Enters") == 0 {
+		t.Fatal("the sys_enter program never ran for this process")
+	}
+	same(t, "Tgid (process id)", get[int32](v, "Tgid"), int32(os.Getpid()))
+	same(t, "parent process id", get[int32](v, "ParentTgid"), int32(os.Getppid()))
+	same(t, "Comm", get[[16]byte](v, "Comm"), wantComm)
+	if pid := get[int32](v, "Pid"); !tids[pid] {
+		t.Errorf("Pid %d is not a thread of this process (%v)", pid, tids)
+	}
+
+	same(t, "Execs", get[uint64](v, "Execs"), 1)
+	same(t, "pid of the command", get[int32](v, "ExecPid"), int32(cmd.Process.Pid))
+	same(t, "old pid of the command", get[int32](v, "ExecOldPid"), int32(cmd.Process.Pid))
+}
+
+// TestFentry attaches to the entry and return of do_sys_openat2 and checks
+// the arguments and result the programs saw. Some kernels refuse fentry
+// programs altogether; the test is skipped there.
+func TestFentry(t *testing.T) {
+	if _, err := os.Stat("/sys/kernel/btf/vmlinux"); err != nil {
+		t.Skip("the kernel does not expose its type information")
+	}
+	r, err := Compile("../internal/tests/fentry")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range r.Progs {
+		direct, calls := loads(p)
+		want := map[string]int{"Open": 3, "Opened": 1}[p.Name]
+		if direct != want || calls != 0 {
+			t.Errorf("%s: %d direct loads and %d bpf_probe_read_kernel calls, want %d and 0", p.Name, direct, calls, want)
+		}
+	}
+	spec, err := r.CollectionSpec()
+	if err != nil {
+		t.Fatal(err)
+	}
+	coll, err := ebpf.NewCollection(spec)
+	var ve *ebpf.VerifierError
+	if errors.As(err, &ve) {
+		t.Fatalf("verifier rejected the program:\n%+v", ve)
+	}
+	if err != nil {
+		t.Skip("this kernel does not load fentry programs:", err)
+	}
+	defer coll.Close()
+
+	v := newVars(t, r, coll)
+	rt.NewVar[uint32](v.data, v.offset["Target"]).Store(uint32(os.Getpid()))
+	for _, name := range []string{"Open", "Opened"} {
+		l, err := link.AttachTracing(link.TracingOptions{Program: coll.Programs[name]})
+		if err != nil {
+			t.Skipf("this kernel cannot attach %s: %v", name, err)
+		}
+		defer l.Close()
+	}
+
+	fd, err := syscall.Open(filepath.Join(t.TempDir(), "f"), syscall.O_WRONLY|syscall.O_CREAT, 0o640)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Close(fd)
+
+	same(t, "Opens", get[uint64](v, "Opens"), 1)
+	same(t, "open_how.mode", get[uint64](v, "Mode"), 0o640)
+	same(t, "dfd", get[int32](v, "Dfd"), -100) // AT_FDCWD
+	if flags := get[uint64](v, "Flags"); flags&uint64(syscall.O_WRONLY|syscall.O_CREAT) != uint64(syscall.O_WRONLY|syscall.O_CREAT) {
+		t.Errorf("open_how.flags = %#x, want O_WRONLY|O_CREAT set", flags)
+	}
+	same(t, "Returns", get[uint64](v, "Returns"), 1)
+	same(t, "result (the new file descriptor)", get[int64](v, "Result"), int64(fd))
 }

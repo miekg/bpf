@@ -48,6 +48,12 @@ type emitter struct {
 	alias   map[string]string
 	next    int
 	relos   []rt.Relo
+
+	// Source information: the position each instruction was compiled
+	// from, and where each function starts.
+	cur   token.Pos
+	pos   []token.Pos
+	funcs []rt.Func
 }
 
 func (e *emitter) label(name string) { e.pending = append(e.pending, name) }
@@ -66,6 +72,7 @@ func (e *emitter) emit(ins asm.Instruction) {
 		e.pending = nil
 	}
 	e.insns = append(e.insns, ins)
+	e.pos = append(e.pos, e.cur)
 }
 
 func (e *emitter) finish() asm.Instructions {
@@ -118,6 +125,8 @@ type fgen struct {
 	pool      map[int][]loc
 	temps     []loc
 
+	typedMemo map[ssa.Value]bool // see typed
+
 	next       *ssa.BasicBlock     // the block laid out after the current one
 	pktChecked map[ssa.Value]int64 // packet bytes already bounds-checked in this block
 }
@@ -132,12 +141,16 @@ func newFgen(c *compiler, e *emitter, f *ssa.Function, entry bool) *fgen {
 		elide:   map[ssa.Value]bool{},
 		fused:   map[ssa.Value]bool{},
 
+		typedMemo: map[ssa.Value]bool{},
 		freeAfter: map[ssa.Instruction][]ssa.Value{},
 		pool:      map[int][]loc{},
 	}
 }
 
-func (g *fgen) emit(ins asm.Instruction) { g.e.emit(ins) }
+func (g *fgen) emit(ins asm.Instruction) {
+	g.e.cur = g.pos
+	g.e.emit(ins)
+}
 
 func (g *fgen) errorf(format string, args ...any) {
 	pos := g.pos
@@ -621,10 +634,73 @@ func (g *fgen) kernelPtr(a addr, r asm.Register) {
 	g.emit(asm.Add.Imm(r, int32(a.off)))
 }
 
+// typed reports whether the pointer v is known to the verifier as a pointer
+// to a kernel struct (a BTF pointer). That is the case in fentry, fexit and
+// tp_btf programs for the program's arguments, for the current task, and for
+// pointers loaded from fields of such pointers. Anything else, such as a
+// function parameter or an address built from an integer, is not.
+func (g *fgen) typed(v ssa.Value) bool {
+	if !g.c.btfProg {
+		return false
+	}
+	if t, ok := g.typedMemo[v]; ok {
+		return t
+	}
+	g.typedMemo[v] = true // a loop variable is typed if what enters the loop is
+	t := false
+	switch v := v.(type) {
+	case *ssa.Call:
+		if callee := v.Common().StaticCallee(); callee != nil {
+			origin := callee
+			if o := callee.Origin(); o != nil {
+				origin = o
+			}
+			switch origin.RelString(nil) {
+			case BPFPkg + ".Arg", BPFPkg + ".CurrentTask":
+				t = true
+			}
+		}
+	case *ssa.UnOp:
+		t = v.Op == token.MUL && isPointer(v.Type()) && g.direct(g.addrOf(v.X))
+	case *ssa.ChangeType:
+		t = g.typed(v.X)
+	case *ssa.Phi:
+		t = true
+		for _, e := range v.Edges {
+			t = t && g.typed(e)
+		}
+		if !t {
+			// Forget what was concluded while assuming this phi was typed.
+			clear(g.typedMemo)
+		}
+	}
+	g.typedMemo[v] = t
+	return t
+}
+
+// direct reports whether the kernel memory at a can be read with a load
+// instruction instead of bpf_probe_read_kernel.
+func (g *fgen) direct(a addr) bool {
+	return a.kernel && a.kind == aPtr && a.idx == nil && g.typed(a.base)
+}
+
 // kernelLoad reads v from kernel memory with bpf_probe_read_kernel. A bad
 // pointer reads as zero where Go would panic.
 func (g *fgen) kernelLoad(v ssa.Value, a addr) {
 	size := g.memSize(v.Type())
+	if g.kindOf(v.Type()) == kScalar && g.direct(a) {
+		// The verifier knows what this pointer points to, so the field
+		// is a plain load. Its offset is filled in at load time.
+		base := g.use(a.base, asm.R0)
+		d := g.out(v, asm.R1)
+		g.e.relos = append(g.e.relos, rt.Relo{Insn: len(g.e.insns), Fields: a.relo, Offset: true})
+		g.emit(asm.LoadMem(d, base, int16(a.off), asmSize(size)))
+		if _, signed := g.intInfo(v.Type()); signed {
+			g.norm(d, v.Type())
+		}
+		g.set(v, d)
+		return
+	}
 	var dst loc
 	switch g.kindOf(v.Type()) {
 	case kScalar:
@@ -856,6 +932,8 @@ func (g *fgen) run() {
 	g.allocRegs()
 	g.planReuse()
 
+	g.pos = f.Pos()
+	g.e.funcs = append(g.e.funcs, g.funcInfo())
 	g.e.label(g.name)
 	// Take the parameters: R1-R5 hold up to five words.
 	word := 0
@@ -903,7 +981,11 @@ func (g *fgen) run() {
 				}
 				continue
 			}
-			g.pos = ins.Pos()
+			// Instructions without a position of their own (jumps, phi
+			// moves) belong to the line before them.
+			if p := ins.Pos(); p.IsValid() {
+				g.pos = p
+			}
 			g.instr(ins)
 			g.release(ins)
 		}
@@ -914,6 +996,23 @@ func (g *fgen) run() {
 		g.emit(asm.Mov.Imm(asm.R0, 0))
 		g.emit(asm.Return())
 	}
+}
+
+// funcInfo describes the function for the kernel: its name and one
+// parameter per machine word.
+func (g *fgen) funcInfo() rt.Func {
+	fn := rt.Func{Insn: len(g.e.insns), Name: g.name}
+	for _, p := range g.f.Params {
+		switch g.kindOf(p.Type()) {
+		case kScalar:
+			fn.Params = append(fn.Params, rt.Param{Name: p.Name(), Pointer: isPointer(p.Type())})
+		case kSlice:
+			fn.Params = append(fn.Params,
+				rt.Param{Name: p.Name(), Pointer: true},
+				rt.Param{Name: p.Name() + "_end", Pointer: true})
+		}
+	}
+	return fn
 }
 
 // prepare decides which loads and comparisons fold into their only use, and

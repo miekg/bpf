@@ -22,8 +22,9 @@ var intrinsics = map[string]intrinsic{
 	BPFPkg + ".ProbeReadUserStr":   memHelper(asm.FnProbeReadUserStr),
 	BPFPkg + ".ProbeReadKernel":    memHelper(asm.FnProbeReadKernel),
 	BPFPkg + ".ProbeReadKernelStr": memHelper(asm.FnProbeReadKernelStr),
-	BPFPkg + ".CurrentTask":        helper(asm.FnGetCurrentTask),
+	BPFPkg + ".CurrentTask":        currentTask,
 	BPFPkg + ".KernelPointer":      identity,
+	BPFPkg + ".Arg":                tracingArg,
 	"(*" + BPFPkg + ".XDP).Packet": packet,
 
 	"math/rand/v2.Uint32": helper(asm.FnGetPrandomU32),
@@ -58,6 +59,52 @@ func helper(fn asm.BuiltinFunc) intrinsic {
 		g.emit(fn.Call())
 		g.result(v)
 	}
+}
+
+// kernelElem checks that a call returns a pointer to a //bpf:kernel struct.
+func (g *fgen) kernelElem(v *ssa.Call, fn string) bool {
+	elem := v.Type().Underlying().(*types.Pointer).Elem()
+	if _, ok := g.c.kernelStruct(elem); !ok {
+		g.errorf("bpf.%s: %s must be a struct marked //bpf:kernel", fn, elem)
+		return false
+	}
+	return true
+}
+
+// currentTask compiles bpf.CurrentTask[T](). In fentry, fexit and tp_btf
+// programs the helper returns a pointer the verifier knows the type of, so
+// its fields can be loaded directly.
+func currentTask(g *fgen, v *ssa.Call, args []ssa.Value) {
+	if !g.kernelElem(v, "CurrentTask") {
+		return
+	}
+	fn := asm.FnGetCurrentTask
+	if g.c.btfProg {
+		fn = asm.FnGetCurrentTaskBtf
+	}
+	g.emit(fn.Call())
+	g.set(v, asm.R0)
+}
+
+// tracingArg compiles bpf.Arg[T](ctx, i): argument i of the traced function
+// or tracepoint, which the verifier types from the kernel's BTF.
+func tracingArg(g *fgen, v *ssa.Call, args []ssa.Value) {
+	if !g.kernelElem(v, "Arg") {
+		return
+	}
+	if !g.c.btfProg {
+		g.errorf("bpf.Arg needs a //bpf:fentry, //bpf:fexit or //bpf:tp_btf program")
+		return
+	}
+	i, ok := args[1].(*ssa.Const)
+	if !ok || g.constVal(i) < 0 || g.constVal(i) > 11 {
+		g.errorf("the argument number of bpf.Arg must be a constant from 0 to 11")
+		return
+	}
+	ctx := g.use(args[0], asm.R1)
+	d := g.out(v, asm.R1)
+	g.emit(asm.LoadMem(d, ctx, int16(8*g.constVal(i)), asm.DWord))
+	g.set(v, d)
 }
 
 // identity compiles a conversion that only exists for Go's type system.

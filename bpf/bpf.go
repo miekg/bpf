@@ -108,3 +108,33 @@ func CurrentTask[T any]() *T { return nil }
 // be marked //bpf:kernel. Use it for addresses taken from registers or
 // tracepoint arguments.
 func KernelPointer[T any](addr uint64) *T { return nil }
+
+// Tracing is the context of an fentry, fexit or tp_btf program: the
+// arguments of the traced kernel function or tracepoint. An fexit program
+// finds the function's result after its arguments.
+//
+// The kernel knows the type of every argument, and so does the verifier.
+// Integer arguments are read as ctx.Args[i]; pointers to kernel structs are
+// taken with Arg.
+type Tracing struct {
+	Args [12]uint64
+}
+
+// Arg returns argument i of the traced function or tracepoint as a pointer
+// to the kernel struct T, which must be marked //bpf:kernel:
+//
+//	//bpf:kernel open_how
+//	type OpenHow struct{ Flags, Mode uint64 }
+//
+//	//bpf:fentry do_sys_openat2
+//	func open(ctx *bpf.Tracing) int {
+//		how := bpf.Arg[OpenHow](ctx, 2)
+//		flags := how.Flags
+//
+// Because the verifier knows what such a pointer points to, reading a field
+// through it is a single load instruction rather than a call to
+// bpf_probe_read_kernel, and so is following a pointer field. The same holds
+// for CurrentTask in these program types.
+//
+// As plain Go this returns nil.
+func Arg[T any](ctx *Tracing, i int) *T { return nil }

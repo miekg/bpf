@@ -12,6 +12,8 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
+
+	"github.com/miekg/bpf/rt"
 )
 
 const (
@@ -63,15 +65,24 @@ func (r *Result) userType(t types.Type, what string, errs *[]error) string {
 }
 
 var mapTypeNames = map[ebpf.MapType]string{
-	ebpf.Hash:    "ebpf.Hash",
-	ebpf.LRUHash: "ebpf.LRUHash",
-	ebpf.RingBuf: "ebpf.RingBuf",
+	ebpf.Hash:       "ebpf.Hash",
+	ebpf.LRUHash:    "ebpf.LRUHash",
+	ebpf.PerCPUHash: "ebpf.PerCPUHash",
+	ebpf.LRUCPUHash: "ebpf.LRUCPUHash",
+	ebpf.RingBuf:    "ebpf.RingBuf",
+}
+
+var attachTypeNames = map[ebpf.AttachType]string{
+	ebpf.AttachTraceFEntry: "ebpf.AttachTraceFEntry",
+	ebpf.AttachTraceFExit:  "ebpf.AttachTraceFExit",
+	ebpf.AttachTraceRawTp:  "ebpf.AttachTraceRawTp",
 }
 
 var progTypeNames = map[ebpf.ProgramType]string{
 	ebpf.XDP:           "ebpf.XDP",
 	ebpf.TracePoint:    "ebpf.TracePoint",
 	ebpf.RawTracepoint: "ebpf.RawTracepoint",
+	ebpf.Tracing:       "ebpf.Tracing",
 	ebpf.Kprobe:        "ebpf.Kprobe",
 }
 
@@ -105,9 +116,7 @@ func (r *Result) Generate() ([]byte, error) {
 		p("\t\"fmt\"\n\n")
 	}
 	p("\t%q\n\t%q\n\t%q\n\t%q\n", ebpfPkg, ebpfPkg+"/asm", ebpfPkg+"/link", ebpfPkg+"/rlimit")
-	if len(r.Maps) > 0 || hasData || hasRelos {
-		p("\n\t%q\n", rtPkg)
-	}
+	p("\n\t%q\n", rtPkg)
 	p(")\n\n")
 
 	p("// Objects is the kernel side of this package once loaded: its maps,\n// channels and programs.\ntype Objects struct {\n")
@@ -123,7 +132,11 @@ func (r *Result) Generate() ([]byte, error) {
 			p("\t// %s receives what the kernel sends on %s.\n\t%s <-chan %s\n\n", mf.name, m.Name, mf.name, mf.v)
 		} else {
 			mf.k = r.userType(m.Key, m.Name, &errs)
-			p("\t// %s is the kernel-side map %s.\n\t%s *rt.Map[%s, %s]\n\n", mf.name, m.Name, mf.name, mf.k, mf.v)
+			if m.PerCPU {
+				p("\t// %s is the kernel-side map %s, with one value per CPU.\n\t%s *rt.PerCPUMap[%s, %s]\n\n", mf.name, m.Name, mf.name, mf.k, mf.v)
+			} else {
+				p("\t// %s is the kernel-side map %s.\n\t%s *rt.Map[%s, %s]\n\n", mf.name, m.Name, mf.name, mf.k, mf.v)
+			}
 		}
 		mfs = append(mfs, mf)
 	}
@@ -160,7 +173,11 @@ func (r *Result) Generate() ([]byte, error) {
 			p("\t{\n\t\tch, err := rt.NewChan[%s](coll.Maps[%q])\n\t\tif err != nil {\n\t\t\to.Close()\n\t\t\treturn nil, err\n\t\t}\n", mf.v, mf.m.Name)
 			p("\t\to.%s = ch.C\n\t\to.closes = append(o.closes, ch.Close)\n\t}\n", mf.name)
 		} else {
-			p("\to.%s = rt.NewMap[%s, %s](coll.Maps[%q])\n", mf.name, mf.k, mf.v, mf.m.Name)
+			ctor := "NewMap"
+			if mf.m.PerCPU {
+				ctor = "NewPerCPUMap"
+			}
+			p("\to.%s = rt.%s[%s, %s](coll.Maps[%q])\n", mf.name, ctor, mf.k, mf.v, mf.m.Name)
 		}
 	}
 	for _, pr := range r.Progs {
@@ -181,6 +198,14 @@ func (r *Result) Generate() ([]byte, error) {
 			group, name, _ := strings.Cut(pr.Attach, "/")
 			p("// Attach%s attaches %s to the tracepoint %s.\n", f, pr.Name, pr.Attach)
 			p("func (o *Objects) Attach%s() (link.Link, error) {\n\treturn link.Tracepoint(%q, %q, o.%s, nil)\n}\n\n", f, group, name, f)
+		case "fentry", "fexit", "tp_btf":
+			what := map[string]string{
+				"fentry": "the entry of the kernel function",
+				"fexit":  "the return of the kernel function",
+				"tp_btf": "the tracepoint",
+			}[pr.Kind]
+			p("// Attach%s attaches %s to %s %s.\n", f, pr.Name, what, pr.Attach)
+			p("func (o *Objects) Attach%s() (link.Link, error) {\n\treturn link.AttachTracing(link.TracingOptions{Program: o.%s})\n}\n\n", f, f)
 		case "raw_tracepoint":
 			p("// Attach%s attaches %s to the raw tracepoint %s.\n", f, pr.Name, pr.Attach)
 			p("func (o *Objects) Attach%s() (link.Link, error) {\n\treturn link.AttachRawTracepoint(link.RawTracepointOptions{Name: %q, Program: o.%s})\n}\n\n", f, pr.Attach, f)
@@ -198,6 +223,7 @@ func (r *Result) Generate() ([]byte, error) {
 		if len(pr.Relos) > 0 {
 			p("\tif err := rt.Relocate(%s, %sRelos); err != nil {\n\t\treturn nil, fmt.Errorf(\"%s: %%w\", err)\n\t}\n", pr.Name, pr.Name, pr.Name)
 		}
+		p("\trt.Annotate(%s, %sLines, %sFuncs)\n", pr.Name, pr.Name, pr.Name)
 	}
 	p("\treturn &ebpf.CollectionSpec{\n\t\tMaps: map[string]*ebpf.MapSpec{\n")
 	for _, mf := range mfs {
@@ -222,8 +248,12 @@ func (r *Result) Generate() ([]byte, error) {
 	}
 	p("\t\t},\n\t\tPrograms: map[string]*ebpf.ProgramSpec{\n")
 	for _, pr := range r.Progs {
-		p("\t\t\t%q: {Name: %q, Type: %s, License: %q, Instructions: %s},\n",
-			pr.Name, pr.Name, progTypeNames[pr.Type], r.License, pr.Name)
+		attach := ""
+		if pr.Type == ebpf.Tracing {
+			attach = fmt.Sprintf("AttachType: %s, AttachTo: %q, ", attachTypeNames[pr.AttachType], pr.Attach)
+		}
+		p("\t\t\t%q: {Name: %q, Type: %s, %sLicense: %q, Instructions: %s},\n",
+			pr.Name, pr.Name, progTypeNames[pr.Type], attach, r.License, pr.Name)
 	}
 	p("\t\t},\n\t}, nil\n}\n")
 
@@ -240,14 +270,46 @@ func (r *Result) Generate() ([]byte, error) {
 				}
 				p("{Struct: %q, Member: %q, Size: %d}", f.Struct, f.Member, f.Size)
 			}
-			p("}},\n")
+			p("}")
+			if rl.Offset {
+				p(", Offset: true")
+			}
+			p("},\n")
 		}
 		p("}\n")
 	}
 
 	for _, pr := range r.Progs {
+		p("\n// %sFuncs names the functions in %sInsns, by instruction index.\nvar %sFuncs = []rt.Func{\n", pr.Name, pr.Name, pr.Name)
+		for _, f := range pr.Funcs {
+			p("\t{Insn: %d, Name: %q", f.Insn, f.Name)
+			if len(f.Params) > 0 {
+				p(", Params: []rt.Param{")
+				for i, pa := range f.Params {
+					if i > 0 {
+						p(", ")
+					}
+					p("{Name: %q, Pointer: %v}", pa.Name, pa.Pointer)
+				}
+				p("}")
+			}
+			p("},\n")
+		}
+		p("}\n")
+
+		p("\n// %sLines maps the instructions of %sInsns to source lines. The kernel\n// quotes them in verifier errors.\nvar %sLines = []rt.Line{\n", pr.Name, pr.Name, pr.Name)
+		at := map[int]rt.Line{}
+		for _, l := range pr.Lines {
+			at[l.Insn] = l
+			p("\t{Insn: %d, File: %q, Line: %d, Text: %q},\n", l.Insn, l.File, l.Line, l.Text)
+		}
+		p("}\n")
+
 		p("\n// %sInsns is func %s compiled to eBPF.\nfunc %sInsns() asm.Instructions {\n\treturn asm.Instructions{\n", pr.Name, pr.Name, pr.Name)
-		for _, ins := range pr.Insns {
+		for i, ins := range pr.Insns {
+			if l, ok := at[i]; ok && l.File != "" {
+				p("\n\t\t// %s:%d: %s\n", l.File, l.Line, l.Text)
+			}
 			p("\t\t%s, // %s\n", insLiteral(ins), strings.Join(strings.Fields(fmt.Sprint(ins)), " "))
 		}
 		p("\t}\n}\n")

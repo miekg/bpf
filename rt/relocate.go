@@ -3,6 +3,7 @@ package rt
 import (
 	"errors"
 	"fmt"
+	"math"
 
 	"github.com/cilium/ebpf/asm"
 	"github.com/cilium/ebpf/btf"
@@ -22,6 +23,11 @@ type FieldRef struct {
 type Relo struct {
 	Insn   int
 	Fields []FieldRef
+
+	// Offset says that the instruction is a load through a pointer to the
+	// struct, whose offset field takes the field offset. Otherwise the
+	// instruction adds the field offset as its immediate.
+	Offset bool
 }
 
 // Relocate resolves the kernel struct field offsets used by a program
@@ -48,7 +54,16 @@ func Relocate(insns asm.Instructions, relos []Relo) error {
 			}
 			sum += off
 		}
-		insns[r.Insn].Constant += int64(sum)
+		if !r.Offset {
+			insns[r.Insn].Constant += int64(sum)
+			continue
+		}
+		off := int64(insns[r.Insn].Offset) + int64(sum)
+		if off > math.MaxInt16 {
+			return fmt.Errorf("kernel field %s.%s is at offset %d, too far for a load instruction",
+				r.Fields[len(r.Fields)-1].Struct, r.Fields[len(r.Fields)-1].Member, off)
+		}
+		insns[r.Insn].Offset = int16(off)
 	}
 	return nil
 }
