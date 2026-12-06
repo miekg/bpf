@@ -88,22 +88,25 @@ func countInsns() asm.Instructions {
 		{OpCode: 0x79, Dst: asm.R1, Src: asm.R10, Offset: -16},                                           // LdXMemDW dst: r1 src: rfp off: -16 imm: 0
 		{OpCode: 0x1f, Dst: asm.R9, Src: asm.R1},                                                         // SubReg dst: r9 src: r1
 		{OpCode: 0x7a, Dst: asm.R10, Offset: -24},                                                        // StMemDW dst: rfp src: r0 off: -24 imm: 0
+		{OpCode: 0x7a, Dst: asm.R10, Offset: -32},                                                        // StMemDW dst: rfp src: r0 off: -32 imm: 0
 		{OpCode: 0x79, Dst: asm.R2, Src: asm.R10, Offset: -16},                                           // LdXMemDW dst: r2 src: rfp off: -16 imm: 0
 		{OpCode: 0x79, Dst: asm.R3, Src: asm.R10, Offset: -8},                                            // LdXMemDW dst: r3 src: rfp off: -8 imm: 0
 		{OpCode: 0xbf, Src: asm.R2},                                                                      // MovReg dst: r0 src: r2
 		{OpCode: 0x7, Constant: 14},                                                                      // AddImm dst: r0 imm: 14
 		asm.Instruction{OpCode: 0x2d, Src: asm.R3, Offset: -1}.WithReference("count.panic"),              // JGTReg dst: r0 off: -1 src: r3 <count.panic>
 		{OpCode: 0x7, Dst: asm.R2, Constant: 12},                                                         // AddImm dst: r2 imm: 12
-		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R2, Offset: -40},                                           // StXMemDW dst: rfp src: r2 off: -40 imm: 0
-		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R3, Offset: -32},                                           // StXMemDW dst: rfp src: r3 off: -32 imm: 0
-		{OpCode: 0x79, Src: asm.R10, Offset: -40},                                                        // LdXMemDW dst: r0 src: rfp off: -40 imm: 0
+		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R2, Offset: -48},                                           // StXMemDW dst: rfp src: r2 off: -48 imm: 0
+		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R3, Offset: -40},                                           // StXMemDW dst: rfp src: r3 off: -40 imm: 0
+		{OpCode: 0x79, Src: asm.R10, Offset: -48},                                                        // LdXMemDW dst: r0 src: rfp off: -48 imm: 0
 		{OpCode: 0xbf, Dst: asm.R4},                                                                      // MovReg dst: r4 src: r0
 		{OpCode: 0x7, Dst: asm.R4, Constant: 2},                                                          // AddImm dst: r4 imm: 2
-		{OpCode: 0x79, Dst: asm.R5, Src: asm.R10, Offset: -32},                                           // LdXMemDW dst: r5 src: rfp off: -32 imm: 0
+		{OpCode: 0x79, Dst: asm.R5, Src: asm.R10, Offset: -40},                                           // LdXMemDW dst: r5 src: rfp off: -40 imm: 0
 		asm.Instruction{OpCode: 0x2d, Dst: asm.R4, Src: asm.R5, Offset: -1}.WithReference("count.panic"), // JGTReg dst: r4 off: -1 src: r5 <count.panic>
 		{OpCode: 0x69, Dst: asm.R8},                                                                      // LdXMemH dst: r8 src: r0 off: 0 imm: 0
 		{OpCode: 0xdc, Dst: asm.R8, Constant: 16},                                                        // SwapBE dst: r8
-		{OpCode: 0x6b, Dst: asm.R10, Src: asm.R8, Offset: -24},                                           // StXMemH dst: rfp src: r8 off: -24 imm: 0
+		{OpCode: 0x6b, Dst: asm.R10, Src: asm.R8, Offset: -32},                                           // StXMemH dst: rfp src: r8 off: -32 imm: 0
+		{OpCode: 0x61, Dst: asm.R5, Src: asm.R10, Offset: -32},                                           // LdXMemW dst: r5 src: rfp off: -32 imm: 0
+		{OpCode: 0x63, Dst: asm.R10, Src: asm.R5, Offset: -24},                                           // StXMemW dst: rfp src: r5 off: -24 imm: 0
 		{OpCode: 0x69, Dst: asm.R8, Src: asm.R10, Offset: -24},                                           // LdXMemH dst: r8 src: rfp off: -24 imm: 0
 		asm.Instruction{OpCode: 0x55, Dst: asm.R8, Offset: -1, Constant: 2048}.WithReference("count.b2"), // JNEImm dst: r8 off: -1 imm: 2048 <count.b2>
 		asm.Instruction{OpCode: 0x79, Src: asm.R10, Offset: -16}.WithSymbol("count.b1"),                  // LdXMemDW dst: r0 src: rfp off: -16 imm: 0
@@ -120,15 +123,15 @@ func countInsns() asm.Instructions {
 		{OpCode: 0xbf, Dst: asm.R8},                                                                      // MovReg dst: r8 src: r0
 		asm.Instruction{OpCode: 0x55, Dst: asm.R8, Offset: -1}.WithReference("count.b4"),                 // JNEImm dst: r8 off: -1 imm: 0 <count.b4>
 		asm.Instruction{OpCode: 0x61, Dst: asm.R5, Src: asm.R10, Offset: -24}.WithSymbol("count.b3"),     // LdXMemW dst: r5 src: rfp off: -24 imm: 0
-		{OpCode: 0x63, Dst: asm.R10, Src: asm.R5, Offset: -48},                                           // StXMemW dst: rfp src: r5 off: -48 imm: 0
+		{OpCode: 0x63, Dst: asm.R10, Src: asm.R5, Offset: -32},                                           // StXMemW dst: rfp src: r5 off: -32 imm: 0
+		{OpCode: 0x7a, Dst: asm.R10, Offset: -48},                                                        // StMemDW dst: rfp src: r0 off: -48 imm: 0
 		{OpCode: 0x7a, Dst: asm.R10, Offset: -40},                                                        // StMemDW dst: rfp src: r0 off: -40 imm: 0
-		{OpCode: 0x7a, Dst: asm.R10, Offset: -32},                                                        // StMemDW dst: rfp src: r0 off: -32 imm: 0
-		{OpCode: 0x7a, Dst: asm.R10, Offset: -40, Constant: 1},                                           // StMemDW dst: rfp src: r0 off: -40 imm: 1
-		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R9, Offset: -32},                                           // StXMemDW dst: rfp src: r9 off: -32 imm: 0
+		{OpCode: 0x7a, Dst: asm.R10, Offset: -48, Constant: 1},                                           // StMemDW dst: rfp src: r0 off: -48 imm: 1
+		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R9, Offset: -40},                                           // StXMemDW dst: rfp src: r9 off: -40 imm: 0
 		{OpCode: 0xbf, Dst: asm.R2, Src: asm.R10},                                                        // MovReg dst: r2 src: rfp
-		{OpCode: 0x7, Dst: asm.R2, Constant: -48},                                                        // AddImm dst: r2 imm: -48
+		{OpCode: 0x7, Dst: asm.R2, Constant: -32},                                                        // AddImm dst: r2 imm: -32
 		{OpCode: 0xbf, Dst: asm.R3, Src: asm.R10},                                                        // MovReg dst: r3 src: rfp
-		{OpCode: 0x7, Dst: asm.R3, Constant: -40},                                                        // AddImm dst: r3 imm: -40
+		{OpCode: 0x7, Dst: asm.R3, Constant: -48},                                                        // AddImm dst: r3 imm: -48
 		asm.Instruction{OpCode: 0x18, Dst: asm.R1, Src: asm.PseudoMapFD}.WithReference("packets"),        // LoadMapPtr dst: r1 fd: 0 <packets>
 		{OpCode: 0xb7, Dst: asm.R4},                                                                      // MovImm dst: r4 imm: 0
 		{OpCode: 0x85, Constant: 2},                                                                      // Call FnMapUpdateElem
