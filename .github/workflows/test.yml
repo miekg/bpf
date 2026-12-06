@@ -1,0 +1,77 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Generate the userland files of the examples
+        run: go generate ./examples/...
+      - name: gofmt
+        run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
+      - run: go vet ./...
+      - run: go vet -tags bpf ./examples/...
+      - run: go test -count 1 -tags bpf ./examples/...
+      - name: Cross-check arm64
+        run: GOARCH=arm64 go vet ./...
+
+  # The compiler tests load programs into the running kernel, so they need
+  # root. The test binary runs "go list" to load the packages it compiles,
+  # which is why PATH is passed through sudo.
+  test:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go generate ./examples/...
+      - name: Test
+        run: go test -exec "sudo -E env PATH=$PATH" -count 1 -v ./compiler ./rt
+      - name: Show dmesg
+        if: failure()
+        run: sudo dmesg | tail -100
+
+  # The same tests on older kernels, each booted in a virtual machine by
+  # vimto (https://github.com/lmb/vimto), as cilium/ebpf's own CI does.
+  #
+  # This job has not been run yet. It is allowed to fail until it has been
+  # seen to work: the tests may need adjusting for what old kernels lack,
+  # and they need the Go toolchain inside the virtual machine.
+  kernels:
+    needs: build
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        kernel: ["6.12", "6.6", "6.1", "5.15"]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go generate ./examples/...
+      - run: go install lmb.io/vimto@latest
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86
+      - run: sudo chmod 0666 /dev/kvm
+      - name: Test on Linux ${{ matrix.kernel }}
+        run: vimto -kernel :${{ matrix.kernel }} -- go test -count 1 -v ./compiler ./rt
