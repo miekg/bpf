@@ -3,6 +3,7 @@ package compiler
 import (
 	"go/types"
 
+	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
 	"golang.org/x/tools/go/ssa"
 )
@@ -25,7 +26,21 @@ var intrinsics = map[string]intrinsic{
 	BPFPkg + ".CurrentTask":        currentTask,
 	BPFPkg + ".KernelPointer":      identity,
 	BPFPkg + ".Arg":                tracingArg,
-	"(*" + BPFPkg + ".XDP).Packet": packet,
+	"(*" + BPFPkg + ".XDP).Packet": packet(0, 4),
+	"(*" + BPFPkg + ".SKB).Packet": packet(76, 80),
+
+	BPFPkg + ".KtimeGetBootNs":             helper(asm.FnKtimeGetBootNs),
+	BPFPkg + ".KtimeGetCoarseNs":           helper(asm.FnKtimeGetCoarseNs),
+	BPFPkg + ".Jiffies64":                  helper(asm.FnJiffies64),
+	BPFPkg + ".GetNumaNodeID":              helper(asm.FnGetNumaNodeId),
+	BPFPkg + ".GetCurrentCgroupID":         helper(asm.FnGetCurrentCgroupId),
+	BPFPkg + ".GetCurrentAncestorCgroupID": helper(asm.FnGetCurrentAncestorCgroupId),
+	BPFPkg + ".SendSignal":                 helper(asm.FnSendSignal),
+	BPFPkg + ".Redirect":                   helper(asm.FnRedirect),
+	BPFPkg + ".StackID":                    stackID,
+	BPFPkg + ".Printf":                     printf,
+	"(*" + BPFPkg + ".XDP).AdjustHead":     resizePacket(asm.FnXdpAdjustHead),
+	"(*" + BPFPkg + ".XDP).AdjustTail":     resizePacket(asm.FnXdpAdjustTail),
 
 	"math/rand/v2.Uint32": helper(asm.FnGetPrandomU32),
 	"math/rand.Uint32":    helper(asm.FnGetPrandomU32),
@@ -33,11 +48,6 @@ var intrinsics = map[string]intrinsic{
 	"math/bits.ReverseBytes16": byteSwap(2),
 	"math/bits.ReverseBytes32": byteSwap(4),
 	"math/bits.ReverseBytes64": byteSwap(8),
-
-	"sync/atomic.AddUint64": atomicAdd(8),
-	"sync/atomic.AddInt64":  atomicAdd(8),
-	"sync/atomic.AddUint32": atomicAdd(4),
-	"sync/atomic.AddInt32":  atomicAdd(4),
 
 	"(encoding/binary.bigEndian).Uint16":    byteOrder(2, true),
 	"(encoding/binary.bigEndian).Uint32":    byteOrder(4, true),
@@ -111,6 +121,36 @@ func tracingArg(g *fgen, v *ssa.Call, args []ssa.Value) {
 	g.set(v, d)
 }
 
+// resizePacket calls a helper that moves the start or end of the packet. The
+// kernel forgets everything it knew about the packet at that point, and so
+// must the compiler: bounds checks made earlier no longer count.
+func resizePacket(fn asm.BuiltinFunc) intrinsic {
+	h := helper(fn)
+	return func(g *fgen, v *ssa.Call, args []ssa.Value) {
+		h(g, v, args)
+		clear(g.pktChecked)
+	}
+}
+
+// stackID compiles bpf.StackID(ctx, &stacks, flags) to bpf_get_stackid.
+func stackID(g *fgen, v *ssa.Call, args []ssa.Value) {
+	var m *Map
+	if gl, ok := args[1].(*ssa.Global); ok {
+		if obj, ok := gl.Object().(*types.Var); ok {
+			m = g.c.maps[obj]
+		}
+	}
+	if m == nil || m.Type != ebpf.StackTrace {
+		g.errorf("the second argument of bpf.StackID is the address of a package-level bpf.StackMap variable")
+		return
+	}
+	g.reg(args[0], asm.R1)
+	g.mapPtr(m, asm.R2)
+	g.reg(args[2], asm.R3)
+	g.emit(asm.FnGetStackid.Call())
+	g.result(v)
+}
+
 // identity compiles a conversion that only exists for Go's type system.
 func identity(g *fgen, v *ssa.Call, args []ssa.Value) {
 	g.set(v, g.use(args[0], asm.R1))
@@ -135,27 +175,151 @@ func memHelper(fn asm.BuiltinFunc) intrinsic {
 }
 
 // packet compiles ctx.Packet(): the slice is the pair data, data_end.
-func packet(g *fgen, v *ssa.Call, args []ssa.Value) {
-	dst := g.loc(v)
-	ctx := g.use(args[0], asm.R1)
-	g.emit(asm.LoadMem(asm.R2, ctx, 0, asm.Word))
-	g.emit(asm.LoadMem(asm.R3, ctx, 4, asm.Word))
-	g.emit(asm.StoreMem(asm.R10, dst.off, asm.R2, asm.DWord))
-	g.emit(asm.StoreMem(asm.R10, dst.off+8, asm.R3, asm.DWord))
+//
+// data and dataEnd are the offsets of those fields in the context.
+func packet(data, dataEnd int16) intrinsic {
+	return func(g *fgen, v *ssa.Call, args []ssa.Value) {
+		dst := g.loc(v)
+		ctx := g.use(args[0], asm.R1)
+		g.emit(asm.LoadMem(asm.R2, ctx, data, asm.Word))
+		g.emit(asm.LoadMem(asm.R3, ctx, dataEnd, asm.Word))
+		g.emit(asm.StoreMem(asm.R10, dst.off, asm.R2, asm.DWord))
+		g.emit(asm.StoreMem(asm.R10, dst.off+8, asm.R3, asm.DWord))
+	}
+}
+
+// isPacketCall reports whether fn is the Packet method of a context.
+func isPacketCall(fn *ssa.Function) bool {
+	if fn == nil {
+		return false
+	}
+	switch fn.RelString(nil) {
+	case "(*" + BPFPkg + ".XDP).Packet", "(*" + BPFPkg + ".SKB).Packet":
+		return true
+	}
+	return false
+}
+
+// The functions and types of sync/atomic, for 32 and 64 bit integers.
+func init() {
+	for name, size := range map[string]int64{"Uint64": 8, "Int64": 8, "Uintptr": 8, "Uint32": 4, "Int32": 4} {
+		ops := map[string]intrinsic{
+			"Add":            atomicAdd(size),
+			"Load":           atomicLoad(size),
+			"Store":          atomicStore(size),
+			"Swap":           atomicSwap(size),
+			"CompareAndSwap": atomicCAS(size),
+		}
+		for op, in := range ops {
+			intrinsics["sync/atomic."+op+name] = in        // atomic.AddUint64(&x, n)
+			intrinsics["(*sync/atomic."+name+")."+op] = in // x.Add(n) on an atomic.Uint64
+		}
+	}
+}
+
+// atomicIns builds an atomic instruction.
+//
+// cilium/ebpf (up to v0.22 at least) loses the operation when it encodes
+// such an instruction: Marshal copies the immediate before it fills in the
+// operation code, so every atomic operation is written out as a plain
+// atomic add. Setting the immediate here as well gives the right encoding,
+// and stays right once that is fixed.
+func atomicIns(op asm.AtomicOp, dst, src asm.Register, size asm.Size, off int16) asm.Instruction {
+	ins := op.Mem(dst, src, size, off)
+	ins.Constant = int64(op >> 8)
+	return ins
+}
+
+// used reports whether the result of a call is read.
+func used(v *ssa.Call) bool {
+	refs := v.Referrers()
+	return refs != nil && len(*refs) > 0
 }
 
 // atomicAdd compiles atomic.AddUint64(&x, n) to an atomic add instruction.
+// When the new value is wanted, the instruction that also fetches the old
+// one is used (Linux 5.12).
 func atomicAdd(size int64) intrinsic {
 	return func(g *fgen, v *ssa.Call, args []ssa.Value) {
-		if refs := v.Referrers(); refs != nil && len(*refs) > 0 {
-			g.errorf("the result of atomic.Add is not available in BPF; read the value back instead")
+		if !used(v) {
+			val := g.use(args[1], asm.R1)
+			base, off := g.ea(g.addrOf(args[0]), size)
+			g.emit(atomicIns(asm.AddAtomic, base, val, asmSize(size), off))
 			return
 		}
+		g.reg(args[1], asm.R2)
+		g.emit(asm.Mov.Reg(asm.R1, asm.R2))
+		base, off := g.ea(g.addrOf(args[0]), size)
+		g.emit(atomicIns(asm.FetchAdd, base, asm.R1, asmSize(size), off)) // R1 = old value
+		g.emit(asm.Add.Reg(asm.R1, asm.R2))
+		g.norm(asm.R1, v.Type())
+		g.set(v, asm.R1)
+	}
+}
+
+// atomicLoad and atomicStore are plain loads and stores: a load or store of
+// an aligned word is atomic.
+func atomicLoad(size int64) intrinsic {
+	return func(g *fgen, v *ssa.Call, args []ssa.Value) {
+		base, off := g.ea(g.addrOf(args[0]), size)
+		d := g.out(v, asm.R1)
+		g.emit(asm.LoadMem(d, base, off, asmSize(size)))
+		g.norm(d, v.Type())
+		g.set(v, d)
+	}
+}
+
+func atomicStore(size int64) intrinsic {
+	return func(g *fgen, v *ssa.Call, args []ssa.Value) {
 		val := g.use(args[1], asm.R1)
 		base, off := g.ea(g.addrOf(args[0]), size)
-		ins := asm.StoreXAdd(base, val, asmSize(size))
-		ins.Offset = off
-		g.emit(ins)
+		g.emit(asm.StoreMem(base, off, val, asmSize(size)))
+	}
+}
+
+// atomicSwap compiles atomic.SwapUint64(&x, new) to the exchange
+// instruction (Linux 5.12).
+func atomicSwap(size int64) intrinsic {
+	return func(g *fgen, v *ssa.Call, args []ssa.Value) {
+		g.reg(args[1], asm.R1)
+		base, off := g.ea(g.addrOf(args[0]), size)
+		g.emit(atomicIns(asm.Xchg, base, asm.R1, asmSize(size), off)) // R1 = old value
+		if used(v) {
+			g.norm(asm.R1, v.Type())
+			g.set(v, asm.R1)
+		}
+	}
+}
+
+// atomicCAS compiles atomic.CompareAndSwapUint64(&x, old, new) to the
+// compare-and-exchange instruction (Linux 5.12), which compares with R0
+// and leaves the value it found there.
+func atomicCAS(size int64) intrinsic {
+	return func(g *fgen, v *ssa.Call, args []ssa.Value) {
+		g.reg(args[1], asm.R2) // old
+		g.reg(args[2], asm.R1) // new
+		base, off := g.ea(g.addrOf(args[0]), size)
+		if base == asm.R0 {
+			g.emit(asm.Mov.Reg(asm.R3, asm.R0))
+			base = asm.R3
+		}
+		g.emit(asm.Mov.Reg(asm.R0, asm.R2))
+		g.emit(atomicIns(asm.CmpXchg, base, asm.R1, asmSize(size), off))
+		if !used(v) {
+			return
+		}
+		// Swapped if what was found equals old. For 32 bit values the
+		// instruction zero-extends R0, so compare the low words.
+		done := g.e.newLabel(g.name)
+		if size == 4 {
+			g.emit(asm.Mov.Reg32(asm.R2, asm.R2))
+			g.emit(asm.Mov.Reg32(asm.R0, asm.R0))
+		}
+		g.emit(asm.Mov.Imm(asm.R4, 1))
+		g.emit(asm.JEq.Reg(asm.R0, asm.R2, done))
+		g.emit(asm.Mov.Imm(asm.R4, 0))
+		g.e.label(done)
+		g.set(v, asm.R4)
 	}
 }
 
@@ -200,8 +364,7 @@ func (g *fgen) sliceLen(x ssa.Value) bool {
 	switch x := x.(type) {
 	case *ssa.Call:
 		// ctx.Packet(): data_end - data.
-		callee := x.Common().StaticCallee()
-		if callee == nil || callee.RelString(nil) != "(*"+BPFPkg+".XDP).Packet" {
+		if !isPacketCall(x.Common().StaticCallee()) {
 			return false
 		}
 		l := g.loc(x)
@@ -253,9 +416,36 @@ func (g *fgen) call(v *ssa.Call) {
 			if m == nil {
 				return
 			}
+			if m.Type == ebpf.Array || m.Type == ebpf.PerCPUArray {
+				g.errorf("map %s: the slots of a //bpf:array map cannot be deleted; store the zero value instead", m.Name)
+				return
+			}
 			g.ptrTo(com.Args[1], asm.R2)
 			g.mapPtr(m, asm.R1)
 			g.emit(asm.FnMapDeleteElem.Call())
+		case "min", "max":
+			// The first value, replaced by each later one that is
+			// smaller (or larger).
+			_, signed := g.intInfo(v.Type())
+			if g.kindOf(v.Type()) != kScalar || isPointer(v.Type()) {
+				g.errorf("%s", why(v.Type()))
+				return
+			}
+			keep := map[bool]asm.JumpOp{false: asm.JLE, true: asm.JSLE}[signed]
+			if b.Name() == "max" {
+				keep = map[bool]asm.JumpOp{false: asm.JGE, true: asm.JSGE}[signed]
+			}
+			g.reg(com.Args[0], asm.R0)
+			for _, a := range com.Args[1:] {
+				y := g.use(a, asm.R1)
+				skip := g.e.newLabel(g.name)
+				g.emit(keep.Reg(asm.R0, y, skip))
+				g.emit(asm.Mov.Reg(asm.R0, y))
+				g.e.label(skip)
+			}
+			g.set(v, asm.R0)
+		case "println", "print":
+			g.println(com.Args, b.Name() == "println")
 		case "len":
 			x := com.Args[0]
 			if g.kindOf(x.Type()) != kSlice || !g.sliceLen(x) {
@@ -346,8 +536,18 @@ func (g *fgen) call(v *ssa.Call) {
 		}
 	}
 	if len(words) > 5 {
-		g.errorf("BPF functions take at most five machine words of arguments")
-		return
+		// Only five registers carry arguments. Keep four, and pass the
+		// rest in a block in this frame that the fifth points to.
+		rest := words[4:]
+		block := g.temp(8 * len(rest))
+		for i, w := range rest {
+			w(asm.R1)
+			g.emit(asm.StoreMem(asm.R10, block.off+int16(8*i), asm.R1, asm.DWord))
+		}
+		words = append(words[:4:4], func(r asm.Register) {
+			g.emit(asm.Mov.Reg(r, asm.R10))
+			g.emit(asm.Add.Imm(r, int32(block.off)))
+		})
 	}
 	for i, w := range words {
 		w(asm.R1 + asm.Register(i))

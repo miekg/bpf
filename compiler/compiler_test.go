@@ -1,9 +1,11 @@
 package compiler
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"math/rand"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,12 +20,16 @@ import (
 	"github.com/cilium/ebpf/asm"
 	"github.com/cilium/ebpf/link"
 	"github.com/cilium/ebpf/rlimit"
+	"golang.org/x/tools/go/packages"
 
 	"github.com/miekg/bpf/bpf"
 	"github.com/miekg/bpf/internal/tests/arith"
 	"github.com/miekg/bpf/internal/tests/lang"
 	"github.com/miekg/bpf/internal/tests/maps"
+	"github.com/miekg/bpf/internal/tests/maptypes"
 	"github.com/miekg/bpf/internal/tests/panics"
+	"github.com/miekg/bpf/internal/tests/resize"
+	"github.com/miekg/bpf/internal/tests/skb"
 	"github.com/miekg/bpf/rt"
 )
 
@@ -111,6 +117,168 @@ func TestLang(t *testing.T) {
 	}
 }
 
+// TestResize runs a program that pushes, pops, trims and grows the packet,
+// and compares the result and the outgoing packet with plain Go.
+func TestResize(t *testing.T) {
+	_, coll := load(t, "../internal/tests/resize")
+	prog := coll.Programs["Run"]
+	rng := rand.New(rand.NewSource(4))
+	sizes := map[int]bool{}
+	for i := 0; i < 400; i++ {
+		pkt := make([]byte, 64)
+		rng.Read(pkt)
+		got, out, err := prog.Test(pkt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := bpf.NewXDP(pkt)
+		want := resize.Run(ctx)
+		if got != want || !bytes.Equal(out, ctx.Packet()) {
+			t.Fatalf("packet %x:\nkernel returned %#x and %x\nGo     returned %#x and %x", pkt, got, out, want, ctx.Packet())
+		}
+		sizes[len(out)] = true
+	}
+	if len(sizes) < 5 {
+		t.Errorf("only saw outgoing packet sizes %v", sizes)
+	}
+}
+
+// TestMapTypes checks array, per-CPU array and longest-prefix-match maps.
+func TestMapTypes(t *testing.T) {
+	r, coll := load(t, "../internal/tests/maptypes")
+	prog := coll.Programs["Run"]
+
+	// Userland fills in the routes.
+	routes := rt.NewMap[maptypes.Prefix, uint32](coll.Maps["Routes"])
+	for prefix, hop := range map[maptypes.Prefix]uint32{
+		{Bits: 8, Addr: [4]byte{10}}:           100,
+		{Bits: 16, Addr: [4]byte{10, 1}}:       200,
+		{Bits: 24, Addr: [4]byte{10, 1, 2}}:    300,
+		{Bits: 32, Addr: [4]byte{10, 1, 2, 3}}: 400,
+	} {
+		if err := routes.Put(prefix, hop); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	sizes := map[uint32]uint64{}
+	hits := map[uint32]uint32{}
+	misses := uint64(0)
+	for i, tc := range []struct {
+		addr [4]byte
+		hop  uint32
+	}{
+		{[4]byte{10, 9, 9, 9}, 100},
+		{[4]byte{10, 1, 9, 9}, 200},
+		{[4]byte{10, 1, 2, 9}, 300},
+		{[4]byte{10, 1, 2, 3}, 400},
+		{[4]byte{11, 1, 2, 3}, 0},
+		{[4]byte{192, 168, 0, 1}, 0},
+	} {
+		pkt := make([]byte, 64)
+		pkt[0], pkt[1] = byte(i*3), byte(i+1)
+		copy(pkt[2:], tc.addr[:])
+		got, _, err := prog.Test(pkt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != tc.hop {
+			t.Errorf("%v: got next hop %d, want %d", tc.addr, got, tc.hop)
+		}
+		sizes[uint32(pkt[0]&7)] += uint64(pkt[1])
+		hits[uint32(pkt[0]&3)]++
+		if tc.hop == 0 {
+			misses++
+		}
+	}
+	same(t, "Misses", get[uint64](newVars(t, r, coll), "Misses"), misses)
+
+	// An array map has all its slots from the start; unused ones are zero.
+	n := 0
+	for k, v := range rt.NewMap[uint32, uint64](coll.Maps["Sizes"]).All() {
+		n++
+		if v != sizes[k] {
+			t.Errorf("Sizes[%d] = %d, want %d", k, v, sizes[k])
+		}
+	}
+	if n != 8 {
+		t.Errorf("the array has %d slots, want 8", n)
+	}
+	for k, vals := range rt.NewPerCPUMap[uint32, uint32](coll.Maps["Hits"]).All() {
+		if rt.Sum(vals) != hits[k] {
+			t.Errorf("Hits[%d] = %d over all CPUs, want %d", k, rt.Sum(vals), hits[k])
+		}
+	}
+}
+
+// TestStacks records the kernel stack of a system call and reads it back.
+func TestStacks(t *testing.T) {
+	r, coll := load(t, "../internal/tests/stacks")
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	for i := 0; i < 3; i++ {
+		if _, err := coll.Programs["Run"].Run(&ebpf.RunOptions{Context: make([]byte, 64)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	id := get[int64](newVars(t, r, coll), "Last")
+	if id < 0 {
+		t.Skipf("the kernel could not record a stack here (error %d)", id)
+	}
+	frames, ok := rt.NewStackMap(coll.Maps["Stacks"]).Lookup(id)
+	if !ok || len(frames) == 0 {
+		t.Fatalf("stack %d: no frames (found %v)", id, ok)
+	}
+	for _, pc := range frames {
+		if pc < 0xffff000000000000 {
+			t.Errorf("frame %#x is not a kernel address", pc)
+		}
+	}
+	if n, _ := rt.NewMap[int64, uint64](coll.Maps["Counts"]).Get(id); n != 3 {
+		t.Errorf("the stack was counted %d times, want 3: equal stacks must get the same id", n)
+	}
+	t.Logf("stack %d has %d frames", id, len(frames))
+}
+
+// TestPrintf runs a program that prints and looks for its lines in the
+// kernel's trace buffer.
+func TestPrintf(t *testing.T) {
+	_, coll := load(t, "../internal/tests/printf")
+	trace := ""
+	for _, dir := range []string{"/sys/kernel/tracing", "/sys/kernel/debug/tracing"} {
+		if _, err := os.Stat(dir + "/trace"); err == nil {
+			trace = dir + "/trace"
+		}
+	}
+	if trace == "" {
+		dir := t.TempDir()
+		if err := syscall.Mount("tracefs", dir, "tracefs", 0, ""); err != nil {
+			t.Skip("the program loads, but tracefs is not available to read its output:", err)
+		}
+		defer syscall.Unmount(dir, 0)
+		trace = dir + "/trace"
+	}
+	pkt := make([]byte, 64)
+	pkt[0], pkt[1], pkt[2], pkt[3], pkt[4] = 3, 0x2a, 42, 0xfd, 9
+	if _, _, err := coll.Programs["Run"].Test(pkt); err != nil {
+		t.Fatal(err)
+	}
+	out, err := os.ReadFile(trace)
+	if err != nil {
+		t.Skip("cannot read the trace buffer:", err)
+	}
+	for _, want := range []string{
+		"printf-test -197 2a000000beef go2bpf|",
+		"printf-test width 00042 -3  end 100%",
+		"printf-test no values",
+		"printf-test println 9 1 -7",
+	} {
+		if !strings.Contains(string(out), want) {
+			t.Errorf("the trace buffer does not contain %q", want)
+		}
+	}
+}
+
 // TestMaps feeds the same packets to the kernel program and to the Go
 // function, then compares every kernel map with the corresponding Go map.
 func TestMaps(t *testing.T) {
@@ -158,6 +326,14 @@ func TestMaps(t *testing.T) {
 	same(t, "Hist", rt.NewVar[[4]uint16](data, offset["Hist"]).Load(), maps.Hist)
 	same(t, "Last", rt.NewVar[maps.Flow](data, offset["Last"]).Load(), maps.Last)
 	same(t, "Hits", rt.NewVar[struct{ A, B uint32 }](data, offset["Hits"]).Load(), maps.Hits)
+	same(t, "Stored", rt.NewVar[uint32](data, offset["Stored"]).Load(), maps.Stored)
+	same(t, "Swapped", rt.NewVar[uint32](data, offset["Swapped"]).Load(), maps.Swapped)
+	same(t, "Cas", rt.NewVar[uint32](data, offset["Cas"]).Load(), maps.Cas)
+	same(t, "CasHits", rt.NewVar[uint64](data, offset["CasHits"]).Load(), maps.CasHits)
+	same(t, "Typed", rt.NewVar[int32](data, offset["Typed"]).Load(), maps.Typed.Load())
+	if maps.CasHits == 0 || maps.CasHits == 500 {
+		t.Errorf("compare-and-swap succeeded %d times out of 500; expected a mix", maps.CasHits)
+	}
 	if maps.Packets != 500 || maps.Over == -1000 {
 		t.Errorf("variables were not exercised: Packets=%d Over=%d", maps.Packets, maps.Over)
 	}
@@ -656,4 +832,251 @@ func TestFentry(t *testing.T) {
 	}
 	same(t, "Returns", get[uint64](v, "Returns"), 1)
 	same(t, "result (the new file descriptor)", get[int64](v, "Result"), int64(fd))
+}
+
+// TestSKB runs a TC program and a cgroup socket-buffer program in the
+// kernel and as plain Go, comparing results, outgoing packets and maps.
+func TestSKB(t *testing.T) {
+	_, coll := load(t, "../internal/tests/skb")
+	rng := rand.New(rand.NewSource(5))
+	verdicts := map[uint32]int{}
+	for i := 0; i < 500; i++ {
+		pkt := make([]byte, 64)
+		rng.Read(pkt)
+		if i%8 != 0 {
+			pkt[12], pkt[13] = 0x08, 0x00 // IPv4
+		}
+		pkt[14] = 0x45
+		pkt[23] &= 3 // few protocols
+		if i%3 == 0 {
+			pkt[15], pkt[22] = 0xfc, byte(i%4) // marked, with a small TTL
+		}
+
+		got, out, err := coll.Programs["Ingress"].Test(pkt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := bpf.NewSKB(pkt)
+		want := uint32(skb.Ingress(ctx))
+		if got != want || !bytes.Equal(out, ctx.Packet()) {
+			t.Fatalf("tc, packet %x:\nkernel returned %d and %x\nGo     returned %d and %x", pkt, got, out, want, ctx.Packet())
+		}
+		verdicts[got]++
+
+		if pkt[12] != 0x08 || pkt[13] != 0x00 {
+			continue // the cgroup program only sees IP packets
+		}
+		got, _, err = coll.Programs["Egress"].Test(pkt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The kernel hands a cgroup program the packet without its
+		// Ethernet header.
+		if want := uint32(skb.Egress(bpf.NewSKB(pkt[14:]))); got != want {
+			t.Fatalf("cgroup_skb, packet %x: kernel returned %d, Go %d", pkt, got, want)
+		}
+	}
+	if verdicts[0] == 0 || verdicts[2] == 0 {
+		t.Errorf("the TC program gave verdicts %v; expected both pass and drop", verdicts)
+	}
+	equal(t, "ByProto", rt.NewMap[uint8, uint64](coll.Maps["ByProto"]), skb.ByProto)
+	equal(t, "Egressed", rt.NewMap[uint8, uint64](coll.Maps["Egressed"]), skb.Egressed)
+
+	// Attach the TC program to the loopback interface and send a packet.
+	lo, err := net.InterfaceByName("lo")
+	if err != nil {
+		t.Skip("no loopback interface:", err)
+	}
+	l, err := link.AttachTCX(link.TCXOptions{Program: coll.Programs["Ingress"], Interface: lo.Index, Attach: ebpf.AttachTCXIngress})
+	if err != nil {
+		t.Skip("the programs run, but this kernel cannot attach to tcx:", err)
+	}
+	defer l.Close()
+	byProto := rt.NewMap[uint8, uint64](coll.Maps["ByProto"])
+	before, _ := byProto.Get(17)
+	conn, err := net.Dial("udp", "127.0.0.1:9")
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.Write([]byte("hello"))
+	conn.Close()
+	time.Sleep(50 * time.Millisecond)
+	if after, _ := byProto.Get(17); after <= before {
+		t.Errorf("the attached TC program did not count the UDP packet (%d before, %d after)", before, after)
+	}
+}
+
+// cgroup2 returns the path of a cgroup v2 hierarchy, mounting one if needed.
+func cgroup2(t *testing.T) string {
+	t.Helper()
+	if _, err := os.Stat("/sys/fs/cgroup/cgroup.controllers"); err == nil {
+		return "/sys/fs/cgroup"
+	}
+	dir := t.TempDir()
+	if err := syscall.Mount("none", dir, "cgroup2", 0, ""); err != nil {
+		t.Skip("no cgroup v2 hierarchy and cannot mount one:", err)
+	}
+	t.Cleanup(func() { syscall.Unmount(dir, 0) })
+	return dir
+}
+
+// TestCgroup attaches a connect4 program to the root cgroup and checks that
+// it sees this process connect.
+func TestCgroup(t *testing.T) {
+	r, coll := load(t, "../internal/tests/cgroup")
+	v := newVars(t, r, coll)
+	rt.NewVar[uint32](v.data, v.offset["Target"]).Store(uint32(os.Getpid()))
+
+	l, err := link.AttachCgroup(link.CgroupOptions{Path: cgroup2(t), Program: coll.Programs["Connect"], Attach: ebpf.AttachCGroupInet4Connect})
+	if err != nil {
+		t.Skip("the program loads, but cannot be attached to the cgroup:", err)
+	}
+	defer l.Close()
+
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	conn, err := net.Dial("tcp4", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+
+	same(t, "Connects", get[uint64](v, "Connects"), 1)
+	same(t, "port connected to", get[uint16](v, "LastPort"), uint16(ln.Addr().(*net.TCPAddr).Port))
+	same(t, "address connected to", get[uint32](v, "LastIP"), 0x7f000001)
+}
+
+// TestUprobe compiles a small C program, attaches to one of its functions
+// and runs it.
+func TestUprobe(t *testing.T) {
+	if runtime.GOARCH != "amd64" {
+		t.Skip("the test program reads amd64 registers")
+	}
+	cc, err := exec.LookPath("cc")
+	if err != nil {
+		t.Skip("no C compiler to build a program to probe")
+	}
+	dir := t.TempDir()
+	src := filepath.Join(dir, "prog.c")
+	os.WriteFile(src, []byte(`
+__attribute__((noinline)) long target(long x) { return x * 2 + 1; }
+int main(void) {
+	volatile long sum = 0;
+	for (long i = 1; i <= 5; i++) sum += target(i * 1000);
+	return sum == 0;
+}`), 0o644)
+	bin := filepath.Join(dir, "prog")
+	if out, err := exec.Command(cc, "-O1", "-o", bin, src).CombinedOutput(); err != nil {
+		t.Skipf("cannot build the program to probe: %v\n%s", err, out)
+	}
+
+	r, coll := load(t, "../internal/tests/uprobe")
+	ex, err := link.OpenExecutable(bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enter, err := ex.Uprobe("target", coll.Programs["Enter"], nil)
+	if err != nil {
+		t.Skip("the programs load, but the uprobe cannot be attached:", err)
+	}
+	defer enter.Close()
+	exit, err := ex.Uretprobe("target", coll.Programs["Exit"], nil)
+	if err != nil {
+		t.Skip("the programs load, but the uretprobe cannot be attached:", err)
+	}
+	defer exit.Close()
+
+	if err := exec.Command(bin).Run(); err != nil {
+		t.Fatal(err)
+	}
+	v := newVars(t, r, coll)
+	same(t, "Calls", get[uint64](v, "Calls"), 5)
+	same(t, "last argument", get[uint64](v, "LastArg"), 5000)
+	same(t, "Returns", get[uint64](v, "Returns"), 5)
+	same(t, "last result", get[uint64](v, "LastResult"), 10001)
+}
+
+// TestProfile samples this process with a perf event program and checks
+// that it recorded user stacks.
+func TestProfile(t *testing.T) {
+	r, coll := load(t, "../internal/tests/profile")
+	v := newVars(t, r, coll)
+	rt.NewVar[uint32](v.data, v.offset["Target"]).Store(uint32(os.Getpid()))
+
+	p, err := rt.AttachProfile(coll.Programs["Sample"], 997)
+	if err != nil {
+		t.Skip("the program loads, but perf events are not available:", err)
+	}
+	// Keep a CPU busy for a while.
+	x := uint64(1)
+	for end := time.Now().Add(300 * time.Millisecond); time.Now().Before(end); {
+		for i := 0; i < 1000; i++ {
+			x = x*6364136223846793005 + 1442695040888963407
+		}
+	}
+	p.Close()
+
+	samples := get[uint64](v, "Samples")
+	if samples == 0 {
+		t.Fatalf("no samples in 300ms at 997 Hz (x=%d)", x)
+	}
+	stacks := rt.NewStackMap(coll.Maps["Stacks"])
+	mine, deepest := uint64(0), 0
+	for id, n := range rt.NewMap[int64, uint64](coll.Maps["Counts"]).All() {
+		mine += n
+		if frames, ok := stacks.Lookup(id); ok {
+			deepest = max(deepest, len(frames))
+		}
+	}
+	if mine == 0 || deepest == 0 {
+		t.Errorf("%d samples, but %d of this process with stacks up to %d frames", samples, mine, deepest)
+	}
+	t.Logf("%d samples, %d of this process, user stacks up to %d frames", samples, mine, deepest)
+}
+
+// TestGeneratedCode generates the userland file for every test package and
+// example and type-checks it together with the package, without writing it
+// to disk. This covers the attach helpers of all program types.
+func TestGeneratedCode(t *testing.T) {
+	if testing.Short() {
+		t.Skip("type-checking every package takes a while")
+	}
+	dirs, _ := filepath.Glob("../internal/tests/*")
+	examples, _ := filepath.Glob("../examples/*")
+	for _, dir := range append(dirs, examples...) {
+		if filepath.Base(dir) == "bad" {
+			continue
+		}
+		r, err := Compile(dir)
+		if err != nil {
+			if strings.Contains(err.Error(), "build constraints exclude all Go files") {
+				continue // a package for another architecture
+			}
+			t.Errorf("%s: %v", dir, err)
+			continue
+		}
+		src, err := r.Generate()
+		if err != nil {
+			t.Errorf("%s: %v", dir, err)
+			continue
+		}
+		abs, _ := filepath.Abs(dir)
+		pkgs, err := packages.Load(&packages.Config{
+			Mode: packages.NeedName | packages.NeedFiles | packages.NeedCompiledGoFiles |
+				packages.NeedImports | packages.NeedTypes | packages.NeedSyntax | packages.NeedTypesInfo,
+			Dir:     dir,
+			Overlay: map[string][]byte{filepath.Join(abs, GenName): src},
+		}, ".")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, pkg := range pkgs {
+			for _, e := range pkg.Errors {
+				t.Errorf("%s: generated code does not compile: %v", dir, e)
+			}
+		}
+	}
 }

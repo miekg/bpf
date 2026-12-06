@@ -7,7 +7,9 @@ package rt
 import (
 	"errors"
 	"fmt"
+	"io"
 	"iter"
+	"os"
 	"sync"
 	"unsafe"
 
@@ -122,4 +124,21 @@ func (c *Chan[T]) Close() error {
 		err = c.rd.Close()
 	})
 	return err
+}
+
+// Trace opens the kernel's trace pipe, where bpf.Printf and println write.
+// Reading blocks until there is output; the pipe is shared by every BPF
+// program on the machine.
+func Trace() (io.ReadCloser, error) {
+	var first error
+	for _, path := range []string{"/sys/kernel/tracing/trace_pipe", "/sys/kernel/debug/tracing/trace_pipe"} {
+		f, err := os.Open(path)
+		if err == nil {
+			return f, nil
+		}
+		if first == nil {
+			first = err
+		}
+	}
+	return nil, fmt.Errorf("cannot open the trace pipe (is tracefs mounted on /sys/kernel/tracing?): %w", first)
 }

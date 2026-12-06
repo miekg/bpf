@@ -53,6 +53,10 @@ var (
 	Hist    [4]uint16         // array with a run-time index
 	Last    Flow              // struct
 	Hits    struct{ A, B uint32 }
+
+	Stored, Swapped, Cas uint32
+	CasHits              uint64
+	Typed                atomic.Int32 // an atomic type instead of functions
 )
 
 //bpf:xdp
@@ -61,7 +65,19 @@ func Run(ctx *bpf.XDP) int {
 	first, proto := pkt[0], pkt[1]
 	port := uint16(pkt[2])<<8 | uint16(pkt[3])
 
-	atomic.AddUint64(&Packets, 1)
+	// sync/atomic on package-level variables.
+	n := atomic.AddUint64(&Packets, 1) // the new value
+	if atomic.LoadUint64(&Packets) != n {
+		Over -= 100
+	}
+	atomic.StoreUint32(&Stored, uint32(first)*3)
+	old := atomic.SwapUint32(&Swapped, uint32(proto))
+	if atomic.CompareAndSwapUint32(&Cas, old, uint32(first)) {
+		CasHits++
+	}
+	if Typed.Add(int32(first)-100) < -500 {
+		Typed.Store(Typed.Load() / 2)
+	}
 	Sum += uint32(first) * 3
 	if first > Limit {
 		Over++

@@ -113,11 +113,19 @@ type fgen struct {
 	phiTmp  map[*ssa.Phi]loc
 	homes   map[ssa.Value]asm.Register // values kept in R6-R9
 	elide   map[ssa.Value]bool         // struct loads folded into their only use
-	fused   map[ssa.Value]bool         // comparisons folded into the branch
-	callees []*ssa.Function
-	panics  bool
-	pos     token.Pos // position of the instruction being compiled
-	tooBig  bool
+
+	// A call to bpf.Printf builds a []any of its arguments. That slice is
+	// never materialised: skip marks the instructions that build it, fwd
+	// says which call reads a value that was boxed for it, and printfArgs
+	// lists the values of each call.
+	skip       map[ssa.Instruction]bool
+	fwd        map[ssa.Instruction]ssa.Instruction
+	printfArgs map[*ssa.Call][]ssa.Value
+	fused      map[ssa.Value]bool // comparisons folded into the branch
+	callees    []*ssa.Function
+	panics     bool
+	pos        token.Pos // position of the instruction being compiled
+	tooBig     bool
 
 	// Frame space is reused once a value is dead. freeAfter lists the
 	// values whose last use is a given instruction.
@@ -145,7 +153,11 @@ func newFgen(c *compiler, e *emitter, f *ssa.Function, entry bool) *fgen {
 		phiTmp:  map[*ssa.Phi]loc{},
 		homes:   map[ssa.Value]asm.Register{},
 		elide:   map[ssa.Value]bool{},
-		fused:   map[ssa.Value]bool{},
+
+		skip:       map[ssa.Instruction]bool{},
+		fwd:        map[ssa.Instruction]ssa.Instruction{},
+		printfArgs: map[*ssa.Call][]ssa.Value{},
+		fused:      map[ssa.Value]bool{},
 
 		typedMemo: map[ssa.Value]bool{},
 		freeAfter: map[ssa.Instruction][]ssa.Value{},
@@ -980,62 +992,75 @@ func (g *fgen) run() {
 	g.pos = f.Pos()
 	g.e.funcs = append(g.e.funcs, g.funcInfo())
 	g.e.label(g.name)
-	// Take the parameters: R1-R5 hold up to five words. A struct or array
-	// arrives as a pointer to the caller's copy and is copied into this
-	// frame, which gives it Go's value semantics.
-	word := 0
+	// Take the parameters. Each is one machine word, or two for a slice;
+	// a struct or array arrives as a pointer to the caller's copy and is
+	// copied into this frame, which gives it Go's value semantics. Up to
+	// five words come in R1-R5. When there are more, R1-R4 carry the first
+	// four and R5 points to a block in the caller's frame with the rest.
 	if g.entry && g.resultsViaPtr(f.Signature) {
 		g.c.errorf(f.Pos(), "a BPF program returns a single integer")
 	}
 	g.viaPtr = !g.entry && g.c.resultPtr(g, f)
+	type word struct {
+		p    *ssa.Parameter
+		k    kind
+		part int16 // which word of the parameter
+	}
+	var words []word
 	if g.viaPtr {
-		g.retPtr = g.alloc(8)
-		g.emit(asm.StoreMem(asm.R10, g.retPtr.off, asm.R1, asm.DWord))
-		word++
+		words = append(words, word{})
 	}
-	type byPtr struct {
-		p   *ssa.Parameter
-		reg asm.Register
-	}
-	var structs []byPtr
 	for _, p := range f.Params {
-		k := g.kindOf(p.Type())
-		n := g.slotSize(p.Type()) / 8
-		if k == kAgg {
-			n = 1
-		}
-		if k != kScalar && k != kSlice && k != kAgg {
-			g.c.errorf(p.Pos(), "parameter %s: %s", p.Name(), why(p.Type()))
-			continue
-		}
-		if word+n > 5 {
-			g.c.errorf(p.Pos(), "%s: BPF functions take at most five machine words of arguments", g.name)
-			break
-		}
-		switch k {
-		case kScalar:
-			g.set(p, asm.R1+asm.Register(word))
-			word++
-		case kAgg:
-			structs = append(structs, byPtr{p, asm.R1 + asm.Register(word)})
-			word++
+		switch k := g.kindOf(p.Type()); k {
+		case kScalar, kAgg:
+			words = append(words, word{p, k, 0})
+		case kSlice:
+			words = append(words, word{p, k, 0}, word{p, k, 1})
 		default:
-			l := g.loc(p)
-			for i := 0; i < n; i++ {
-				g.emit(asm.StoreMem(asm.R10, l.off+int16(8*i), asm.R1+asm.Register(word), asm.DWord))
-				word++
-			}
+			g.c.errorf(p.Pos(), "parameter %s: %s", p.Name(), why(p.Type()))
 		}
 	}
-	// Copy the structs last, highest register first: copying uses R5 as
-	// its temporary.
-	for i := len(structs) - 1; i >= 0; i-- {
-		p, src := structs[i].p, structs[i].reg
-		if src == asm.R5 {
-			g.emit(asm.Mov.Reg(asm.R0, asm.R5))
-			src = asm.R0
+	inRegs := len(words)
+	var block loc
+	if len(words) > 5 {
+		inRegs = 4
+		block = g.alloc(8)
+		g.emit(asm.StoreMem(asm.R10, block.off, asm.R5, asm.DWord))
+	}
+	take := func(w word, r asm.Register) {
+		switch {
+		case w.p == nil: // the hidden result pointer
+			g.retPtr = g.alloc(8)
+			g.emit(asm.StoreMem(asm.R10, g.retPtr.off, r, asm.DWord))
+		case w.k == kScalar:
+			g.set(w.p, r)
+		case w.k == kSlice:
+			g.emit(asm.StoreMem(asm.R10, g.loc(w.p).off+8*w.part, r, asm.DWord))
 		}
-		g.copyMem(asm.R10, g.loc(p).off, src, 0, g.memSize(p.Type()), g.alignOf(p.Type()))
+	}
+	for i, w := range words[:inRegs] {
+		take(w, asm.R1+asm.Register(i))
+	}
+	// Copy the structs after the other words are safe, highest register
+	// first: copying uses R5 as its temporary.
+	for i := inRegs - 1; i >= 0; i-- {
+		if w := words[i]; w.k == kAgg {
+			src := asm.R1 + asm.Register(i)
+			if src == asm.R5 {
+				g.emit(asm.Mov.Reg(asm.R0, asm.R5))
+				src = asm.R0
+			}
+			g.copyMem(asm.R10, g.loc(w.p).off, src, 0, g.memSize(w.p.Type()), g.alignOf(w.p.Type()))
+		}
+	}
+	for i, w := range words[inRegs:] {
+		g.emit(asm.LoadMem(asm.R0, asm.R10, block.off, asm.DWord))
+		g.emit(asm.LoadMem(asm.R1, asm.R0, int16(8*i), asm.DWord))
+		if w.k == kAgg {
+			g.copyMem(asm.R10, g.loc(w.p).off, asm.R1, 0, g.memSize(w.p.Type()), g.alignOf(w.p.Type()))
+		} else {
+			take(w, asm.R1)
+		}
 	}
 	if len(f.FreeVars) > 0 {
 		g.c.errorf(f.Pos(), "closures are not supported in BPF")
@@ -1209,12 +1234,17 @@ func (g *fgen) funcInfo() rt.Func {
 				rt.Param{Name: p.Name() + "_end", Pointer: true})
 		}
 	}
+	if len(fn.Params) > 5 {
+		// As passed: four words in registers and a pointer to the rest.
+		fn.Params = append(fn.Params[:4:4], rt.Param{Name: "more", Pointer: true})
+	}
 	return fn
 }
 
 // prepare decides which loads and comparisons fold into their only use, and
 // which phis need a temporary.
 func (g *fgen) prepare() {
+	g.findPrintfs()
 	for _, b := range g.f.Blocks {
 		// Phis that read other phis of the same block must be assigned in
 		// parallel, through temporaries.
@@ -1304,6 +1334,11 @@ func (g *fgen) useSites(v ssa.Value, out *[]ssa.Instruction) {
 		switch r := r.(type) {
 		case *ssa.DebugRef:
 			continue
+		case *ssa.MakeInterface:
+			if call, ok := g.fwd[r]; ok {
+				*out = append(*out, call) // read by the Printf call
+				continue
+			}
 		case *ssa.FieldAddr:
 			g.useSites(r, out)
 			continue
@@ -1459,6 +1494,9 @@ func hasPhi(b *ssa.BasicBlock) bool {
 }
 
 func (g *fgen) instr(ins ssa.Instruction) {
+	if g.skip[ins] {
+		return
+	}
 	switch v := ins.(type) {
 	case *ssa.DebugRef:
 	case *ssa.Alloc:
@@ -1731,12 +1769,40 @@ func (g *fgen) binop(v *ssa.BinOp) {
 		if !yConst {
 			g.emit(asm.JEq.Imm(y, 0, g.panicLabel()))
 		}
-		op := map[bool]asm.ALUOp{false: asm.Div, true: asm.SDiv}[signed]
+		op := asm.Div
 		if v.Op == token.REM {
-			op = map[bool]asm.ALUOp{false: asm.Mod, true: asm.SMod}[signed]
+			op = asm.Mod
 		}
-		w = work(y)
-		g.emit(op.Reg(w, y))
+		if !signed {
+			w = work(y)
+			g.emit(op.Reg(w, y))
+			break
+		}
+		// Signed division. BPF only got signed divide instructions in
+		// Linux 6.6, so divide the magnitudes and fix up the sign, which
+		// works on every kernel: the quotient is negative when the signs
+		// differ, the remainder takes the sign of the dividend.
+		g.emit(asm.Mov.Reg(asm.R5, x))
+		if v.Op == token.QUO {
+			g.emit(asm.Xor.Reg(asm.R5, y))
+		}
+		g.emit(asm.Mov.Reg(asm.R0, x))
+		g.emit(asm.Mov.Reg(asm.R4, y))
+		for _, r := range []asm.Register{asm.R0, asm.R4} {
+			pos := g.e.newLabel(g.name)
+			g.emit(asm.JSGE.Imm(r, 0, pos))
+			g.emit(asm.Neg.Imm(r, 0))
+			g.e.label(pos)
+		}
+		g.emit(op.Reg(asm.R0, asm.R4))
+		pos := g.e.newLabel(g.name)
+		g.emit(asm.JSGE.Imm(asm.R5, 0, pos))
+		g.emit(asm.Neg.Imm(asm.R0, 0))
+		g.e.label(pos)
+		w = g.out(v, asm.R0)
+		if w != asm.R0 {
+			g.emit(asm.Mov.Reg(w, asm.R0))
+		}
 	case v.Op == token.SHL || v.Op == token.SHR:
 		arith := v.Op == token.SHR && signed
 		op := asm.RSh

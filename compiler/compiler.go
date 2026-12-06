@@ -41,10 +41,28 @@ type Map struct {
 	Value      types.Type   // element type (pointer removed for map[K]*V)
 	ValuePtr   bool         // declared as map[K]*V
 	PerCPU     bool         // //bpf:percpu: one value per CPU
+	Flags      uint32       // map creation flags
 	KeySize    uint32
 	ValueSize  uint32
 	MaxEntries uint32
 	Pos        token.Pos
+}
+
+// sockAddrHooks are the points a cgroup socket address program can attach
+// to.
+var sockAddrHooks = map[string]ebpf.AttachType{
+	"connect4":     ebpf.AttachCGroupInet4Connect,
+	"connect6":     ebpf.AttachCGroupInet6Connect,
+	"bind4":        ebpf.AttachCGroupInet4Bind,
+	"bind6":        ebpf.AttachCGroupInet6Bind,
+	"sendmsg4":     ebpf.AttachCGroupUDP4Sendmsg,
+	"sendmsg6":     ebpf.AttachCGroupUDP6Sendmsg,
+	"recvmsg4":     ebpf.AttachCGroupUDP4Recvmsg,
+	"recvmsg6":     ebpf.AttachCGroupUDP6Recvmsg,
+	"getpeername4": ebpf.AttachCgroupInet4GetPeername,
+	"getpeername6": ebpf.AttachCgroupInet6GetPeername,
+	"getsockname4": ebpf.AttachCgroupInet4GetSockname,
+	"getsockname6": ebpf.AttachCgroupInet6GetSockname,
 }
 
 // attachTo is the kernel function or tracepoint a BTF-typed program is
@@ -73,12 +91,13 @@ type Global struct {
 // Program is one compiled entry point.
 type Program struct {
 	Name   string
-	Kind   string // xdp, tracepoint, raw_tracepoint, tp_btf, kprobe, kretprobe, fentry, fexit
-	Attach string // tracepoint "group/name", tracepoint name or kernel function
+	Kind   string // the //bpf: directive: xdp, tc, tracepoint, kprobe, ...
+	Attach string // its argument: a tracepoint, a function, a direction, a hook
 	Type   ebpf.ProgramType
 
-	// AttachType is set for fentry, fexit and tp_btf programs, which the
-	// kernel type-checks against the function or tracepoint in Attach.
+	// AttachType is the kernel attach type, for the program types that
+	// have one. fentry, fexit and tp_btf programs are also type-checked
+	// against the function or tracepoint in Attach when they are loaded.
 	AttachType ebpf.AttachType
 	Insns      asm.Instructions
 
@@ -123,6 +142,7 @@ func (r *Result) CollectionSpec() (*ebpf.CollectionSpec, error) {
 			KeySize:    m.KeySize,
 			ValueSize:  m.ValueSize,
 			MaxEntries: m.MaxEntries,
+			Flags:      m.Flags,
 		}
 		if m.Type == ebpf.RingBuf {
 			ms.ValueSize = 0 // records are sized per send
@@ -162,6 +182,7 @@ type compiler struct {
 
 	btfProg  bool                       // the program being compiled is fentry, fexit or tp_btf
 	panicky  map[*ssa.Function]bool     // see mayPanic
+	strings  map[string]int64           // format strings placed in the data map
 	sources  map[string][]string        // source files, by line
 	kernel   map[*types.TypeName]string // //bpf:kernel structs
 	inits    map[*types.Var]ast.Expr    // initialisers of package-level variables
@@ -226,6 +247,7 @@ func Compile(dir string) (*Result, error) {
 
 		sources: map[string][]string{},
 		panicky: map[*ssa.Function]bool{},
+		strings: map[string]int64{},
 		kernel:  map[*types.TypeName]string{},
 		inits:   map[*types.Var]ast.Expr{},
 		globals: map[*types.Var]*Global{},
@@ -296,8 +318,43 @@ func Compile(dir string) (*Result, error) {
 			if e.attach == "" {
 				c.errorf(e.decl.Pos(), "//bpf:%s needs the name of a kernel function or tracepoint, for example //bpf:fentry do_sys_openat2", e.kind)
 			}
+		case "uprobe", "uretprobe":
+			// //bpf:uprobe [path:]symbol
+			p.Type = ebpf.Kprobe
+			if e.attach == "" {
+				c.errorf(e.decl.Pos(), "//bpf:%s needs a symbol, optionally with the executable: //bpf:%s /bin/bash:readline", e.kind, e.kind)
+			}
+		case "perf_event":
+			p.Type = ebpf.PerfEvent
+		case "tc":
+			p.Type = ebpf.SchedCLS
+			switch e.attach {
+			case "ingress":
+				p.AttachType = ebpf.AttachTCXIngress
+			case "egress":
+				p.AttachType = ebpf.AttachTCXEgress
+			default:
+				c.errorf(e.decl.Pos(), "//bpf:tc needs a direction: //bpf:tc ingress or //bpf:tc egress")
+			}
+		case "cgroup_skb":
+			p.Type = ebpf.CGroupSKB
+			switch e.attach {
+			case "ingress":
+				p.AttachType = ebpf.AttachCGroupInetIngress
+			case "egress":
+				p.AttachType = ebpf.AttachCGroupInetEgress
+			default:
+				c.errorf(e.decl.Pos(), "//bpf:cgroup_skb needs a direction: //bpf:cgroup_skb ingress or //bpf:cgroup_skb egress")
+			}
+		case "cgroup_sock_addr":
+			p.Type = ebpf.CGroupSockAddr
+			at, ok := sockAddrHooks[e.attach]
+			if !ok {
+				c.errorf(e.decl.Pos(), "//bpf:cgroup_sock_addr needs a hook: connect4, connect6, bind4, bind6, sendmsg4, sendmsg6, recvmsg4, recvmsg6, getpeername4, getpeername6, getsockname4 or getsockname6")
+			}
+			p.AttachType = at
 		default:
-			c.errorf(e.decl.Pos(), "unknown directive //bpf:%s (want xdp, tracepoint, raw_tracepoint, tp_btf, kprobe, kretprobe, fentry or fexit)", e.kind)
+			c.errorf(e.decl.Pos(), "unknown directive //bpf:%s (want xdp, tc, cgroup_skb, cgroup_sock_addr, tracepoint, raw_tracepoint, tp_btf, kprobe, kretprobe, uprobe, uretprobe, fentry, fexit or perf_event)", e.kind)
 			continue
 		}
 		if e.decl.Recv != nil {
@@ -367,18 +424,47 @@ func (c *compiler) collectVars(d *ast.GenDecl, res *Result) {
 			switch t := obj.Type().Underlying().(type) {
 			case *types.Map:
 				m := &Map{Name: obj.Name(), Type: ebpf.Hash, Key: t.Key(), Value: t.Elem(), MaxEntries: 1024, Pos: name.Pos()}
-				lru := false
+				lru, array, lpm := false, false, false
 				for _, dir := range dirs {
 					switch dir {
 					case "lru":
 						lru = true
 					case "percpu":
 						m.PerCPU = true
+					case "array":
+						array = true
+					case "lpm":
+						lpm = true
 					default:
-						c.errorf(name.Pos(), "unknown map directive //bpf:%s (want lru or percpu)", dir)
+						c.errorf(name.Pos(), "unknown map directive //bpf:%s (want lru, percpu, array or lpm)", dir)
 					}
 				}
 				switch {
+				case array && (lru || lpm), lpm && (lru || m.PerCPU):
+					c.errorf(name.Pos(), "map %s: these //bpf: directives cannot be combined", m.Name)
+				case array:
+					// A fixed number of slots indexed 0..n-1, all present
+					// from the start.
+					m.Type = ebpf.Array
+					if m.PerCPU {
+						m.Type = ebpf.PerCPUArray
+					}
+					if b, ok := t.Key().Underlying().(*types.Basic); !ok || b.Info()&types.IsInteger == 0 || c.sizes.Sizeof(t.Key()) != 4 {
+						c.errorf(name.Pos(), "map %s: a //bpf:array map is indexed by uint32", m.Name)
+					}
+				case lpm:
+					// Longest prefix match. The key starts with the prefix
+					// length in bits, followed by the data to match.
+					m.Type = ebpf.LPMTrie
+					m.Flags = 1 // BPF_F_NO_PREALLOC, which the kernel requires here
+					st, ok := t.Key().Underlying().(*types.Struct)
+					if ok && st.NumFields() >= 2 {
+						b, isBasic := st.Field(0).Type().Underlying().(*types.Basic)
+						ok = isBasic && b.Kind() == types.Uint32
+					}
+					if !ok {
+						c.errorf(name.Pos(), "map %s: the key of a //bpf:lpm map is a struct that starts with a uint32 prefix length, followed by the data", m.Name)
+					}
 				case lru && m.PerCPU:
 					m.Type = ebpf.LRUCPUHash
 				case lru:
@@ -422,6 +508,18 @@ func (c *compiler) collectVars(d *ast.GenDecl, res *Result) {
 				m.MaxEntries = size
 				c.maps[obj] = m
 				res.Maps = append(res.Maps, m)
+			default:
+				// var stacks = bpf.NewStackMap(n)
+				n, ok := obj.Type().(*types.Named)
+				if !ok || n.Obj().Pkg() == nil || n.Obj().Pkg().Path() != BPFPkg || n.Obj().Name() != "StackMap" {
+					continue
+				}
+				m := &Map{Name: obj.Name(), Type: ebpf.StackTrace, KeySize: 4, ValueSize: 127 * 8, MaxEntries: 1024, Pos: name.Pos()}
+				if capacity > 0 {
+					m.MaxEntries = uint32(capacity)
+				}
+				c.maps[obj] = m
+				res.Maps = append(res.Maps, m)
 			}
 		}
 	}
@@ -430,15 +528,21 @@ func (c *compiler) collectVars(d *ast.GenDecl, res *Result) {
 // makeCap returns n for an initialiser of the form make(T, n), or -1.
 func (c *compiler) makeCap(e ast.Expr) int64 {
 	call, ok := e.(*ast.CallExpr)
-	if !ok || len(call.Args) != 2 {
+	if !ok {
 		return -1
 	}
-	if id, ok := call.Fun.(*ast.Ident); !ok || id.Name != "make" {
+	size := 1 // make(T, n)
+	if sel, ok := call.Fun.(*ast.SelectorExpr); ok && sel.Sel.Name == "NewStackMap" {
+		size = 0 // bpf.NewStackMap(n)
+	} else if id, ok := call.Fun.(*ast.Ident); !ok || id.Name != "make" {
 		return -1
 	}
-	tv, ok := c.pkg.TypesInfo.Types[call.Args[1]]
+	if len(call.Args) != size+1 {
+		return -1
+	}
+	tv, ok := c.pkg.TypesInfo.Types[call.Args[size]]
 	if !ok || tv.Value == nil {
-		c.errorf(call.Args[1].Pos(), "the size in make must be a constant")
+		c.errorf(call.Args[size].Pos(), "the size must be a constant")
 		return -1
 	}
 	c2 := ssa.NewConst(tv.Value, types.Typ[types.Int64])

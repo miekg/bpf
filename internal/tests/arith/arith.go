@@ -68,6 +68,15 @@ func Run(ctx *bpf.XDP) uint32 {
 	h = mix(h, uint64(d/(uint32(a)+1)))
 	h = mix(h, uint64(int32(d)/(int32(b)*2+1)))
 	h = mix(h, uint64(int32(d)%(int32(b)*2+1)))
+	// Signed division and remainder for every combination of signs, and
+	// the one case that overflows.
+	n, m := int64(int8(a))*int64(d), int64(b)*3+1
+	h = mix(h, uint64(n/m))
+	h = mix(h, uint64(n%m))
+	h = mix(h, uint64(int16(w)/(int16(b)|1)))
+	h = mix(h, uint64(int16(w)%(int16(b)|1)))
+	lowest := int64(-1 << 63)
+	h = mix(h, uint64(lowest/(int64(b&1)*2-1))+uint64(lowest%(int64(b)|1)))
 	h = mix(h, q%uint64(w+1))
 	h = mix(h, uint64(^d)&^uint64(w))
 	h = mix(h, uint64(-int32(d)))

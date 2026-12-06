@@ -14,11 +14,53 @@ type XDP struct {
 	RxQueueIndex            uint32
 	EgressIfindex           uint32
 
-	pkt []byte // only used when running as plain Go
+	// Only used when running as plain Go: the packet is buf[head:tail],
+	// with room on both sides as the kernel provides.
+	pkt        []byte
+	buf        []byte
+	head, tail int
 }
 
-// NewXDP builds a context around a packet, for running a program as plain Go.
-func NewXDP(pkt []byte) *XDP { return &XDP{pkt: pkt} }
+const xdpRoom = 256 // headroom and tailroom of a test packet
+
+// NewXDP builds a context around a copy of a packet, for running a program
+// as plain Go.
+func NewXDP(pkt []byte) *XDP {
+	x := &XDP{buf: make([]byte, xdpRoom+len(pkt)+xdpRoom), head: xdpRoom, tail: xdpRoom + len(pkt)}
+	copy(x.buf[x.head:], pkt)
+	x.pkt = x.buf[x.head:x.tail]
+	return x
+}
+
+// AdjustHead moves the start of the packet by delta bytes: a negative delta
+// makes room in front of it (to push a header), a positive one removes bytes
+// (to pop one). It returns 0 on success. Slices obtained from Packet before
+// the call are no longer valid; call Packet again.
+func (x *XDP) AdjustHead(delta int) int {
+	head := x.head + delta
+	if head < 0 || head > x.tail-14 {
+		return -1
+	}
+	x.head = head
+	x.pkt = x.buf[x.head:x.tail]
+	return 0
+}
+
+// AdjustTail moves the end of the packet by delta bytes: negative to trim
+// it, positive to grow it (new bytes are zero). It returns 0 on success.
+// Slices obtained from Packet before the call are no longer valid.
+func (x *XDP) AdjustTail(delta int) int {
+	tail := x.tail + delta
+	if tail > len(x.buf) || tail < x.head+14 {
+		return -1
+	}
+	for i := x.tail; i < tail; i++ {
+		x.buf[i] = 0
+	}
+	x.tail = tail
+	x.pkt = x.buf[x.head:x.tail]
+	return 0
+}
 
 // Packet returns the packet bytes. Indexing the slice compiles to a bounds
 // check against data_end; an out-of-range index ends the program with
@@ -27,10 +69,11 @@ func (x *XDP) Packet() []byte { return x.pkt }
 
 // XDP verdicts.
 const (
-	XDPAborted = 0
-	XDPDrop    = 1
-	XDPPass    = 2
-	XDPTx      = 3
+	XDPAborted  = 0
+	XDPDrop     = 1
+	XDPPass     = 2
+	XDPTx       = 3
+	XDPRedirect = 4
 )
 
 // SyscallEnter is the context of a syscalls/sys_enter_* tracepoint.

@@ -294,16 +294,13 @@ names show up in `bpftool prog` and in stack traces.
 
 Not supported yet: strings, floating point, slices other than the packet,
 interfaces, closures, goroutines, `defer`, ranging over maps, and most of the
-standard library. A function takes at most five machine words of arguments
-(a slice counts for two); one of them is used up when the function returns
-more than fits a register or can panic. Per-CPU arrays, arrays as
+standard library. Per-CPU arrays, arrays as
 maps, tail calls and LSM programs are not implemented. Kernel struct access
 cannot read bitfields or kernel module types, and there is no check for a
 field's existence other than failing the load.
 
 A function with many live values can exceed BPF's 512-byte stack; the compiler
-reports that. Targets are assumed little-endian and 64-bit. Signed division
-uses the BPF v4 instruction, which needs Linux 6.6 or later. Global data needs
+reports that. Targets are assumed little-endian and 64-bit. Global data needs
 Linux 5.5 or later.
 
 ## Trying it

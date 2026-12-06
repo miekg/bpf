@@ -32,6 +32,11 @@ func enter(ctx *bpf.Regs) int {
 
 //bpf:kretprobe do_sys_openat2
 func exit(ctx *bpf.Regs) int {
+	// Helpers for tracing programs; here they only need to pass the
+	// verifier.
+	if bpf.GetCurrentCgroupID() == 1 && bpf.GetCurrentAncestorCgroupID(1) == 1 {
+		return bpf.SendSignal(0)
+	}
 	pid := uint32(bpf.GetCurrentPidTgid() >> 32)
 	if o := opens[pid]; o != nil {
 		if ret := int64(ctx.Ax); ret < 0 {
