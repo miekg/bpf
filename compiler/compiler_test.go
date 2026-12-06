@@ -21,6 +21,7 @@ import (
 
 	"github.com/miekg/bpf/bpf"
 	"github.com/miekg/bpf/internal/tests/arith"
+	"github.com/miekg/bpf/internal/tests/lang"
 	"github.com/miekg/bpf/internal/tests/maps"
 	"github.com/miekg/bpf/internal/tests/panics"
 	"github.com/miekg/bpf/rt"
@@ -85,6 +86,25 @@ func TestArith(t *testing.T) {
 			t.Fatal(err)
 		}
 		want := arith.Run(bpf.NewXDP(pkt))
+		if got != want {
+			t.Fatalf("packet %x: kernel returned %#x, Go returned %#x", pkt, got, want)
+		}
+	}
+}
+
+// TestLang does the same for a collection of language features.
+func TestLang(t *testing.T) {
+	_, coll := load(t, "../internal/tests/lang")
+	prog := coll.Programs["Run"]
+	rng := rand.New(rand.NewSource(3))
+	for i := 0; i < 2000; i++ {
+		pkt := make([]byte, 64)
+		rng.Read(pkt)
+		got, _, err := prog.Test(pkt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := lang.Run(bpf.NewXDP(append([]byte(nil), pkt...)))
 		if got != want {
 			t.Fatalf("packet %x: kernel returned %#x, Go returned %#x", pkt, got, want)
 		}
@@ -256,7 +276,7 @@ func TestUnsupported(t *testing.T) {
 		"bad.go:24:2: goroutines are not supported",
 		"bad.go:25:2: defer is not supported",
 		"package-level variable counter: strings are not supported",
-		"initial value of package-level variable start must be a constant",
+		"initial value of package-level variable start must be built from constants",
 		"fmt.Sprint is not available in BPF",
 		"key type string",
 		"receiving from a channel",
@@ -303,7 +323,7 @@ func TestKprobe(t *testing.T) {
 // TestPanics checks that where Go panics (index out of range, division by
 // zero, reading past the packet) the kernel program returns 0.
 func TestPanics(t *testing.T) {
-	_, coll := load(t, "../internal/tests/panics")
+	r, coll := load(t, "../internal/tests/panics")
 	prog := coll.Programs["Run"]
 	native := func(pkt []byte) (res uint32) {
 		defer func() {
@@ -318,6 +338,11 @@ func TestPanics(t *testing.T) {
 		pkt[0], pkt[1], pkt[20] = a, b, 1
 		return pkt
 	}
+	call := func(i byte) []byte {
+		pkt := make([]byte, 32)
+		pkt[2] = i
+		return pkt
+	}
 	for _, tc := range []struct {
 		name string
 		pkt  []byte
@@ -327,6 +352,8 @@ func TestPanics(t *testing.T) {
 		{"index out of range", long(9, 4), 0},
 		{"division by zero", long(1, 0), 0},
 		{"short packet", long(1, 4)[:14], 0},
+		{"call in range", call(31), 1},
+		{"panic inside a called function", call(40), 0},
 	} {
 		got, _, err := prog.Test(tc.pkt)
 		if err != nil {
@@ -336,6 +363,9 @@ func TestPanics(t *testing.T) {
 			t.Errorf("%s: kernel %d, Go %d, want %d", tc.name, got, native(tc.pkt), tc.want)
 		}
 	}
+	// The run that panicked inside a called function must have stopped
+	// there, not carried on in the caller.
+	same(t, "runs that got past the call", get[uint32](newVars(t, r, coll), "Reached"), 1)
 }
 
 // TestKernelStructs reads fields of the current task_struct, with offsets

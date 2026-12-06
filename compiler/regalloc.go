@@ -41,6 +41,9 @@ func derives(e, v ssa.Value) bool {
 	case *ssa.Extract:
 		return derives(e.Tuple, v)
 	}
+	if x, ok := ptrCast(e); ok {
+		return derives(x, v)
+	}
 	return false
 }
 
@@ -83,6 +86,10 @@ func (g *fgen) allocRegs() {
 			case *ssa.Call:
 				if b, ok := ins.Common().Value.(*ssa.Builtin); ok && b.Name() == "delete" {
 					inMem[ins.Common().Args[1]] = true
+				}
+				// A result the callee stores through a pointer.
+				if callee := ins.Common().StaticCallee(); callee != nil && callee.Pkg == g.c.spkg && len(callee.Blocks) > 0 && g.c.resultPtr(g, callee) {
+					inMem[ins] = true
 				}
 			}
 		}
@@ -160,7 +167,9 @@ func (g *fgen) allocRegs() {
 			case *ssa.Alloc, *ssa.FieldAddr, *ssa.IndexAddr, *ssa.Extract:
 				// addresses are recomputed; tuple parts live in the tuple
 			case ssa.Value:
-				consider(v, b, 2*pos[ins]+1)
+				if _, ok := ptrCast(v); !ok {
+					consider(v, b, 2*pos[ins]+1)
+				}
 			}
 		}
 	}

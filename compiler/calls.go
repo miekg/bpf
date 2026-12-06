@@ -30,6 +30,10 @@ var intrinsics = map[string]intrinsic{
 	"math/rand/v2.Uint32": helper(asm.FnGetPrandomU32),
 	"math/rand.Uint32":    helper(asm.FnGetPrandomU32),
 
+	"math/bits.ReverseBytes16": byteSwap(2),
+	"math/bits.ReverseBytes32": byteSwap(4),
+	"math/bits.ReverseBytes64": byteSwap(8),
+
 	"sync/atomic.AddUint64": atomicAdd(8),
 	"sync/atomic.AddInt64":  atomicAdd(8),
 	"sync/atomic.AddUint32": atomicAdd(4),
@@ -174,14 +178,51 @@ func byteOrder(size int64, big bool) intrinsic {
 	}
 }
 
-// wholeTail reports whether the packet slice x runs to the end of the
-// packet.
-func (g *fgen) wholeTail(x ssa.Value) bool {
+// byteSwap compiles bits.ReverseBytes16 and friends to the byte swap
+// instruction. They turn the big-endian fields of a packet header into
+// numbers, like ntohs and ntohl in C.
+func byteSwap(size int64) intrinsic {
+	return func(g *fgen, v *ssa.Call, args []ssa.Value) {
+		d := g.out(v, asm.R1)
+		if x := g.use(args[0], asm.R1); x != d {
+			g.emit(asm.Mov.Reg(d, x))
+		}
+		g.emit(asm.HostTo(asm.BE, d, asmSize(size)))
+		g.set(v, d)
+	}
+}
+
+// sliceLen computes the length of the packet slice x into R0. A packet slice
+// is stored as a pointer and data_end, so the length of pkt[a:b] is not in
+// memory: it is worked out from how the slice was made, which must be visible
+// in this function. It may clobber R1.
+func (g *fgen) sliceLen(x ssa.Value) bool {
 	switch x := x.(type) {
 	case *ssa.Call:
+		// ctx.Packet(): data_end - data.
+		callee := x.Common().StaticCallee()
+		if callee == nil || callee.RelString(nil) != "(*"+BPFPkg+".XDP).Packet" {
+			return false
+		}
+		l := g.loc(x)
+		g.emit(asm.LoadMem(asm.R0, asm.R10, l.off+8, asm.DWord))
+		g.emit(asm.LoadMem(asm.R1, asm.R10, l.off, asm.DWord))
+		g.emit(asm.Sub.Reg(asm.R0, asm.R1))
 		return true
 	case *ssa.Slice:
-		return x.High == nil && g.wholeTail(x.X)
+		if x.High != nil {
+			g.reg(x.High, asm.R0) // s[a:b] has length b-a
+		} else if !g.sliceLen(x.X) {
+			return false
+		}
+		if x.Low != nil {
+			if n, ok := g.imm(x.Low); ok {
+				g.emit(asm.Sub.Imm(asm.R0, n))
+			} else {
+				g.emit(asm.Sub.Reg(asm.R0, g.use(x.Low, asm.R1)))
+			}
+		}
+		return true
 	}
 	return false
 }
@@ -216,19 +257,12 @@ func (g *fgen) call(v *ssa.Call) {
 			g.mapPtr(m, asm.R1)
 			g.emit(asm.FnMapDeleteElem.Call())
 		case "len":
-			// len(pkt) is data_end - data. A slice cut short with pkt[a:b]
-			// still ends at data_end here, so its length is not known.
 			x := com.Args[0]
-			if g.kindOf(x.Type()) != kSlice || !g.wholeTail(x) {
-				g.errorf("len is only supported on ctx.Packet() and on pkt[n:] slices of it in BPF")
+			if g.kindOf(x.Type()) != kSlice || !g.sliceLen(x) {
+				g.errorf("len is only supported on ctx.Packet() and on slices cut from it in the same function in BPF")
 				return
 			}
-			l := g.loc(x)
-			d := g.out(v, asm.R0)
-			g.emit(asm.LoadMem(d, asm.R10, l.off+8, asm.DWord))
-			g.emit(asm.LoadMem(asm.R1, asm.R10, l.off, asm.DWord))
-			g.emit(asm.Sub.Reg(d, asm.R1))
-			g.set(v, d)
+			g.set(v, asm.R0)
 		default:
 			g.errorf("builtin %s is not supported in BPF", b.Name())
 		}
@@ -256,6 +290,16 @@ func (g *fgen) call(v *ssa.Call) {
 	// A call to another function of the package becomes a BPF-to-BPF call:
 	// arguments in R1-R5, result in R0. The callee has its own R6-R9.
 	var words []func(r asm.Register)
+	viaPtr := g.c.resultPtr(g, callee)
+	if viaPtr {
+		// The callee stores its results in this frame, where the call's
+		// value lives.
+		dst := g.loc(v)
+		words = append(words, func(r asm.Register) {
+			g.emit(asm.Mov.Reg(r, asm.R10))
+			g.emit(asm.Add.Imm(r, int32(dst.off)))
+		})
+	}
 	for _, a := range com.Args {
 		a := a
 		switch g.kindOf(a.Type()) {
@@ -280,8 +324,24 @@ func (g *fgen) call(v *ssa.Call) {
 					g.emit(asm.LoadMem(r, asm.R10, g.loc(a).off+8*i, asm.DWord))
 				})
 			}
+		case kAgg:
+			// A struct or array is passed as a pointer to its memory; the
+			// callee makes its own copy.
+			base, off := g.mem(a)
+			if base != asm.R10 {
+				l := g.temp(8)
+				g.emit(asm.Mov.Reg(asm.R1, base))
+				g.emit(asm.Add.Imm(asm.R1, int32(off)))
+				g.emit(asm.StoreMem(asm.R10, l.off, asm.R1, asm.DWord))
+				words = append(words, func(r asm.Register) { g.emit(asm.LoadMem(r, asm.R10, l.off, asm.DWord)) })
+				continue
+			}
+			words = append(words, func(r asm.Register) {
+				g.emit(asm.Mov.Reg(r, asm.R10))
+				g.emit(asm.Add.Imm(r, int32(off)))
+			})
 		default:
-			g.errorf("an argument of type %s cannot be passed to a function in BPF; pass a pointer instead", a.Type())
+			g.errorf("%s", why(a.Type()))
 			return
 		}
 	}
@@ -293,12 +353,12 @@ func (g *fgen) call(v *ssa.Call) {
 		w(asm.R1 + asm.Register(i))
 	}
 	g.emit(asm.Call.Label(funcName(callee)))
-	switch g.kindOf(v.Type()) {
-	case kScalar:
+	if g.c.mayPanic(callee) {
+		// The callee panicked: so does this function.
+		g.emit(asm.JNE.Imm(asm.R0, 0, g.panicLabel()))
+	}
+	if !viaPtr && g.kindOf(v.Type()) == kScalar {
 		g.set(v, asm.R0)
-	case kNone:
-	default:
-		g.errorf("a function returning %s cannot be called in BPF; return a single integer, bool or pointer", v.Type())
 	}
 	g.callees = append(g.callees, callee)
 }

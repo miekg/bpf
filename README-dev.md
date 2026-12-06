@@ -113,11 +113,12 @@ unit-tests an XDP program with no kernel involved.
 | `var n uint64`, `var conf struct{...}`, `var hist [8]uint32` at package level                                      | global data: one array map, accessed directly by the program and memory-mapped by userland  |
 | `//bpf:kernel task_struct` on a struct, then `p.Field`                                                             | `bpf_probe_read_kernel` at a field offset resolved from kernel BTF at load time             |
 | structs, arrays, pointers to locals                                                                                | stack memory with Go's own layout                                                           |
+| `a == b`, `a != b` on structs and arrays | field-by-field comparison in memory; padding is ignored, as in Go |
 | `pkt := ctx.Packet()`, `pkt[i]`, `pkt[a:b]`, `len(pkt)`                                                            | packet access; Go's bounds check becomes the `data_end` check                               |
 | `binary.BigEndian.Uint16(pkt[12:14])` and friends                                                                  | bounds-checked load plus byte swap                                                          |
 | `atomic.AddUint64(&x, 1)`                                                                                          | atomic add instruction                                                                      |
 | `rand.Uint32()`                                                                                                    | `bpf_get_prandom_u32`                                                                       |
-| calling another function in the package                                                                            | BPF-to-BPF call                                                                             |
+| calling another function in the package, with several results or structs by value | BPF-to-BPF call; results that do not fit a register are stored in the caller's frame |
 | `if`, `for`, `switch`, `&&`, `                                                                                     |                                                                                             | `   | jumps; loops must be bounded for the verifier |
 | a run-time panic (index out of range, division by zero)                                                            | the program returns 0, which is `XDP_ABORTED` for XDP                                       |
 | `//bpf:xdp`, `//bpf:tracepoint group/name`, `//bpf:raw_tracepoint name`, `//bpf:kprobe sym`, `//bpf:kretprobe sym` | program type and attach point                                                               |
@@ -137,7 +138,10 @@ it with direct memory accesses, no helper call. Userland gets an
 `*rt.Var[T]` per variable in `Objects`, backed by a memory mapping of the same
 map, so `Load` and `Store` are plain memory accesses too.
 
-Initial values must be constants (`var limit uint8 = 7`). Variables are a good
+Initial values must be built from constants: a constant expression
+(`var limit uint8 = 7`), or an array or struct literal of constants, nested as
+deep as needed. That makes lookup tables straightforward:
+`var weights = [4]uint32{1, 10, 100, 1000}`. Variables are a good
 fit for counters and for configuration set by userland.
 
 ## Kernel structs
@@ -203,6 +207,44 @@ result after its arguments, here `ctx.Args[3]`.
 This is the same idea as CO-RE, done by the Go loader. It is not libbpf's
 `.BTF.ext` relocation format, and it covers field offsets only.
 
+## Packet headers as structs
+
+A header can be read through a struct, the way C programs do it:
+
+```go
+type ethhdr struct {
+	dst, src [6]byte
+	proto    uint16 // big-endian
+}
+
+eth := (*ethhdr)(unsafe.Pointer(&pkt[0]))
+if bits.ReverseBytes16(eth.proto) == 0x0800 {
+	ip := (*iphdr)(unsafe.Pointer(&pkt[14]))
+	ip.ttl--
+}
+```
+
+The cast itself compiles to nothing. `eth` stays "the packet at offset 0",
+so each field access is a packet access with its own bounds check, exactly as
+`pkt[12]` would be, and reading past the end of the packet ends the program
+like any other out-of-range index. The offset may be computed at run time
+(`&pkt[14+ihl]`). When such a pointer is passed to a function, the whole
+struct is checked at that point. `bits.ReverseBytes16`, `32` and `64` compile
+to the byte swap instruction and play the role of `ntohs` and `ntohl`. Run as
+plain Go the same code works on the test packet's memory.
+
+## Loops and range
+
+`for i := range n`, `for i, v := range arr` (an array value, a pointer to an
+array, or a package-level table) and `for i, b := range pkt[a:b]` all work.
+The verifier must be able to bound every loop, so a loop over the packet
+needs a constant limit: `range pkt[:64]`, or `i < len(pkt) && i < 64`. A plain
+`range pkt` is rejected by the verifier.
+
+`len` works on `ctx.Packet()` and on slices cut from it in the same function.
+A packet slice is stored as a pointer plus the end of the packet, so the
+length of a slice received as a parameter is not known.
+
 ## Where BPF differs from Go
 
 - `ch <- v` never blocks: when the ring buffer is full the event is dropped.
@@ -210,8 +252,6 @@ This is the same idea as CO-RE, done by the Go loader. It is not libbpf's
 - `m[k] = v` can fail silently when the map is full.
 - `m[k] = &v` on a `map[K]*V` copies `v` into the map; later changes to `v` do
   not reach the map. Changes through a pointer returned by a lookup do.
-- A panic inside a helper function returns 0 to its caller instead of ending
-  the program.
 - `m[k]++` and `n++` are a read followed by a write, so concurrent CPUs can
   lose counts. Use `atomic.Add` or a `//bpf:percpu` map when that matters.
 - A `//bpf:percpu` map behaves like any other map in kernel code, but each
@@ -253,8 +293,10 @@ names show up in `bpftool prog` and in stack traces.
 ## Limits
 
 Not supported yet: strings, floating point, slices other than the packet,
-interfaces, closures, goroutines, `defer`, ranging over maps, functions with
-several results, and most of the standard library. Per-CPU arrays, arrays as
+interfaces, closures, goroutines, `defer`, ranging over maps, and most of the
+standard library. A function takes at most five machine words of arguments
+(a slice counts for two); one of them is used up when the function returns
+more than fits a register or can panic. Per-CPU arrays, arrays as
 maps, tail calls and LSM programs are not implemented. Kernel struct access
 cannot read bitfields or kernel module types, and there is no check for a
 field's existence other than failing the load.

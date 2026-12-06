@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"go/ast"
 	"go/build/constraint"
+	"go/constant"
 	"go/token"
 	"go/types"
 	"os"
@@ -160,6 +161,7 @@ type compiler struct {
 	seen  map[string]bool
 
 	btfProg  bool                       // the program being compiled is fentry, fexit or tp_btf
+	panicky  map[*ssa.Function]bool     // see mayPanic
 	sources  map[string][]string        // source files, by line
 	kernel   map[*types.TypeName]string // //bpf:kernel structs
 	inits    map[*types.Var]ast.Expr    // initialisers of package-level variables
@@ -223,6 +225,7 @@ func Compile(dir string) (*Result, error) {
 		seen:  map[string]bool{},
 
 		sources: map[string][]string{},
+		panicky: map[*ssa.Function]bool{},
 		kernel:  map[*types.TypeName]string{},
 		inits:   map[*types.Var]ast.Expr{},
 		globals: map[*types.Var]*Global{},
@@ -547,20 +550,95 @@ func (c *compiler) global(g *fgen, gl *ssa.Global) *Global {
 	gv := &Global{Name: obj.Name(), Type: t, Offset: int64(len(c.data)), Size: size, Pos: obj.Pos()}
 	c.data = append(c.data, make([]byte, size)...)
 	if init := c.inits[obj]; init != nil {
-		tv := c.pkg.TypesInfo.Types[init]
-		if tv.Value == nil {
-			c.errorf(init.Pos(), "the initial value of package-level variable %s must be a constant in BPF", obj.Name())
-		} else {
-			k := ssa.NewConst(tv.Value, t)
-			n := uint64(g.constVal(k))
-			for i := int64(0); i < size && i < 8; i++ {
-				c.data[gv.Offset+i] = byte(n >> (8 * i))
-			}
-		}
+		c.initValue(obj.Name(), init, t, c.data[gv.Offset:gv.Offset+size])
 	}
 	c.globals[obj] = gv
 	c.globalsL = append(c.globalsL, gv)
 	return gv
+}
+
+// initValue writes the initial value of a package-level variable into dst,
+// its place in the data map. The initialiser must be built from constants:
+// a constant expression, or an array or struct literal of such values,
+// nested as deep as needed. That covers lookup tables and configuration.
+func (c *compiler) initValue(name string, e ast.Expr, t types.Type, dst []byte) {
+	e = ast.Unparen(e)
+	if tv, ok := c.pkg.TypesInfo.Types[e]; ok && tv.Value != nil {
+		var n uint64
+		switch tv.Value.Kind() {
+		case constant.Bool:
+			if constant.BoolVal(tv.Value) {
+				n = 1
+			}
+		case constant.Int:
+			if u, ok := constant.Uint64Val(tv.Value); ok {
+				n = u
+			} else if i, ok := constant.Int64Val(tv.Value); ok {
+				n = uint64(i)
+			}
+		default:
+			c.errorf(e.Pos(), "package-level variable %s: %s", name, why(t))
+			return
+		}
+		for i := 0; i < len(dst) && i < 8; i++ {
+			dst[i] = byte(n >> (8 * i))
+		}
+		return
+	}
+	lit, ok := e.(*ast.CompositeLit)
+	if !ok {
+		c.errorf(e.Pos(), "the initial value of package-level variable %s must be built from constants in BPF", name)
+		return
+	}
+	switch u := t.Underlying().(type) {
+	case *types.Array:
+		es := c.sizes.Sizeof(u.Elem())
+		next := int64(0)
+		for _, el := range lit.Elts {
+			if kv, ok := el.(*ast.KeyValueExpr); ok {
+				tv := c.pkg.TypesInfo.Types[kv.Key]
+				i, isInt := int64(0), false
+				if tv.Value != nil {
+					i, isInt = constant.Int64Val(constant.ToInt(tv.Value))
+				}
+				if !isInt {
+					c.errorf(kv.Key.Pos(), "the index must be a constant")
+					return
+				}
+				next, el = i, kv.Value
+			}
+			if next < 0 || next >= u.Len() {
+				return // the type checker has reported it
+			}
+			c.initValue(name, el, u.Elem(), dst[next*es:(next+1)*es])
+			next++
+		}
+	case *types.Struct:
+		fields := make([]*types.Var, u.NumFields())
+		for i := range fields {
+			fields[i] = u.Field(i)
+		}
+		offsets := c.sizes.Offsetsof(fields)
+		for i, el := range lit.Elts {
+			if kv, ok := el.(*ast.KeyValueExpr); ok {
+				key, _ := kv.Key.(*ast.Ident)
+				i = -1
+				for j, f := range fields {
+					if key != nil && f.Name() == key.Name {
+						i = j
+					}
+				}
+				el = kv.Value
+			}
+			if i < 0 || i >= len(fields) {
+				return
+			}
+			ft := fields[i].Type()
+			c.initValue(name, el, ft, dst[offsets[i]:offsets[i]+c.sizes.Sizeof(ft)])
+		}
+	default:
+		c.errorf(e.Pos(), "the initial value of package-level variable %s must be built from constants in BPF", name)
+	}
 }
 
 // compileProgram compiles entry and every function it calls into one

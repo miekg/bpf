@@ -127,6 +127,12 @@ type fgen struct {
 
 	typedMemo map[ssa.Value]bool // see typed
 
+	// A function that leaves its results in the caller's frame (see
+	// resultPtr) gets a hidden first argument pointing there. retPtr is
+	// where that pointer is kept.
+	viaPtr bool
+	retPtr loc
+
 	next       *ssa.BasicBlock     // the block laid out after the current one
 	pktChecked map[ssa.Value]int64 // packet bytes already bounds-checked in this block
 }
@@ -409,13 +415,18 @@ const (
 	aGlobal                 // the package's global data
 )
 
+// index is a run-time array index on the way to an address.
+type index struct {
+	v     ssa.Value
+	scale int64 // element size
+	n     int64 // array length, -1 if unknown
+}
+
 type addr struct {
-	kind  addrKind
-	base  ssa.Value
-	off   int64
-	idx   ssa.Value // optional run-time index
-	scale int64
-	n     int64 // array length for idx, -1 if unknown
+	kind addrKind
+	base ssa.Value
+	off  int64
+	idx  []index // run-time indexes, outermost first
 
 	// Memory reached through a //bpf:kernel struct: the offsets of these
 	// fields are only known when the program is loaded.
@@ -427,6 +438,10 @@ func (g *fgen) addrOf(p ssa.Value) addr {
 	switch p := p.(type) {
 	case *ssa.Alloc:
 		return addr{kind: aFrame, off: int64(g.region(p).off)}
+	case *ssa.Convert:
+		if x, ok := ptrCast(p); ok {
+			return g.addrOf(x)
+		}
 	case *ssa.Global:
 		gv := g.c.global(g, p)
 		if gv == nil {
@@ -481,11 +496,7 @@ func (g *fgen) addrOf(p ssa.Value) addr {
 			a.off += i * es
 			return a
 		}
-		if a.idx != nil {
-			g.errorf("only one run-time index per access is supported; copy the inner element to a local first")
-			return a
-		}
-		a.idx, a.scale, a.n = p.Index, es, n
+		a.idx = append(append([]index(nil), a.idx...), index{p.Index, es, n})
 		return a
 	}
 	return addr{kind: aPtr, base: p}
@@ -539,22 +550,24 @@ func (g *fgen) fieldOffset(st *types.Struct, field int) int64 {
 	return g.c.sizes.Offsetsof(fields)[field]
 }
 
-// scaled checks the run-time index of a against the array bounds and returns
-// a register holding index*scale. It may clobber R4.
-func (g *fgen) scaled(a addr) asm.Register {
-	i := g.use(a.idx, asm.R4)
-	if a.n >= 0 {
-		// Go's bounds check; it also gives the verifier the range.
-		g.emit(asm.JGE.Imm(i, int32(a.n), g.panicLabel()))
-	}
-	if a.scale != 1 {
-		if i != asm.R4 {
-			g.emit(asm.Mov.Reg(asm.R4, i))
+// addIndexes adds the run-time indexes of a to the pointer in r, checking
+// each against its array's bounds. It may clobber R4.
+func (g *fgen) addIndexes(a addr, r asm.Register) {
+	for _, ix := range a.idx {
+		i := g.use(ix.v, asm.R4)
+		if ix.n >= 0 {
+			// Go's bounds check; it also gives the verifier the range.
+			g.emit(asm.JGE.Imm(i, int32(ix.n), g.panicLabel()))
 		}
-		g.emit(asm.Mul.Imm(asm.R4, int32(a.scale)))
-		i = asm.R4
+		if ix.scale != 1 {
+			if i != asm.R4 {
+				g.emit(asm.Mov.Reg(asm.R4, i))
+			}
+			g.emit(asm.Mul.Imm(asm.R4, int32(ix.scale)))
+			i = asm.R4
+		}
+		g.emit(asm.Add.Reg(r, i))
 	}
-	return i
 }
 
 // ea makes the memory at a addressable and returns the register and offset
@@ -578,8 +591,8 @@ func (g *fgen) ea(a addr, size int64) (asm.Register, int16) {
 		// insists on: if ptr+off+size > data_end, panic.
 		l := g.loc(a.base)
 		g.emit(asm.LoadMem(asm.R0, asm.R10, l.off, asm.DWord))
-		if a.idx != nil {
-			g.emit(asm.Add.Reg(asm.R0, g.scaled(a)))
+		if len(a.idx) > 0 {
+			g.addIndexes(a, asm.R0)
 		} else if g.pktChecked[a.base] >= a.off+size {
 			// An earlier access in this block already proved these bytes
 			// are inside the packet.
@@ -593,7 +606,7 @@ func (g *fgen) ea(a addr, size int64) (asm.Register, int16) {
 		g.emit(asm.JGT.Reg(asm.R4, asm.R5, g.panicLabel()))
 		return asm.R0, off
 	case aFrame:
-		if a.idx == nil {
+		if len(a.idx) == 0 {
 			return asm.R10, off
 		}
 		g.emit(asm.Mov.Reg(asm.R0, asm.R10))
@@ -601,11 +614,11 @@ func (g *fgen) ea(a addr, size int64) (asm.Register, int16) {
 		// A direct pointer into the global data map.
 		g.emit(asm.LoadMapValue(asm.R0, 0, uint32(a.off)).WithReference(DataMap))
 		off = 0
-		if a.idx == nil {
+		if len(a.idx) == 0 {
 			return asm.R0, 0
 		}
 	default:
-		if a.idx == nil {
+		if len(a.idx) == 0 {
 			if h, ok := g.homes[a.base]; ok {
 				return h, off
 			}
@@ -614,7 +627,7 @@ func (g *fgen) ea(a addr, size int64) (asm.Register, int16) {
 		}
 		g.reg(a.base, asm.R0)
 	}
-	g.emit(asm.Add.Reg(asm.R0, g.scaled(a)))
+	g.addIndexes(a, asm.R0)
 	return asm.R0, off
 }
 
@@ -627,9 +640,7 @@ func (g *fgen) kernelPtr(a addr, r asm.Register) {
 		return
 	}
 	g.reg(a.base, r)
-	if a.idx != nil {
-		g.emit(asm.Add.Reg(r, g.scaled(a)))
-	}
+	g.addIndexes(a, r)
 	g.e.relos = append(g.e.relos, rt.Relo{Insn: len(g.e.insns), Fields: a.relo})
 	g.emit(asm.Add.Imm(r, int32(a.off)))
 }
@@ -681,7 +692,7 @@ func (g *fgen) typed(v ssa.Value) bool {
 // direct reports whether the kernel memory at a can be read with a load
 // instruction instead of bpf_probe_read_kernel.
 func (g *fgen) direct(a addr) bool {
-	return a.kernel && a.kind == aPtr && a.idx == nil && g.typed(a.base)
+	return a.kernel && a.kind == aPtr && len(a.idx) == 0 && g.typed(a.base)
 }
 
 // kernelLoad reads v from kernel memory with bpf_probe_read_kernel. A bad
@@ -732,6 +743,33 @@ func isAddr(v ssa.Value) bool {
 	case *ssa.Alloc, *ssa.FieldAddr, *ssa.IndexAddr, *ssa.Global:
 		return true
 	}
+	_, ok := ptrCast(v)
+	return ok
+}
+
+// ptrCast recognises a conversion between pointer types through
+// unsafe.Pointer applied to an address, as in
+//
+//	eth := (*ethhdr)(unsafe.Pointer(&pkt[0]))
+//
+// and returns the address being converted. Such a conversion is not
+// computed: eth stays "the packet at offset 0", so that eth.proto becomes a
+// bounds-checked packet access like pkt[12] would be.
+func ptrCast(v ssa.Value) (ssa.Value, bool) {
+	c, ok := v.(*ssa.Convert)
+	if !ok || !ptrLike(c.Type()) || !ptrLike(c.X.Type()) || !isAddr(c.X) {
+		return nil, false
+	}
+	return c.X, true
+}
+
+func ptrLike(t types.Type) bool {
+	switch u := t.Underlying().(type) {
+	case *types.Pointer:
+		return true
+	case *types.Basic:
+		return u.Kind() == types.UnsafePointer
+	}
 	return false
 }
 
@@ -760,7 +798,14 @@ func (g *fgen) use(v ssa.Value, scratch asm.Register) asm.Register {
 			g.kernelPtr(a, scratch)
 			return scratch
 		}
-		base, off := g.ea(a, 0)
+		// A pointer into the packet that is used as a value, for example
+		// passed to a function, is checked for the whole of what it
+		// points to.
+		size := int64(0)
+		if ptr, ok := v.Type().Underlying().(*types.Pointer); ok && a.kind == aPkt {
+			size = g.memSize(ptr.Elem())
+		}
+		base, off := g.ea(a, size)
 		if base != scratch {
 			g.emit(asm.Mov.Reg(scratch, base))
 		}
@@ -935,29 +980,62 @@ func (g *fgen) run() {
 	g.pos = f.Pos()
 	g.e.funcs = append(g.e.funcs, g.funcInfo())
 	g.e.label(g.name)
-	// Take the parameters: R1-R5 hold up to five words.
+	// Take the parameters: R1-R5 hold up to five words. A struct or array
+	// arrives as a pointer to the caller's copy and is copied into this
+	// frame, which gives it Go's value semantics.
 	word := 0
+	if g.entry && g.resultsViaPtr(f.Signature) {
+		g.c.errorf(f.Pos(), "a BPF program returns a single integer")
+	}
+	g.viaPtr = !g.entry && g.c.resultPtr(g, f)
+	if g.viaPtr {
+		g.retPtr = g.alloc(8)
+		g.emit(asm.StoreMem(asm.R10, g.retPtr.off, asm.R1, asm.DWord))
+		word++
+	}
+	type byPtr struct {
+		p   *ssa.Parameter
+		reg asm.Register
+	}
+	var structs []byPtr
 	for _, p := range f.Params {
 		k := g.kindOf(p.Type())
 		n := g.slotSize(p.Type()) / 8
-		if k != kScalar && k != kSlice {
-			g.c.errorf(p.Pos(), "parameter %s: type %s cannot be passed to a function in BPF; pass a pointer instead", p.Name(), p.Type())
+		if k == kAgg {
+			n = 1
+		}
+		if k != kScalar && k != kSlice && k != kAgg {
+			g.c.errorf(p.Pos(), "parameter %s: %s", p.Name(), why(p.Type()))
 			continue
 		}
 		if word+n > 5 {
 			g.c.errorf(p.Pos(), "%s: BPF functions take at most five machine words of arguments", g.name)
 			break
 		}
-		if k == kScalar {
+		switch k {
+		case kScalar:
 			g.set(p, asm.R1+asm.Register(word))
 			word++
-			continue
-		}
-		l := g.loc(p)
-		for i := 0; i < n; i++ {
-			g.emit(asm.StoreMem(asm.R10, l.off+int16(8*i), asm.R1+asm.Register(word), asm.DWord))
+		case kAgg:
+			structs = append(structs, byPtr{p, asm.R1 + asm.Register(word)})
 			word++
+		default:
+			l := g.loc(p)
+			for i := 0; i < n; i++ {
+				g.emit(asm.StoreMem(asm.R10, l.off+int16(8*i), asm.R1+asm.Register(word), asm.DWord))
+				word++
+			}
 		}
+	}
+	// Copy the structs last, highest register first: copying uses R5 as
+	// its temporary.
+	for i := len(structs) - 1; i >= 0; i-- {
+		p, src := structs[i].p, structs[i].reg
+		if src == asm.R5 {
+			g.emit(asm.Mov.Reg(asm.R0, asm.R5))
+			src = asm.R0
+		}
+		g.copyMem(asm.R10, g.loc(p).off, src, 0, g.memSize(p.Type()), g.alignOf(p.Type()))
 	}
 	if len(f.FreeVars) > 0 {
 		g.c.errorf(f.Pos(), "closures are not supported in BPF")
@@ -991,10 +1069,124 @@ func (g *fgen) run() {
 		}
 	}
 	if g.panics {
-		// Where Go would panic, the program ends with result 0.
+		// Where Go would panic, the program ends with result 0. A called
+		// function reports the panic to its caller with a non-zero R0, and
+		// the caller passes it on.
 		g.e.label(g.name + ".panic")
-		g.emit(asm.Mov.Imm(asm.R0, 0))
+		if g.entry {
+			g.emit(asm.Mov.Imm(asm.R0, 0))
+		} else {
+			if !g.c.mayPanic(g.f) {
+				g.c.errorf(g.f.Pos(), "internal error: %s can panic but was not expected to", g.name)
+			}
+			g.emit(asm.Mov.Imm(asm.R0, 1))
+		}
 		g.emit(asm.Return())
+	}
+}
+
+// mayPanic reports whether fn contains anything that can panic at run time:
+// an index or slice operation that needs a bounds check, a division by a
+// variable, an explicit panic, or a call to a function that may panic. Such
+// a function uses R0 to tell its caller whether it panicked.
+func (c *compiler) mayPanic(fn *ssa.Function) bool {
+	if p, ok := c.panicky[fn]; ok {
+		return p
+	}
+	c.panicky[fn] = true // recursion: assume the worst
+	p := false
+	for _, b := range fn.Blocks {
+		for _, ins := range b.Instrs {
+			switch ins := ins.(type) {
+			case *ssa.Panic, *ssa.Slice:
+				p = true
+			case *ssa.IndexAddr:
+				_, isConst := ins.Index.(*ssa.Const)
+				_, isSlice := ins.X.Type().Underlying().(*types.Slice)
+				p = p || isSlice || !isConst
+			case *ssa.Index:
+				_, isConst := ins.Index.(*ssa.Const)
+				p = p || !isConst
+			case *ssa.BinOp:
+				_, isConst := ins.Y.(*ssa.Const)
+				p = p || (ins.Op == token.QUO || ins.Op == token.REM) && !isConst
+			case *ssa.Call:
+				callee := ins.Common().StaticCallee()
+				if callee == nil {
+					continue
+				}
+				origin := callee
+				if o := callee.Origin(); o != nil {
+					origin = o
+				}
+				if _, ok := intrinsics[origin.RelString(nil)]; ok {
+					// Reading the packet through encoding/binary is
+					// bounds-checked.
+					p = p || origin.Pkg != nil && origin.Pkg.Pkg.Path() == "encoding/binary"
+				} else if origin.Pkg == c.spkg && len(callee.Blocks) > 0 {
+					p = p || c.mayPanic(callee)
+				}
+			}
+		}
+	}
+	c.panicky[fn] = p
+	return p
+}
+
+// resultPtr reports whether fn leaves its results in the caller's frame,
+// through a hidden pointer argument, instead of in R0. That is the case
+// when the results do not fit a register (several results, a struct, an
+// array or a slice), and when the function may panic, because R0 then
+// carries the panic status.
+func (c *compiler) resultPtr(g *fgen, fn *ssa.Function) bool {
+	if g.resultsViaPtr(fn.Signature) {
+		return true
+	}
+	return fn.Signature.Results().Len() > 0 && c.mayPanic(fn)
+}
+
+// resultsViaPtr reports whether the results of a function with this
+// signature do not fit in R0.
+func (g *fgen) resultsViaPtr(sig *types.Signature) bool {
+	res := sig.Results()
+	if res.Len() > 1 {
+		return true
+	}
+	if res.Len() == 1 {
+		k := g.kindOf(res.At(0).Type())
+		return k == kAgg || k == kSlice
+	}
+	return false
+}
+
+// returnViaPtr stores the results of a return statement through the hidden
+// result pointer, in the layout the caller uses for the call's value.
+func (g *fgen) returnViaPtr(v *ssa.Return) {
+	off := int16(0)
+	for _, res := range v.Results {
+		t := res.Type()
+		switch g.kindOf(t) {
+		case kScalar:
+			val := g.use(res, asm.R1)
+			g.emit(asm.LoadMem(asm.R2, asm.R10, g.retPtr.off, asm.DWord))
+			g.emit(asm.StoreMem(asm.R2, off, val, asm.DWord))
+		case kAgg:
+			base, boff := g.mem(res)
+			g.emit(asm.LoadMem(asm.R2, asm.R10, g.retPtr.off, asm.DWord))
+			g.copyMem(asm.R2, off, base, boff, g.memSize(t), g.alignOf(t))
+		case kSlice:
+			g.emit(asm.LoadMem(asm.R2, asm.R10, g.retPtr.off, asm.DWord))
+			if _, isNil := res.(*ssa.Const); isNil {
+				g.emit(asm.Instruction{OpCode: asm.StoreImmOp(asm.DWord), Dst: asm.R2, Offset: off})
+				g.emit(asm.Instruction{OpCode: asm.StoreImmOp(asm.DWord), Dst: asm.R2, Offset: off + 8})
+			} else {
+				g.copyMem(asm.R2, off, asm.R10, g.loc(res).off, 16, 8)
+			}
+		case kNone:
+		default:
+			g.errorf("%s", why(t))
+		}
+		off += int16(g.slotSize(t))
 	}
 }
 
@@ -1002,8 +1194,13 @@ func (g *fgen) run() {
 // parameter per machine word.
 func (g *fgen) funcInfo() rt.Func {
 	fn := rt.Func{Insn: len(g.e.insns), Name: g.name}
+	if !g.entry && g.c.resultPtr(g, g.f) {
+		fn.Params = append(fn.Params, rt.Param{Name: "results", Pointer: true})
+	}
 	for _, p := range g.f.Params {
 		switch g.kindOf(p.Type()) {
+		case kAgg:
+			fn.Params = append(fn.Params, rt.Param{Name: p.Name(), Pointer: true})
 		case kScalar:
 			fn.Params = append(fn.Params, rt.Param{Name: p.Name(), Pointer: isPointer(p.Type())})
 		case kSlice:
@@ -1116,6 +1313,11 @@ func (g *fgen) useSites(v ssa.Value, out *[]ssa.Instruction) {
 		case *ssa.Extract:
 			g.useSites(r, out)
 			continue
+		case *ssa.Convert:
+			if _, ok := ptrCast(r); ok {
+				g.useSites(r, out)
+				continue
+			}
 		case *ssa.UnOp:
 			if g.elide[r] {
 				g.useSites(r, out)
@@ -1149,6 +1351,9 @@ func (g *fgen) planReuse() {
 			}
 			switch ins.(type) {
 			case *ssa.FieldAddr, *ssa.IndexAddr, *ssa.Extract, *ssa.Phi:
+				continue
+			}
+			if _, ok := ptrCast(v); ok {
 				continue
 			}
 			_, isAlloc := ins.(*ssa.Alloc)
@@ -1267,6 +1472,9 @@ func (g *fgen) instr(ins ssa.Instruction) {
 	case *ssa.Store:
 		g.store(v)
 	case *ssa.Convert:
+		if _, ok := ptrCast(v); ok {
+			return // computed where used
+		}
 		if g.kindOf(v.X.Type()) != kScalar {
 			g.errorf("%s", why(v.X.Type()))
 			return
@@ -1289,13 +1497,22 @@ func (g *fgen) instr(ins ssa.Instruction) {
 		g.load(v, base, off+int16(g.fieldOffset(st, v.Field)))
 	case *ssa.Index:
 		arr, ok := v.X.Type().Underlying().(*types.Array)
-		c, isConst := v.Index.(*ssa.Const)
-		if !ok || !isConst {
-			g.errorf("indexing an array value with a run-time index is not supported in BPF; index through a pointer or a local variable")
+		if !ok {
+			g.errorf("%s", why(v.X.Type()))
 			return
 		}
+		es := g.memSize(arr.Elem())
 		base, off := g.mem(v.X)
-		g.load(v, base, off+int16(g.constVal(c)*g.memSize(arr.Elem())))
+		if c, isConst := v.Index.(*ssa.Const); isConst {
+			g.load(v, base, off+int16(g.constVal(c)*es))
+			return
+		}
+		// A run-time index into an array value, as in "for _, v := range a".
+		if base != asm.R0 {
+			g.emit(asm.Mov.Reg(asm.R0, base))
+		}
+		g.addIndexes(addr{idx: []index{{v.Index, es, arr.Len()}}}, asm.R0)
+		g.load(v, asm.R0, off)
 	case *ssa.Extract:
 		g.loc(v) // aliases the tuple
 	case *ssa.Slice:
@@ -1317,13 +1534,14 @@ func (g *fgen) instr(ins ssa.Instruction) {
 	case *ssa.If:
 		g.branch(v)
 	case *ssa.Return:
-		switch len(v.Results) {
-		case 0:
+		switch {
+		case g.viaPtr:
+			g.returnViaPtr(v)
 			g.emit(asm.Mov.Imm(asm.R0, 0))
-		case 1:
-			g.reg(v.Results[0], asm.R0)
+		case len(v.Results) == 0:
+			g.emit(asm.Mov.Imm(asm.R0, 0))
 		default:
-			g.errorf("functions with several results are not supported in BPF")
+			g.reg(v.Results[0], asm.R0)
 		}
 		g.emit(asm.Return())
 	case *ssa.Panic:
@@ -1461,12 +1679,8 @@ func (g *fgen) binop(v *ssa.BinOp) {
 		return
 	}
 	t := v.X.Type()
-	if g.kindOf(t) != kScalar {
-		if g.kindOf(t) == kAgg {
-			g.errorf("comparing structs or arrays is not supported in BPF; compare the fields")
-		} else {
-			g.errorf("%s", why(t))
-		}
+	if k := g.kindOf(t); k != kScalar && !(k == kAgg && isCompare(v.Op)) {
+		g.errorf("%s", why(t))
 		return
 	}
 	_, signed := g.intInfo(t)
@@ -1586,12 +1800,12 @@ func (g *fgen) compare(v *ssa.BinOp, target string, before func(), invert bool) 
 	case token.GEQ:
 		op = map[bool]asm.JumpOp{false: asm.JGE, true: asm.JSGE}[signed]
 	}
+	if g.kindOf(t) == kAgg && (tok == token.EQL || tok == token.NEQ) {
+		g.compareMem(v, tok == token.EQL, target, before)
+		return
+	}
 	if g.kindOf(t) != kScalar {
-		if g.kindOf(t) == kAgg {
-			g.errorf("comparing structs or arrays is not supported in BPF; compare the fields")
-		} else {
-			g.errorf("%s", why(t))
-		}
+		g.errorf("%s", why(t))
 		return
 	}
 	x := g.use(v.X, asm.R1)
@@ -1609,6 +1823,77 @@ func (g *fgen) compare(v *ssa.BinOp, target string, before func(), invert bool) 
 		before()
 	}
 	g.emit(op.Reg(x, y, target))
+}
+
+// leaves calls fn for every run of bytes of a value of type t that takes
+// part in ==: each scalar field, and each array of bytes as one run. Padding
+// and blank fields are left out, as Go's comparison leaves them out.
+func (g *fgen) leaves(t types.Type, off int64, fn func(off, n, align int64)) {
+	switch u := t.Underlying().(type) {
+	case *types.Struct:
+		fields := make([]*types.Var, u.NumFields())
+		for i := range fields {
+			fields[i] = u.Field(i)
+		}
+		offsets := g.c.sizes.Offsetsof(fields)
+		for i, f := range fields {
+			if f.Name() != "_" {
+				g.leaves(f.Type(), off+offsets[i], fn)
+			}
+		}
+	case *types.Array:
+		es := g.memSize(u.Elem())
+		if _, basic := u.Elem().Underlying().(*types.Basic); basic && es == 1 {
+			fn(off, u.Len(), 1)
+			return
+		}
+		for i := int64(0); i < u.Len(); i++ {
+			g.leaves(u.Elem(), off+i*es, fn)
+		}
+	default:
+		fn(off, g.memSize(t), g.alignOf(t))
+	}
+}
+
+// compareMem compiles == and != on structs and arrays: "if X == Y { goto
+// target }" when equal is set, "if X != Y { goto target }" otherwise. The
+// values are compared field by field in memory.
+func (g *fgen) compareMem(v *ssa.BinOp, equal bool, target string, before func()) {
+	xb, xo := g.mem(v.X)
+	if xb == asm.R0 {
+		g.emit(asm.Mov.Reg(asm.R2, asm.R0)) // the other operand may need R0
+		xb = asm.R2
+	}
+	yb, yo := g.mem(v.Y)
+	if before != nil {
+		before()
+	}
+	differ := target
+	if equal {
+		differ = g.e.newLabel(g.name)
+	}
+	alignAt := func(base asm.Register, off, i, align int64) int64 {
+		if base == asm.R10 {
+			return lowbit(off + i)
+		}
+		return min(align, lowbit(i))
+	}
+	g.leaves(v.X.Type(), 0, func(off, n, align int64) {
+		for i := int64(0); i < n; {
+			step := min(alignAt(xb, int64(xo)+off, i, align), alignAt(yb, int64(yo)+off, i, align))
+			for step > n-i {
+				step /= 2
+			}
+			g.emit(asm.LoadMem(asm.R1, xb, xo+int16(off+i), asmSize(step)))
+			g.emit(asm.LoadMem(asm.R5, yb, yo+int16(off+i), asmSize(step)))
+			g.emit(asm.JNE.Reg(asm.R1, asm.R5, differ))
+			i += step
+		}
+	})
+	if equal {
+		g.emit(asm.Ja.Label(target))
+		g.e.label(differ)
+	}
 }
 
 // jump goes to block to, unless it is laid out next anyway.
