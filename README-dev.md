@@ -270,6 +270,7 @@ Linux 5.5 or later.
 go mod tidy                      # fetches cilium/ebpf and x/tools
 go generate ./examples/...
 go build ./examples/execsnoop && sudo ./execsnoop
+go build ./examples/syscount  && sudo ./syscount
 go build ./examples/xdpcount  && sudo ./xdpcount lo
 sudo go test ./compiler ./rt     # loads programs into the running kernel
 ```
@@ -297,5 +298,5 @@ The module path `github.com/miekg/bpf` is a placeholder. To rename it, change
 | `compiler`       | loading (`compiler.go`), code generation (`gen.go`, `calls.go`), register allocation (`regalloc.go`), the userland file (`emit.go`) |
 | `bpf`            | kernel-side API: context types and helpers, as plain Go stubs                                                                       |
 | `rt`             | userland runtime: `Map[K, V]`, `Chan[T]`, `Var[T]`, kernel field relocation, BTF from Go types                                      |
-| `examples`       | `execsnoop` (tracepoint, kernel struct, variables) and `xdpcount` (XDP)                                                             |
+| `examples` | `execsnoop` (tracepoint, kernel struct, variables), `xdpcount` (XDP) and `syscount` (tp_btf, per-CPU map, direct kernel struct loads) |
 | `internal/tests` | programs used by the compiler tests                                                                                                 |
