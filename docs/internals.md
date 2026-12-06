@@ -1,0 +1,404 @@
+# Internals
+
+How the compiler works, for people who want to read or change it. For how to _use_ it, see
+[manual.md](manual.md).
+
+## The pipeline
+
+```
+probe.go (//go:build bpf)
+   │  go/packages, loaded with -tags=bpf
+   ▼
+type-checked package
+   │  golang.org/x/tools/go/ssa
+   ▼
+SSA form                         one ssa.Function per Go function
+   │  compiler/gen.go
+   ▼
+asm.Instructions (cilium/ebpf)   one stream per //bpf: program
+   │  compiler/emit.go
+   ▼
+zbpf.go (//go:build !bpf)        instruction literals, Load(), Attach methods
+```
+
+There is no C, clang or LLVM step, and no ELF file. The generated Go file holds the instructions as Go
+literals and hands them to cilium/ebpf, which talks to the kernel.
+
+The compiler does very little analysis of its own. Go's SSA package has already turned the source into simple
+instructions (`t5 = t4 + 1`), and the code generator walks them one by one and emits a few BPF instructions
+for each. There is no optimiser. Most of the design is about producing code in the shape the kernel verifier
+accepts.
+
+## Where things are
+
+| File                   | What it does                                                                                                                                                       |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `cmd/go2bpf/main.go`   | The command: calls `compiler.Compile`, then `Generate`. `-dump` prints the assembly.                                                                               |
+| `compiler/compiler.go` | `Compile`: loads the package, reads the `//bpf:` directives, collects maps and kernel types, lays out package-level variables, drives code generation per program. |
+| `compiler/gen.go`      | The code generator: one `fgen` per function. Most of the compiler lives here.                                                                                      |
+| `compiler/regalloc.go` | Decides which values live in registers R6–R9.                                                                                                                      |
+| `compiler/calls.go`    | Calls: builtins, the `intrinsics` table (helpers, `math/bits`, `sync/atomic`, …) and calls to other functions of the package.                                      |
+| `compiler/printf.go`   | `bpf.Printf` and `println`.                                                                                                                                        |
+| `compiler/emit.go`     | `Generate`: writes `zbpf.go`.                                                                                                                                      |
+| `bpf/`                 | What kernel-side code imports: context types, helper stubs, constants. The functions have ordinary Go bodies so the same code also runs natively in tests.         |
+| `rt/`                  | What the generated file imports at run time ("runtime"): typed map and channel wrappers, package-variable access, kernel struct relocation, line info.             |
+| `internal/tests/`      | One small package per feature, compiled and run by `compiler/compiler_test.go`.                                                                                    |
+
+## A worked example
+
+```go
+var counts = make(map[uint8]uint64, 256)
+
+//bpf:xdp
+func Count(ctx *bpf.XDP) uint32 {
+	pkt := ctx.Packet()
+	proto := pkt[23]
+	counts[proto]++
+	return bpf.XDPPass
+}
+```
+
+The SSA for it:
+
+```
+t0 = (*bpf.XDP).Packet(ctx)        []byte
+t1 = &t0[23:int]                   *byte
+t2 = *t1                           byte
+t3 = *counts                       map[uint8]uint64
+t4 = t3[t2]                        uint64
+t5 = t4 + 1:uint64                 uint64
+t3[t2] = t5
+return 2:uint32
+```
+
+And what `go2bpf -dump` prints, with the SSA instruction each part came from:
+
+```
+Count:
+   0: MovReg r9, r1                  ctx is kept in r9
+                                   t0 = ctx.Packet()
+   1: LdXMemW r2, [r9+0]             ctx.data
+   2: LdXMemW r3, [r9+4]             ctx.data_end
+   3: StXMemDW [fp-16], r2           a packet slice is two stack words:
+   4: StXMemDW [fp-8], r3            pointer and end
+                                   t1 = &t0[23]: emits nothing
+                                   t2 = *t1
+   5: LdXMemDW r0, [fp-16]           the address is computed here, at its use
+   6: MovReg r4, r0
+   7: AddImm r4, 24
+   8: LdXMemDW r5, [fp-8]
+   9: JGTReg r4, r5 <Count.panic>    Go's bounds check = the packet check
+  10: LdXMemB r1, [r0+23]
+  11: StXMemDW [fp-24], r1           t2 is a map key, so it lives in memory
+                                   t3 = *counts: emits nothing
+                                   t4 = t3[t2]
+  12: MovReg r2, fp
+  13: AddImm r2, -24                 pointer to the key
+  14: LoadMapPtr r1, <counts>
+  16: Call FnMapLookupElem
+  17: MovImm r9, 0                   t4 gets r9: ctx is dead by now
+  18: JEqImm r0, 0 <Count.L1>        a missing key reads as zero, as in Go
+  19: LdXMemDW r9, [r0+0]
+Count.L1:
+                                   t5 = t4 + 1
+  20: MovReg r0, r9
+  21: AddImm r0, 1
+  22: StXMemDW [fp-32], r0           t5 is a map value: memory again
+                                   t3[t2] = t5
+  23: MovReg r2, fp
+  24: AddImm r2, -24
+  25: MovReg r3, fp
+  26: AddImm r3, -32
+  27: LoadMapPtr r1, <counts>
+  29: MovImm r4, 0
+  30: Call FnMapUpdateElem
+                                   return 2
+  31: MovImm r0, 2
+  32: Exit
+Count.panic:
+  33: MovImm r0, 0                   where Go would panic: return 0
+  34: Exit
+```
+
+Everything below explains why the output looks like this.
+
+## Where values live
+
+Every SSA value has a _kind_ (`kindOf`), and the kind decides its storage:
+
+| Kind      | Go types                  | Storage                                                                |
+| --------- | ------------------------- | ---------------------------------------------------------------------- |
+| `kScalar` | integers, bools, pointers | a register R6–R9 if the allocator finds one, else an 8-byte stack slot |
+| `kSlice`  | `[]byte` (the packet)     | two stack words: pointer, `data_end`                                   |
+| `kAgg`    | structs, arrays           | the stack, in Go's memory layout                                       |
+| `kTuple`  | multiple results, `v, ok` | the stack, component after component                                   |
+| `kHandle` | maps, channels            | nothing: they are names for kernel objects                             |
+| `kBad`    | everything else           | a compile error, worded by `why`                                       |
+
+Scalars are always held as full 64-bit values, already sign- or zero-extended to their Go type. `norm`
+re-establishes that after any operation that could overflow the type, which is how `uint8(200) + uint8(100)`
+comes out as 44.
+
+### Registers
+
+| Registers  | Use                                                                                |
+| ---------- | ---------------------------------------------------------------------------------- |
+| R6–R9      | homes of SSA values; they survive helper and function calls                        |
+| R1–R3      | operands and call arguments                                                        |
+| R0, R4, R5 | address computation; R0 is also the call result, R5 the temporary of memory copies |
+| R10        | the frame pointer (read-only in BPF)                                               |
+
+The four functions that move scalars around are used everywhere:
+
+- `use(v, scratch)` returns a register holding `v`: its home if it has one,
+  otherwise it loads `v` into `scratch`.
+- `reg(v, r)` forces `v` into register `r`.
+- `out(v, scratch)` returns the register to compute `v` in.
+- `set(v, r)` makes `r` the value of `v`: a move to its home, or a store to
+  its slot.
+
+For memory, `mem(v)` returns a base register and offset where the in-memory
+form of `v` can be read, and `ptrTo(v, r)` puts that address in `r`. Map keys
+and values go through these.
+
+### The register allocator
+
+`regalloc.go` is a plain linear scan. Each scalar gets one live interval over the instructions in layout
+order; intervals are sorted by start and handed the four registers; when none is free, the interval that ends
+last goes to the stack.
+
+Positions are doubled: instruction `p` reads at `2p` and writes at `2p+1`. That lets a result take over the
+register of an operand that dies in the same instruction, as `t4` takes over `ctx`'s `r9` above.
+
+Values that must be addressable are excluded up front (`inMem`): map keys, map values, channel elements, and
+results a callee writes through a pointer.
+
+### The stack
+
+BPF allows 512 bytes of stack per function. `alloc` hands out frame space and reports an error when the
+function goes over. Two things keep usage down:
+
+- `planReuse` finds values that are defined and last used within one basic
+  block. `release` returns their space to a pool after the last use.
+- `temp` reserves space until the end of the current instruction only.
+
+## Addresses are lazy
+
+This is the least obvious idea in the code, and most of the rest leans on it.
+
+SSA computes addresses as values: `t1 = &t0[23]`, `t7 = &t6.field`. The compiler does **not** compute them.
+`FieldAddr`, `IndexAddr`, `Alloc` and `Global` emit nothing where they are defined. When a load, a store or a
+call uses one, `addrOf` walks back up the chain and produces an `addr`:
+
+```go
+type addr struct {
+	kind addrKind  // aFrame, aPkt, aGlobal or aPtr
+	base ssa.Value // the pointer or packet slice it starts from
+	off  int64     // constant offset
+	idx  []index   // run-time array indexes
+	kernel bool    // goes through a //bpf:kernel struct
+	relo []rt.FieldRef
+}
+```
+
+`ea` then turns the `addr` into a base register and an offset for one `load [base+off]` instruction, emitting
+whatever check the kind needs:
+
+| Kind      | Base                                                | Check emitted by `ea`                 |
+| --------- | --------------------------------------------------- | ------------------------------------- |
+| `aFrame`  | R10                                                 | none; offsets are constant            |
+| `aPkt`    | the slice's pointer                                 | `ptr + off + size > data_end` → panic |
+| `aGlobal` | a direct pointer into the data map (`LoadMapValue`) | none                                  |
+| `aPtr`    | the pointer value                                   | none                                  |
+
+Run-time indexes (`a[i]`) are added by `addIndexes`, which emits Go's bounds check for each. The same check
+gives the verifier the range it needs.
+
+There are two reasons for doing it this way:
+
+1. The verifier tracks context, packet and map-value pointers by _base plus constant offset_. A pointer that
+   was computed, stored on the stack, and reloaded is much harder for it to follow.
+2. The packet bounds check has to cover the exact bytes of the access, and the size is only known at the use.
+
+A conversion such as `(*ethhdr)(unsafe.Pointer(&pkt[0]))` is treated the same way (`ptrCast`): the result
+stays "the packet at offset 0", so `eth.proto` becomes a checked packet access like `pkt[12]`.
+
+Within one basic block, `pktChecked` remembers how many bytes of each packet slice have already been checked,
+so a second access to lower offsets needs no new check. Resizing the packet clears it.
+
+The cost of laziness: when an address _is_ needed as a value (passed to a function, say), `use` computes it on
+the spot.
+
+## Function bodies
+
+`fgen.run` compiles one function:
+
+1. `prepare` picks two small peepholes: struct loads that fold into their only use (`elide`), and comparisons
+   that fold into the branch that follows (`fused`). It also finds `bpf.Printf` calls.
+2. `allocRegs`, then `planReuse`.
+3. Take the parameters (see below).
+4. For each basic block, in SSA order: emit a label, then `instr` for each instruction. `instr` is the big
+   switch; reading it top to bottom is the quickest way to see what is supported.
+
+### Control flow
+
+Blocks are laid out in the order SSA gives them. `jump` omits a jump to the block that comes next. `branch`
+inverts the condition when the true branch comes next, so it can fall through.
+
+SSA phi nodes are compiled as assignments on the incoming edges (`phiMoves`): before jumping to a block, the
+jumping block assigns that block's phis. When phis of one block read each other (a swap in a loop), they go
+through temporaries (`phiTmp`) so the assignment is parallel.
+
+Labels are strings. `emitter.label` attaches pending labels to the next instruction emitted; cilium/ebpf
+resolves the references to offsets.
+
+### Arithmetic
+
+`binop` keeps Go's semantics where BPF differs:
+
+- Division or remainder by a variable gets a zero check that panics. BPF would return 0.
+- Signed division divides the magnitudes and fixes the sign afterwards. BPF only has signed divide
+  instructions since Linux 6.6.
+- A shift by a variable gets a check for counts of 64 or more. Go defines the result; BPF masks the count.
+
+## Panics
+
+A Go panic (index out of range, division by zero, explicit `panic`) cannot unwind anything in BPF. Instead:
+
+- Each function that can panic has one `name.panic` label at its end.
+- In the entry function it returns 0 from the program.
+- In a called function it returns 1 in R0. The caller checks R0 after the call and jumps to its own panic
+  label, so the panic propagates up.
+
+`mayPanic` decides statically whether a function can panic. For those functions R0 is taken by the status, so
+their real results travel through a hidden pointer (next section).
+
+## Calls
+
+Calls to other functions of the package become BPF-to-BPF calls. A program is its entry function plus every
+function reachable from it, all in one instruction stream (`compileProgram` works through a queue). There is
+no inlining.
+
+The calling convention, in machine words:
+
+| Go                                                                     | Passed as                                                                                                            |
+| ---------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| scalar                                                                 | one word                                                                                                             |
+| packet slice                                                           | two words: pointer, end                                                                                              |
+| struct or array                                                        | one word: a pointer to the caller's copy. The callee copies it into its own frame, which gives Go's value semantics. |
+| results that do not fit R0, or any result of a function that may panic | a hidden first word: a pointer into the caller's frame where the callee stores them (`resultPtr`, `returnViaPtr`)    |
+
+BPF has five argument registers. With five words or fewer they go in R1–R5. With more, R1–R4 carry the first
+four and R5 points to a block in the caller's frame holding the rest.
+
+The callee has its own R6–R9 (the kernel saves them), so register homes survive calls with no work.
+
+### Intrinsics
+
+Before treating a call as a user function, `call` looks the callee up in the `intrinsics` table in `calls.go`,
+keyed by the function's full name. An intrinsic is a Go function that emits code in place of the call. That is
+how `bpf.KtimeGetNs` becomes a helper call, `bits.ReverseBytes16` a byte-swap instruction, and
+`atomic.AddUint64` an atomic add.
+
+Anything not in the table and not in the package being compiled is an error: "X is not available in BPF".
+
+## Maps, channels and package-level variables
+
+`collectVars` records every package-level `map` and `chan` as a `Map`. They never exist as values: `mapOf`
+resolves an operand back to its variable, and `mapPtr` emits a `LoadMapPtr` that references the map by name.
+cilium/ebpf fills in the file descriptor when loading.
+
+- `m[k]` → `bpf_map_lookup_elem`, then a copy out of the value, or zeroes
+  when the key is missing.
+- `m[k] = v` → `bpf_map_update_elem`.
+- `map[K]*V` → the lookup result is used directly as a pointer into the map
+  value. No copy, and writes through it update the map in place.
+- `ch <- v` → `bpf_ringbuf_output`.
+
+Other package-level variables live in one array map with a single entry, the _data map_ (`pkgdata`). `global`
+assigns each variable an offset in it on first use and writes its initial value into `Result.DataInit`. Kernel
+code reaches a variable with one `LoadMapValue` instruction; userland maps the same memory and reads it
+through `rt.Var`.
+
+Format strings of `bpf.Printf` are stored in the data map as well.
+
+## Kernel structs
+
+A struct marked `//bpf:kernel task_struct` mirrors a few fields of a kernel type. The field offsets differ
+between kernels, so they are not known at compile time.
+
+- `addrOf` records the path of field names in `addr.relo` instead of adding an offset.
+- `kernelPtr` emits `add reg, 0` and records the instruction index in a `rt.Relo`.
+- When the program is loaded, `rt.Relocate` looks the fields up in the running kernel's BTF and patches the
+  real offset into that instruction.
+
+Reads go through `bpf_probe_read_kernel` by default (`kernelLoad`). In fentry, fexit and tp_btf programs the
+verifier knows the type of some pointers, and those can be read with a plain load instead. `typed` decides
+which pointers qualify: `bpf.Arg`, `bpf.CurrentTask`, and pointers loaded from fields of such pointers.
+
+## bpf.Printf
+
+Go compiles `bpf.Printf("x=%d", x)` by building a `[]any`, which would need interfaces and a slice.
+`findPrintfs` recognises that pattern before code generation, marks the instructions that build the slice as
+`skip`, and remembers the original values in `printfArgs`. The call itself translates the format string to the
+kernel's dialect at compile time and emits `bpf_trace_printk`.
+
+## Source information
+
+`emitter.pos` records the source position of every instruction. From it `compileProgram` builds a line table,
+and `rt.Annotate` attaches it to the instructions as BTF line info when loading. That is why verifier errors
+quote the Go source line. `Funcs` does the same for function names and signatures.
+
+## The generated file
+
+`Generate` in `emit.go` writes `zbpf.go`:
+
+- an `Objects` struct with one field per program, map, channel and variable;
+- `Load()`, which builds an `ebpf.CollectionSpec`, relocates, annotates and loads it;
+- one `AttachX` method per program, depending on its kind;
+- the instructions as Go literals, each with its source line as a comment.
+
+`Result.CollectionSpec` builds the same spec in memory without generating code. The tests use it.
+
+## Tests
+
+`compiler/compiler_test.go` compiles the packages under `internal/tests/` and loads them into the running
+kernel, so most tests need root.
+
+The main technique is differential testing. The packages under test are ordinary Go that also builds natively,
+because `bpf/` has real Go bodies. `TestArith` and `TestLang` run the same function in the kernel
+(`prog.Test(pkt)`) and as plain Go on thousands of random packets, and compare the results. Any disagreement
+is a compiler bug.
+
+Other tests check maps, panics, kernel structs, line info, the rejected constructs (`internal/tests/bad`),
+real attachment (TC, cgroup, uprobe, perf event), and that the generated file type-checks.
+
+`go test -v` prints the assembly of every program it loads.
+
+## How to add things
+
+**A helper.** Add a stub with a doc comment to `bpf/helpers.go`, and one line to `intrinsics` in `calls.go`.
+For a helper whose arguments are all scalars that line is `helper(asm.FnXxx)`. Add a use to a test package.
+
+**A standard library function.** If BPF has an instruction or helper with the same meaning, add it to
+`intrinsics` under its full name (`"math/bits.ReverseBytes16"`) with a function that emits the code.
+
+**A program type.** Four places: the directive switch in `Compile` (program and attach type), the `Attach`
+method in `Generate`, a context type in `bpf/` if the kernel passes a new one, and the table in the manual.
+
+**A map type.** `collectVars` maps the `//bpf:` directive on the variable to an `ebpf.MapType`; `userType` in
+`emit.go` picks the `rt` wrapper userland gets.
+
+**A language construct.** Find which SSA instruction it becomes (dump the SSA for a small function), then add
+or extend the case in `instr`. If it introduces a new kind of value, `kindOf` and `slotSize` come first.
+
+## Debugging the compiler
+
+- `go run ./cmd/go2bpf -dump dir` prints maps, variables, relocations and the assembly without writing a file.
+- To see the SSA, call `WriteTo(os.Stdout)` on the `*ssa.Function`, for example temporarily at the top of
+  `fgen.run`.
+- When the verifier rejects a program, the tests print its full log. Read it from the bottom: the last
+  instruction listed is the one it refused, and the register state above it says what it believed about each
+  register.
+- A verifier error in generated code is a compiler bug by definition; a minimal reproduction in
+  `internal/tests/` is the best report.

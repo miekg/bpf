@@ -73,8 +73,7 @@ for uid, n := range objs.Execs.All() { // typed map view
 fmt.Println(objs.Total.Load())
 ```
 
-`Event` is declared once, in a file without a build tag, and is the same type
-on both sides.
+`Event` is declared once, in a file without a build tag, and is the same type on both sides.
 
 ## Layout of a package
 
@@ -91,12 +90,10 @@ Generate with:
 //go:generate go run github.com/miekg/bpf/cmd/go2bpf
 ```
 
-`go2bpf -dump dir` prints the assembly, the variable layout and the kernel
-field relocations instead.
+`go2bpf -dump dir` prints the assembly, the variable layout and the kernel field relocations instead.
 
-Because the kernel side is plain Go, the usual tools work on it with
-`-tags bpf`: gopls, `go vet`, and `go test`. `examples/xdpcount/probe_test.go`
-unit-tests an XDP program with no kernel involved.
+Because the kernel side is plain Go, the usual tools work on it with `-tags bpf`: gopls, `go vet`, and `go
+test`. `examples/xdpcount/probe_test.go` unit-tests an XDP program with no kernel involved.
 
 ## How Go constructs map to BPF
 
@@ -124,30 +121,26 @@ unit-tests an XDP program with no kernel involved.
 | `//bpf:xdp`, `//bpf:tracepoint group/name`, `//bpf:raw_tracepoint name`, `//bpf:kprobe sym`, `//bpf:kretprobe sym` | program type and attach point                                                               |
 | `//bpf:fentry func`, `//bpf:fexit func`, `//bpf:tp_btf name`                                                       | BTF-typed tracing programs: arguments are typed, kernel struct fields are plain loads       |
 
-Integer semantics follow Go, not C: fixed-width wraparound, signed and
-unsigned comparisons, shifts by 64 or more, division by zero.
+Integer semantics follow Go, not C: fixed-width wraparound, signed and unsigned comparisons, shifts by 64 or
+more, division by zero.
 
-Go that cannot work is rejected at compile time with its source position, for
-example `probe.go:23:2: goroutines are not supported in BPF`.
+Go that cannot work is rejected at compile time with its source position, for example `probe.go:23:2:
+goroutines are not supported in BPF`.
 
 ## Package-level variables
 
-A package-level variable of integer, bool, array or struct type that kernel
-code uses is placed in one array map (`pkgdata`). The program reads and writes
-it with direct memory accesses, no helper call. Userland gets an
-`*rt.Var[T]` per variable in `Objects`, backed by a memory mapping of the same
-map, so `Load` and `Store` are plain memory accesses too.
+A package-level variable of integer, bool, array or struct type that kernel code uses is placed in one array
+map (`pkgdata`). The program reads and writes it with direct memory accesses, no helper call. Userland gets an
+`*rt.Var[T]` per variable in `Objects`, backed by a memory mapping of the same map, so `Load` and `Store` are
+plain memory accesses too.
 
-Initial values must be built from constants: a constant expression
-(`var limit uint8 = 7`), or an array or struct literal of constants, nested as
-deep as needed. That makes lookup tables straightforward:
-`var weights = [4]uint32{1, 10, 100, 1000}`. Variables are a good
-fit for counters and for configuration set by userland.
+Initial values must be built from constants: a constant expression (`var limit uint8 = 7`), or an array or
+struct literal of constants, nested as deep as needed. That makes lookup tables straightforward: `var weights
+= [4]uint32{1, 10, 100, 1000}`. Variables are a good fit for counters and for configuration set by userland.
 
 ## Kernel structs
 
-Declare a Go struct with the fields you need and mark it with the kernel
-struct's name:
+Declare a Go struct with the fields you need and mark it with the kernel struct's name:
 
 ```go
 //bpf:kernel task_struct
@@ -162,24 +155,22 @@ task := bpf.CurrentTask[Task]()
 parent := task.RealParent.ProcessID
 ```
 
-- A field is matched by name: the `bpf:"..."` tag, or the Go name in
-  snake_case. Fields inside anonymous structs and unions are found as in C.
-- The Go struct's own layout is ignored. For every field access the compiler
-  records a relocation, and the generated `Load` looks the field offset up in
-  the running kernel's BTF (`/sys/kernel/btf/vmlinux`). One compiled program
-  therefore follows the struct layout of whatever kernel it is loaded on.
-- `Load` fails with a clear error if the kernel has no such field, or if the
-  field's size differs from the Go field's.
-- Reads use `bpf_probe_read_kernel`, as BCC does for `task->real_parent->tgid`,
-  so they work in every tracing program type. A bad pointer reads as zero.
-  Kernel memory is read-only.
-- `bpf.CurrentTask[T]()` gives the current task; `bpf.KernelPointer[T](addr)`
-  turns an address from a register or tracepoint argument into a pointer.
+- A field is matched by name: the `bpf:"..."` tag, or the Go name in snake_case. Fields inside anonymous
+  structs and unions are found as in C.
+- The Go struct's own layout is ignored. For every field access the compiler records a relocation, and the
+  generated `Load` looks the field offset up in the running kernel's BTF (`/sys/kernel/btf/vmlinux`). One
+  compiled program therefore follows the struct layout of whatever kernel it is loaded on.
+- `Load` fails with a clear error if the kernel has no such field, or if the field's size differs from the Go
+  field's.
+- Reads use `bpf_probe_read_kernel`, as BCC does for `task->real_parent->tgid`, so they work in every tracing
+  program type. A bad pointer reads as zero. Kernel memory is read-only.
+- `bpf.CurrentTask[T]()` gives the current task; `bpf.KernelPointer[T](addr)` turns an address from a register
+  or tracepoint argument into a pointer.
 
 ### Direct loads in fentry, fexit and tp_btf programs
 
-In these program types the kernel knows the type of every argument, and the
-verifier tracks pointers to kernel structs. The context is `*bpf.Tracing`:
+In these program types the kernel knows the type of every argument, and the verifier tracks pointers to kernel
+structs. The context is `*bpf.Tracing`:
 
 ```go
 //bpf:kernel open_how
@@ -196,16 +187,14 @@ func open(ctx *bpf.Tracing) int {
 }
 ```
 
-Reading a field through `bpf.Arg`, through `bpf.CurrentTask`, or through a
-pointer loaded from such a struct (`task.RealParent.Tgid`) compiles to a load
-instruction whose offset is filled in at load time, with no helper call. The
-compiler falls back to `bpf_probe_read_kernel` where the verifier would not
-know the pointer's type: arrays, run-time indexes, pointers passed to another
-function, and `bpf.KernelPointer`. An fexit program finds the function's
-result after its arguments, here `ctx.Args[3]`.
+Reading a field through `bpf.Arg`, through `bpf.CurrentTask`, or through a pointer loaded from such a struct
+(`task.RealParent.Tgid`) compiles to a load instruction whose offset is filled in at load time, with no helper
+call. The compiler falls back to `bpf_probe_read_kernel` where the verifier would not know the pointer's type:
+arrays, run-time indexes, pointers passed to another function, and `bpf.KernelPointer`. An fexit program finds
+the function's result after its arguments, here `ctx.Args[3]`.
 
-This is the same idea as CO-RE, done by the Go loader. It is not libbpf's
-`.BTF.ext` relocation format, and it covers field offsets only.
+This is the same idea as CO-RE, done by the Go loader. It is not libbpf's `.BTF.ext` relocation format, and it
+covers field offsets only.
 
 ## Packet headers as structs
 
@@ -224,59 +213,51 @@ if bits.ReverseBytes16(eth.proto) == 0x0800 {
 }
 ```
 
-The cast itself compiles to nothing. `eth` stays "the packet at offset 0",
-so each field access is a packet access with its own bounds check, exactly as
-`pkt[12]` would be, and reading past the end of the packet ends the program
-like any other out-of-range index. The offset may be computed at run time
-(`&pkt[14+ihl]`). When such a pointer is passed to a function, the whole
-struct is checked at that point. `bits.ReverseBytes16`, `32` and `64` compile
-to the byte swap instruction and play the role of `ntohs` and `ntohl`. Run as
-plain Go the same code works on the test packet's memory.
+The cast itself compiles to nothing. `eth` stays "the packet at offset 0", so each field access is a packet
+access with its own bounds check, exactly as `pkt[12]` would be, and reading past the end of the packet ends
+the program like any other out-of-range index. The offset may be computed at run time (`&pkt[14+ihl]`). When
+such a pointer is passed to a function, the whole struct is checked at that point. `bits.ReverseBytes16`, `32`
+and `64` compile to the byte swap instruction and play the role of `ntohs` and `ntohl`. Run as plain Go the
+same code works on the test packet's memory.
 
 ## Loops and range
 
-`for i := range n`, `for i, v := range arr` (an array value, a pointer to an
-array, or a package-level table) and `for i, b := range pkt[a:b]` all work.
-The verifier must be able to bound every loop, so a loop over the packet
-needs a constant limit: `range pkt[:64]`, or `i < len(pkt) && i < 64`. A plain
-`range pkt` is rejected by the verifier.
+`for i := range n`, `for i, v := range arr` (an array value, a pointer to an array, or a package-level table)
+and `for i, b := range pkt[a:b]` all work. The verifier must be able to bound every loop, so a loop over the
+packet needs a constant limit: `range pkt[:64]`, or `i < len(pkt) && i < 64`. A plain `range pkt` is rejected
+by the verifier.
 
-`len` works on `ctx.Packet()` and on slices cut from it in the same function.
-A packet slice is stored as a pointer plus the end of the packet, so the
-length of a slice received as a parameter is not known.
+`len` works on `ctx.Packet()` and on slices cut from it in the same function. A packet slice is stored as a
+pointer plus the end of the packet, so the length of a slice received as a parameter is not known.
 
 ## Where BPF differs from Go
 
-- `ch <- v` never blocks: when the ring buffer is full the event is dropped.
-  Use the `select` form to notice.
+- `ch <- v` never blocks: when the ring buffer is full the event is dropped. Use the `select` form to notice.
 - `m[k] = v` can fail silently when the map is full.
-- `m[k] = &v` on a `map[K]*V` copies `v` into the map; later changes to `v` do
-  not reach the map. Changes through a pointer returned by a lookup do.
-- `m[k]++` and `n++` are a read followed by a write, so concurrent CPUs can
-  lose counts. Use `atomic.Add` or a `//bpf:percpu` map when that matters.
-- A `//bpf:percpu` map behaves like any other map in kernel code, but each
-  CPU sees its own values. Userland gets an `*rt.PerCPUMap[K, V]`, whose
-  `Get` and `All` return one value per CPU; `rt.Sum` adds up counters. Run
-  as plain Go, it is an ordinary map with a single value per key.
+- `m[k] = &v` on a `map[K]*V` copies `v` into the map; later changes to `v` do not reach the map. Changes
+  through a pointer returned by a lookup do.
+- `m[k]++` and `n++` are a read followed by a write, so concurrent CPUs can lose counts. Use `atomic.Add` or a
+  `//bpf:percpu` map when that matters.
+- A `//bpf:percpu` map behaves like any other map in kernel code, but each CPU sees its own values. Userland
+  gets an `*rt.PerCPUMap[K, V]`, whose `Get` and `All` return one value per CPU; `rt.Sum` adds up counters.
+  Run as plain Go, it is an ordinary map with a single value per key.
 - Reading through a nil or bad kernel pointer gives zero instead of a panic.
-- As plain Go, `bpf.CurrentTask` returns nil, so code that reads kernel
-  structs cannot be unit-tested without a kernel.
+- As plain Go, `bpf.CurrentTask` returns nil, so code that reads kernel structs cannot be unit-tested without
+  a kernel.
 
 ## Code generation
 
-Scalar values are kept in the callee-saved registers R6-R9 where a linear-scan
-register allocator finds room (`compiler/regalloc.go`); everything else lives
-on the stack, with slots reused once a value is dead. Operands are used in
-place, jumps to the next block are dropped, and repeated packet bounds checks
-within a block are skipped. Compared with the first version, which kept every
-value on the stack, programs are 20 to 30 percent smaller. They are still
-larger than clang's output: packet slices, structs and values that do not get
-one of the four registers go through memory.
+Scalar values are kept in the callee-saved registers R6-R9 where a linear-scan register allocator finds room
+(`compiler/regalloc.go`); everything else lives on the stack, with slots reused once a value is dead. Operands
+are used in place, jumps to the next block are dropped, and repeated packet bounds checks within a block are
+skipped. Compared with the first version, which kept every value on the stack, programs are 20 to 30 percent
+smaller. They are still larger than clang's output: packet slices, structs and values that do not get one of
+the four registers go through memory.
 
 ## Source lines in verifier errors
 
-Every program is loaded with BTF line and function information, so when the
-verifier rejects a program its log quotes the Go line it was working on:
+Every program is loaded with BTF line and function information, so when the verifier rejects a program its log
+quotes the Go line it was working on:
 
 ```
 ; bump(ctx) @ reject.go:17
@@ -286,22 +267,18 @@ verifier rejects a program its log quotes the Go line it was working on:
 invalid bpf_context access off=12 size=4
 ```
 
-Print a load error with `%+v` to see the whole log. The generated `zbpf.go`
-carries the same lines as comments between the instructions, and the function
-names show up in `bpftool prog` and in stack traces.
+Print a load error with `%+v` to see the whole log. The generated `zbpf.go` carries the same lines as comments
+between the instructions, and the function names show up in `bpftool prog` and in stack traces.
 
 ## Limits
 
-Not supported yet: strings, floating point, slices other than the packet,
-interfaces, closures, goroutines, `defer`, ranging over maps, and most of the
-standard library. Per-CPU arrays, arrays as
-maps, tail calls and LSM programs are not implemented. Kernel struct access
-cannot read bitfields or kernel module types, and there is no check for a
-field's existence other than failing the load.
+Not supported yet: strings, floating point, slices other than the packet, interfaces, closures, goroutines,
+`defer`, ranging over maps, and most of the standard library. Per-CPU arrays, arrays as maps, tail calls and
+LSM programs are not implemented. Kernel struct access cannot read bitfields or kernel module types, and there
+is no check for a field's existence other than failing the load.
 
-A function with many live values can exceed BPF's 512-byte stack; the compiler
-reports that. Targets are assumed little-endian and 64-bit. Global data needs
-Linux 5.5 or later.
+A function with many live values can exceed BPF's 512-byte stack; the compiler reports that. Targets are
+assumed little-endian and 64-bit. Global data needs Linux 5.5 or later.
 
 ## Trying it
 
@@ -314,20 +291,17 @@ go build ./examples/xdpcount  && sudo ./xdpcount lo
 sudo go test ./compiler ./rt     # loads programs into the running kernel
 ```
 
-The compiler tests need root. They compile each test package and load it,
-which runs the kernel verifier. Beyond that:
+The compiler tests need root. They compile each test package and load it, which runs the kernel verifier.
+Beyond that:
 
-- `arith` and `maps` run the same Go function both in the kernel and as plain
-  Go on random packets, then require identical results, map contents, channel
-  events and package-level variables.
-- `kernel` reads `pid`, `tgid`, `comm` and `real_parent->tgid` of the current
-  task and compares them with what the operating system reports.
-- `panics` checks that out-of-range indexes, division by zero and short
-  packets end the program with 0.
+- `arith` and `maps` run the same Go function both in the kernel and as plain Go on random packets, then
+  require identical results, map contents, channel events and package-level variables.
+- `kernel` reads `pid`, `tgid`, `comm` and `real_parent->tgid` of the current task and compares them with what
+  the operating system reports.
+- `panics` checks that out-of-range indexes, division by zero and short packets end the program with 0.
 
-The module path `github.com/miekg/bpf` is a placeholder. To rename it, change
-`go.mod`, the imports, and the constants `BPFPkg` (compiler/compiler.go) and
-`rtPkg` (compiler/emit.go).
+The module path `github.com/miekg/bpf` is a placeholder. To rename it, change `go.mod`, the imports, and the
+constants `BPFPkg` (compiler/compiler.go) and `rtPkg` (compiler/emit.go).
 
 ## Layout of this repository
 
