@@ -17,7 +17,7 @@ import (
 const (
 	rtPkg    = "github.com/miekg/bpf/rt"
 	ebpfPkg  = "github.com/cilium/ebpf"
-	GenName  = "bpf_gen.go"
+	GenName  = "zbpf.go"
 	genBuild = "//go:build !" + Tag
 )
 

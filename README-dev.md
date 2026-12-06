@@ -78,12 +78,12 @@ on both sides.
 
 ## Layout of a package
 
-| File         | Build tag         | Contents                                                       |
-| ------------ | ----------------- | -------------------------------------------------------------- |
-| `probe.go`   | `//go:build bpf`  | maps, channels, variables and `//bpf:` functions               |
-| `types.go`   | none              | types shared by kernel and userland                            |
-| `main.go`    | `//go:build !bpf` | your userland code, with the `go:generate` line                |
-| `bpf_gen.go` | `//go:build !bpf` | generated: `Load`, `Objects`, attach helpers, the instructions |
+| File       | Build tag         | Contents                                                       |
+| ---------- | ----------------- | -------------------------------------------------------------- |
+| `probe.go` | `//go:build bpf`  | maps, channels, variables and `//bpf:` functions               |
+| `types.go` | none              | types shared by kernel and userland                            |
+| `main.go`  | `//go:build !bpf` | your userland code, with the `go:generate` line                |
+| `zbpf.go`  | `//go:build !bpf` | generated: `Load`, `Objects`, attach helpers, the instructions |
 
 Generate with:
 

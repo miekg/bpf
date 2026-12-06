@@ -12,7 +12,7 @@ Example in `examples/execsnoop`:
 
 ```sh
 % go generate
-go2bpf: wrote bpf_gen.go (1 programs, 2 maps)
+go2bpf: wrote zbpf.go (1 programs, 2 maps)
 % CGO_ENABLED=0 go build
 % sudo ./execsnoop
 ```
