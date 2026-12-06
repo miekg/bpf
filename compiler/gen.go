@@ -1,0 +1,1751 @@
+package compiler
+
+import (
+	"fmt"
+	"go/constant"
+	"go/token"
+	"go/types"
+	"math"
+	"reflect"
+	"strings"
+	"unicode"
+
+	"github.com/cilium/ebpf/asm"
+	"golang.org/x/tools/go/ssa"
+
+	"github.com/miekg/bpf/rt"
+)
+
+// Code generation model
+//
+// Where values live:
+//
+//   scalars (ints, bools, pointers)  a callee-saved register R6-R9 when the
+//                                    register allocator (regalloc.go) finds
+//                                    one free for the value's whole life,
+//                                    otherwise an 8 byte stack slot
+//   packet slices                    two stack slots: pointer, data_end
+//   structs and arrays               the stack, in Go's memory layout
+//   tuples                           the stack, component after component
+//
+// Addresses (&x, &x.f, &a[i]) are never stored: they are recomputed where
+// they are used, so accesses become "load [base+off]", which is the form the
+// verifier wants for context, packet and map value pointers.
+//
+// Register use:
+//
+//   R6-R9      homes of SSA values; they survive helper and function calls
+//   R1-R3      operands, and call arguments
+//   R0, R4, R5 address computation (ea); R0 is also the call result, R5 the
+//              temporary of memory copies
+
+const maxStack = 512
+
+// emitter collects instructions and resolves labels.
+type emitter struct {
+	insns   asm.Instructions
+	pending []string
+	alias   map[string]string
+	next    int
+	relos   []rt.Relo
+}
+
+func (e *emitter) label(name string) { e.pending = append(e.pending, name) }
+
+func (e *emitter) newLabel(prefix string) string {
+	e.next++
+	return fmt.Sprintf("%s.L%d", prefix, e.next)
+}
+
+func (e *emitter) emit(ins asm.Instruction) {
+	if len(e.pending) > 0 {
+		ins = ins.WithSymbol(e.pending[0])
+		for _, a := range e.pending[1:] {
+			e.alias[a] = e.pending[0]
+		}
+		e.pending = nil
+	}
+	e.insns = append(e.insns, ins)
+}
+
+func (e *emitter) finish() asm.Instructions {
+	for i, ins := range e.insns {
+		if canon, ok := e.alias[ins.Reference()]; ok {
+			e.insns[i] = ins.WithReference(canon)
+		}
+	}
+	return e.insns
+}
+
+type loc struct {
+	off  int16 // relative to the frame pointer, negative
+	size int   // bytes reserved
+}
+
+type kind int
+
+const (
+	kNone   kind = iota // no storage (empty tuple, zero-size)
+	kScalar             // integer, bool or pointer
+	kSlice              // packet slice
+	kAgg                // struct or array
+	kTuple
+	kHandle // map or channel
+	kBad
+)
+
+type fgen struct {
+	c       *compiler
+	e       *emitter
+	f       *ssa.Function
+	name    string
+	entry   bool
+	frame   int
+	locs    map[ssa.Value]loc
+	regions map[*ssa.Alloc]loc
+	phiTmp  map[*ssa.Phi]loc
+	homes   map[ssa.Value]asm.Register // values kept in R6-R9
+	elide   map[ssa.Value]bool         // struct loads folded into their only use
+	fused   map[ssa.Value]bool         // comparisons folded into the branch
+	callees []*ssa.Function
+	panics  bool
+	pos     token.Pos // position of the instruction being compiled
+	tooBig  bool
+
+	// Frame space is reused once a value is dead. freeAfter lists the
+	// values whose last use is a given instruction.
+	freeAfter map[ssa.Instruction][]ssa.Value
+	pool      map[int][]loc
+	temps     []loc
+
+	next       *ssa.BasicBlock     // the block laid out after the current one
+	pktChecked map[ssa.Value]int64 // packet bytes already bounds-checked in this block
+}
+
+func newFgen(c *compiler, e *emitter, f *ssa.Function, entry bool) *fgen {
+	return &fgen{
+		c: c, e: e, f: f, name: funcName(f), entry: entry,
+		locs:    map[ssa.Value]loc{},
+		regions: map[*ssa.Alloc]loc{},
+		phiTmp:  map[*ssa.Phi]loc{},
+		homes:   map[ssa.Value]asm.Register{},
+		elide:   map[ssa.Value]bool{},
+		fused:   map[ssa.Value]bool{},
+
+		freeAfter: map[ssa.Instruction][]ssa.Value{},
+		pool:      map[int][]loc{},
+	}
+}
+
+func (g *fgen) emit(ins asm.Instruction) { g.e.emit(ins) }
+
+func (g *fgen) errorf(format string, args ...any) {
+	pos := g.pos
+	if !pos.IsValid() {
+		pos = g.f.Pos()
+	}
+	g.c.errorf(pos, format, args...)
+}
+
+func (g *fgen) blockLabel(b *ssa.BasicBlock) string { return fmt.Sprintf("%s.b%d", g.name, b.Index) }
+func (g *fgen) panicLabel() string {
+	g.panics = true
+	return g.name + ".panic"
+}
+
+// ---- types ----------------------------------------------------------------
+
+func (g *fgen) kindOf(t types.Type) kind {
+	switch u := t.Underlying().(type) {
+	case *types.Basic:
+		if u.Info()&(types.IsInteger|types.IsBoolean) != 0 || u.Kind() == types.UnsafePointer {
+			return kScalar
+		}
+		if u.Kind() == types.UntypedNil {
+			return kScalar
+		}
+		return kBad
+	case *types.Pointer:
+		return kScalar
+	case *types.Slice:
+		if b, ok := u.Elem().Underlying().(*types.Basic); ok && b.Kind() == types.Uint8 {
+			return kSlice
+		}
+		return kBad
+	case *types.Struct, *types.Array:
+		if g.c.sizes.Sizeof(t) == 0 {
+			return kNone
+		}
+		return kAgg
+	case *types.Tuple:
+		if u.Len() == 0 {
+			return kNone
+		}
+		return kTuple
+	case *types.Map, *types.Chan:
+		return kHandle
+	}
+	return kBad
+}
+
+// why explains what about type t does not work in BPF.
+func why(t types.Type) string {
+	switch u := t.Underlying().(type) {
+	case *types.Basic:
+		switch {
+		case u.Info()&types.IsFloat != 0, u.Info()&types.IsComplex != 0:
+			return "floating point is not supported in BPF"
+		case u.Info()&types.IsString != 0:
+			return "strings are not supported in BPF; use a fixed-size byte array"
+		}
+	case *types.Interface:
+		return "interfaces are not supported in BPF"
+	case *types.Slice:
+		return "slices other than the packet are not supported in BPF; use a fixed-size array"
+	case *types.Signature:
+		return "function values are not supported in BPF"
+	case *types.Map, *types.Chan:
+		return "maps and channels must be package-level variables in BPF"
+	}
+	return fmt.Sprintf("values of type %s are not supported here in BPF", t)
+}
+
+// slotSize is the number of frame bytes a value of type t occupies.
+func (g *fgen) slotSize(t types.Type) int {
+	switch g.kindOf(t) {
+	case kScalar:
+		return 8
+	case kSlice:
+		return 16
+	case kAgg:
+		return int(g.c.sizes.Sizeof(t)+7) &^ 7
+	case kTuple:
+		tup := t.Underlying().(*types.Tuple)
+		n := 0
+		for i := 0; i < tup.Len(); i++ {
+			n += g.slotSize(tup.At(i).Type())
+		}
+		return n
+	}
+	return 0
+}
+
+func (g *fgen) memSize(t types.Type) int64 { return g.c.sizes.Sizeof(t) }
+func (g *fgen) alignOf(t types.Type) int64 { return g.c.sizes.Alignof(t) }
+
+func asmSize(n int64) asm.Size {
+	switch n {
+	case 1:
+		return asm.Byte
+	case 2:
+		return asm.Half
+	case 4:
+		return asm.Word
+	}
+	return asm.DWord
+}
+
+// intInfo returns the width in bytes and signedness of a scalar type.
+func (g *fgen) intInfo(t types.Type) (size int64, signed bool) {
+	if b, ok := t.Underlying().(*types.Basic); ok {
+		if b.Info()&types.IsBoolean != 0 {
+			return 1, false
+		}
+		if b.Info()&types.IsInteger != 0 {
+			return g.c.sizes.Sizeof(t), b.Info()&types.IsUnsigned == 0
+		}
+	}
+	return 8, false
+}
+
+// norm widens the low bytes of r to 64 bits according to t.
+func (g *fgen) norm(r asm.Register, t types.Type) {
+	size, signed := g.intInfo(t)
+	switch {
+	case size >= 8:
+	case signed:
+		sh := int32(64 - 8*size)
+		g.emit(asm.LSh.Imm(r, sh))
+		g.emit(asm.ArSh.Imm(r, sh))
+	case size == 4:
+		g.emit(asm.Mov.Reg32(r, r))
+	case size == 2:
+		g.emit(asm.And.Imm(r, 0xffff))
+	case size == 1:
+		if b, ok := t.Underlying().(*types.Basic); ok && b.Info()&types.IsBoolean != 0 {
+			return
+		}
+		g.emit(asm.And.Imm(r, 0xff))
+	}
+}
+
+// ---- frame ----------------------------------------------------------------
+
+func (g *fgen) alloc(n int) loc {
+	n = (n + 7) &^ 7
+	if free := g.pool[n]; len(free) > 0 {
+		g.pool[n] = free[:len(free)-1]
+		return free[len(free)-1]
+	}
+	g.frame += n
+	if g.frame > maxStack && !g.tooBig {
+		g.tooBig = true
+		g.c.errorf(g.f.Pos(), "%s needs more than the %d bytes of stack BPF allows; use fewer or smaller local variables, or move large structs into a map", g.name, maxStack)
+	}
+	return loc{off: int16(-g.frame), size: n}
+}
+
+// temp reserves frame space until the end of the current instruction.
+func (g *fgen) temp(n int) loc {
+	l := g.alloc(n)
+	g.temps = append(g.temps, l)
+	return l
+}
+
+// loc returns where v is stored in the frame, reserving space on first use.
+func (g *fgen) loc(v ssa.Value) loc {
+	if l, ok := g.locs[v]; ok {
+		return l
+	}
+	var l loc
+	if ex, ok := v.(*ssa.Extract); ok {
+		// A tuple component is addressed inside its tuple.
+		base := g.loc(ex.Tuple)
+		tup := ex.Tuple.Type().Underlying().(*types.Tuple)
+		off := 0
+		for i := 0; i < ex.Index; i++ {
+			off += g.slotSize(tup.At(i).Type())
+		}
+		l = loc{off: base.off + int16(off), size: g.slotSize(v.Type())}
+	} else {
+		l = g.alloc(g.slotSize(v.Type()))
+	}
+	g.locs[v] = l
+	return l
+}
+
+func (g *fgen) region(a *ssa.Alloc) loc {
+	if l, ok := g.regions[a]; ok {
+		return l
+	}
+	elem := a.Type().Underlying().(*types.Pointer).Elem()
+	size := g.slotSize(elem)
+	if g.kindOf(elem) == kBad || g.kindOf(elem) == kHandle {
+		g.c.errorf(a.Pos(), "%s", why(elem))
+		size = 8
+	}
+	l := g.alloc(max(size, 8))
+	g.regions[a] = l
+	return l
+}
+
+// ---- constants ------------------------------------------------------------
+
+func (g *fgen) constVal(c *ssa.Const) int64 {
+	if c.Value == nil {
+		return 0 // nil or zero value
+	}
+	switch c.Value.Kind() {
+	case constant.Bool:
+		if constant.BoolVal(c.Value) {
+			return 1
+		}
+		return 0
+	case constant.Int:
+		if _, signed := g.intInfo(c.Type()); signed {
+			return c.Int64()
+		}
+		return int64(c.Uint64())
+	}
+	g.errorf("%s", why(c.Type()))
+	return 0
+}
+
+func fits32(v int64) bool { return v >= math.MinInt32 && v <= math.MaxInt32 }
+
+func (g *fgen) movImm(r asm.Register, v int64) {
+	if fits32(v) {
+		g.emit(asm.Mov.Imm(r, int32(v)))
+	} else {
+		g.emit(asm.LoadImm(r, v, asm.DWord))
+	}
+}
+
+// imm returns v as a 32 bit immediate when the instruction's sign extension
+// of that immediate gives back the same 64 bit value.
+func (g *fgen) imm(v ssa.Value) (int32, bool) {
+	c, ok := v.(*ssa.Const)
+	if !ok || g.kindOf(c.Type()) != kScalar {
+		return 0, false
+	}
+	n := g.constVal(c)
+	if !fits32(n) {
+		return 0, false
+	}
+	return int32(n), true
+}
+
+// ---- addresses ------------------------------------------------------------
+
+type addrKind int
+
+const (
+	aPtr    addrKind = iota // a pointer value (base)
+	aFrame                  // the stack frame
+	aPkt                    // a packet slice (base)
+	aGlobal                 // the package's global data
+)
+
+type addr struct {
+	kind  addrKind
+	base  ssa.Value
+	off   int64
+	idx   ssa.Value // optional run-time index
+	scale int64
+	n     int64 // array length for idx, -1 if unknown
+
+	// Memory reached through a //bpf:kernel struct: the offsets of these
+	// fields are only known when the program is loaded.
+	kernel bool
+	relo   []rt.FieldRef
+}
+
+func (g *fgen) addrOf(p ssa.Value) addr {
+	switch p := p.(type) {
+	case *ssa.Alloc:
+		return addr{kind: aFrame, off: int64(g.region(p).off)}
+	case *ssa.Global:
+		gv := g.c.global(g, p)
+		if gv == nil {
+			return addr{kind: aFrame, off: -8}
+		}
+		return addr{kind: aGlobal, off: gv.Offset}
+	case *ssa.FieldAddr:
+		a := g.addrOf(p.X)
+		elem := p.X.Type().Underlying().(*types.Pointer).Elem()
+		st := elem.Underlying().(*types.Struct)
+		if kname, ok := g.c.kernelStruct(elem); ok {
+			f := st.Field(p.Field)
+			ref := rt.FieldRef{Struct: kname, Member: memberName(st, p.Field)}
+			if _, nested := g.c.kernelStruct(f.Type()); !nested {
+				if !g.c.plain(f.Type()) && !isPointer(f.Type()) {
+					g.errorf("field %s of kernel struct %s must be an integer, an array, a pointer or another //bpf:kernel struct", f.Name(), kname)
+				}
+				ref.Size = uint32(g.memSize(f.Type()))
+			}
+			a.kernel = true
+			a.relo = append(append([]rt.FieldRef(nil), a.relo...), ref)
+			return a
+		}
+		if a.kernel {
+			g.errorf("a struct nested in a //bpf:kernel struct must itself be marked //bpf:kernel")
+		}
+		a.off += g.fieldOffset(st, p.Field)
+		return a
+	case *ssa.IndexAddr:
+		var a addr
+		var elem types.Type
+		n := int64(-1)
+		switch t := p.X.Type().Underlying().(type) {
+		case *types.Pointer:
+			arr := t.Elem().Underlying().(*types.Array)
+			a, elem, n = g.addrOf(p.X), arr.Elem(), arr.Len()
+		case *types.Slice:
+			if g.kindOf(t) != kSlice {
+				g.errorf("%s", why(t))
+			}
+			a, elem = addr{kind: aPkt, base: p.X}, t.Elem()
+		default:
+			g.errorf("%s", why(p.X.Type()))
+			return addr{base: p.X}
+		}
+		es := g.memSize(elem)
+		if c, ok := p.Index.(*ssa.Const); ok {
+			i := g.constVal(c)
+			if n >= 0 && (i < 0 || i >= n) {
+				g.errorf("index %d out of range [0:%d]", i, n)
+			}
+			a.off += i * es
+			return a
+		}
+		if a.idx != nil {
+			g.errorf("only one run-time index per access is supported; copy the inner element to a local first")
+			return a
+		}
+		a.idx, a.scale, a.n = p.Index, es, n
+		return a
+	}
+	return addr{kind: aPtr, base: p}
+}
+
+// throughKernel reports whether the address p goes through a //bpf:kernel
+// struct.
+func (g *fgen) throughKernel(p ssa.Value) bool {
+	switch p := p.(type) {
+	case *ssa.FieldAddr:
+		if _, ok := g.c.kernelStruct(p.X.Type().Underlying().(*types.Pointer).Elem()); ok {
+			return true
+		}
+		return g.throughKernel(p.X)
+	case *ssa.IndexAddr:
+		return g.throughKernel(p.X)
+	}
+	return false
+}
+
+// memberName returns the kernel name of a field of a //bpf:kernel struct:
+// its `bpf:"name"` tag, or the Go name in snake_case.
+func memberName(st *types.Struct, i int) string {
+	if tag := reflect.StructTag(st.Tag(i)).Get("bpf"); tag != "" {
+		return tag
+	}
+	return snake(st.Field(i).Name())
+}
+
+func snake(s string) string {
+	var b strings.Builder
+	rs := []rune(s)
+	for i, r := range rs {
+		if unicode.IsUpper(r) && i > 0 {
+			prev := rs[i-1]
+			nextLower := i+1 < len(rs) && unicode.IsLower(rs[i+1])
+			if unicode.IsLower(prev) || unicode.IsDigit(prev) || (unicode.IsUpper(prev) && nextLower) {
+				b.WriteByte('_')
+			}
+		}
+		b.WriteRune(unicode.ToLower(r))
+	}
+	return b.String()
+}
+
+func (g *fgen) fieldOffset(st *types.Struct, field int) int64 {
+	fields := make([]*types.Var, st.NumFields())
+	for i := range fields {
+		fields[i] = st.Field(i)
+	}
+	return g.c.sizes.Offsetsof(fields)[field]
+}
+
+// scaled checks the run-time index of a against the array bounds and returns
+// a register holding index*scale. It may clobber R4.
+func (g *fgen) scaled(a addr) asm.Register {
+	i := g.use(a.idx, asm.R4)
+	if a.n >= 0 {
+		// Go's bounds check; it also gives the verifier the range.
+		g.emit(asm.JGE.Imm(i, int32(a.n), g.panicLabel()))
+	}
+	if a.scale != 1 {
+		if i != asm.R4 {
+			g.emit(asm.Mov.Reg(asm.R4, i))
+		}
+		g.emit(asm.Mul.Imm(asm.R4, int32(a.scale)))
+		i = asm.R4
+	}
+	return i
+}
+
+// ea makes the memory at a addressable and returns the register and offset
+// to use. size is the number of bytes about to be accessed. It clobbers
+// R0, R4 and R5 at most; the base it returns is R10, a home register or R0.
+func (g *fgen) ea(a addr, size int64) (asm.Register, int16) {
+	if a.kernel {
+		g.errorf("kernel memory can only be read, one field at a time")
+		return asm.R10, -8
+	}
+	if a.off < math.MinInt16 || a.off+size > math.MaxInt16 {
+		if a.kind != aGlobal {
+			g.errorf("offset %d is too large for a BPF memory access", a.off)
+			a.off = 0
+		}
+	}
+	off := int16(a.off)
+	switch a.kind {
+	case aPkt:
+		// Go's bounds check becomes the packet bounds check the verifier
+		// insists on: if ptr+off+size > data_end, panic.
+		l := g.loc(a.base)
+		g.emit(asm.LoadMem(asm.R0, asm.R10, l.off, asm.DWord))
+		if a.idx != nil {
+			g.emit(asm.Add.Reg(asm.R0, g.scaled(a)))
+		} else if g.pktChecked[a.base] >= a.off+size {
+			// An earlier access in this block already proved these bytes
+			// are inside the packet.
+			return asm.R0, off
+		} else {
+			g.pktChecked[a.base] = a.off + size
+		}
+		g.emit(asm.Mov.Reg(asm.R4, asm.R0))
+		g.emit(asm.Add.Imm(asm.R4, int32(a.off+size)))
+		g.emit(asm.LoadMem(asm.R5, asm.R10, l.off+8, asm.DWord))
+		g.emit(asm.JGT.Reg(asm.R4, asm.R5, g.panicLabel()))
+		return asm.R0, off
+	case aFrame:
+		if a.idx == nil {
+			return asm.R10, off
+		}
+		g.emit(asm.Mov.Reg(asm.R0, asm.R10))
+	case aGlobal:
+		// A direct pointer into the global data map.
+		g.emit(asm.LoadMapValue(asm.R0, 0, uint32(a.off)).WithReference(DataMap))
+		off = 0
+		if a.idx == nil {
+			return asm.R0, 0
+		}
+	default:
+		if a.idx == nil {
+			if h, ok := g.homes[a.base]; ok {
+				return h, off
+			}
+			g.reg(a.base, asm.R0)
+			return asm.R0, off
+		}
+		g.reg(a.base, asm.R0)
+	}
+	g.emit(asm.Add.Reg(asm.R0, g.scaled(a)))
+	return asm.R0, off
+}
+
+// kernelPtr computes the kernel address a into r. The offsets of kernel
+// struct fields are not known here: the add instruction is recorded as a
+// relocation and patched from the running kernel's BTF at load time.
+func (g *fgen) kernelPtr(a addr, r asm.Register) {
+	if a.kind != aPtr {
+		g.errorf("a //bpf:kernel struct can only be used through a pointer into the kernel")
+		return
+	}
+	g.reg(a.base, r)
+	if a.idx != nil {
+		g.emit(asm.Add.Reg(r, g.scaled(a)))
+	}
+	g.e.relos = append(g.e.relos, rt.Relo{Insn: len(g.e.insns), Fields: a.relo})
+	g.emit(asm.Add.Imm(r, int32(a.off)))
+}
+
+// kernelLoad reads v from kernel memory with bpf_probe_read_kernel. A bad
+// pointer reads as zero where Go would panic.
+func (g *fgen) kernelLoad(v ssa.Value, a addr) {
+	size := g.memSize(v.Type())
+	var dst loc
+	switch g.kindOf(v.Type()) {
+	case kScalar:
+		dst = g.temp(8)
+		g.emit(storeImm(dst.off, 0))
+	case kAgg:
+		dst = g.loc(v)
+	default:
+		g.errorf("%s", why(v.Type()))
+		return
+	}
+	g.kernelPtr(a, asm.R3)
+	g.emit(asm.Mov.Reg(asm.R1, asm.R10))
+	g.emit(asm.Add.Imm(asm.R1, int32(dst.off)))
+	g.emit(asm.Mov.Imm(asm.R2, int32(size)))
+	g.emit(asm.FnProbeReadKernel.Call())
+	if g.kindOf(v.Type()) == kScalar {
+		d := g.out(v, asm.R1)
+		g.emit(asm.LoadMem(d, asm.R10, dst.off, asm.DWord))
+		if _, signed := g.intInfo(v.Type()); signed {
+			g.norm(d, v.Type())
+		}
+		g.set(v, d)
+	}
+}
+
+func isAddr(v ssa.Value) bool {
+	switch v.(type) {
+	case *ssa.Alloc, *ssa.FieldAddr, *ssa.IndexAddr, *ssa.Global:
+		return true
+	}
+	return false
+}
+
+// ---- moving values --------------------------------------------------------
+
+// use returns a register holding the scalar v: its home register if it has
+// one, otherwise scratch, loaded. For an address it may clobber R0, R4, R5.
+func (g *fgen) use(v ssa.Value, scratch asm.Register) asm.Register {
+	switch v := v.(type) {
+	case *ssa.Const:
+		if g.kindOf(v.Type()) != kScalar {
+			g.errorf("%s", why(v.Type()))
+		}
+		g.movImm(scratch, g.constVal(v))
+		return scratch
+	case *ssa.Function, *ssa.Builtin:
+		g.errorf("function values are not supported in BPF")
+		return scratch
+	}
+	if h, ok := g.homes[v]; ok {
+		return h
+	}
+	if isAddr(v) {
+		a := g.addrOf(v)
+		if a.kernel {
+			g.kernelPtr(a, scratch)
+			return scratch
+		}
+		base, off := g.ea(a, 0)
+		if base != scratch {
+			g.emit(asm.Mov.Reg(scratch, base))
+		}
+		if off != 0 {
+			g.emit(asm.Add.Imm(scratch, int32(off)))
+		}
+		return scratch
+	}
+	if k := g.kindOf(v.Type()); k != kScalar {
+		g.errorf("%s", why(v.Type()))
+		return scratch
+	}
+	g.emit(asm.LoadMem(scratch, asm.R10, g.loc(v).off, asm.DWord))
+	return scratch
+}
+
+// reg puts the scalar v into r.
+func (g *fgen) reg(v ssa.Value, r asm.Register) {
+	if x := g.use(v, r); x != r {
+		g.emit(asm.Mov.Reg(r, x))
+	}
+}
+
+// out returns the register in which to compute v: its home, or scratch.
+func (g *fgen) out(v ssa.Value, scratch asm.Register) asm.Register {
+	if h, ok := g.homes[v]; ok {
+		return h
+	}
+	return scratch
+}
+
+// set makes r the value of v.
+func (g *fgen) set(v ssa.Value, r asm.Register) {
+	if h, ok := g.homes[v]; ok {
+		if h != r {
+			g.emit(asm.Mov.Reg(h, r))
+		}
+		return
+	}
+	g.emit(asm.StoreMem(asm.R10, g.loc(v).off, r, asm.DWord))
+}
+
+// mem returns where the in-memory form of v can be read: a base register and
+// an offset. A value that lives in a register, or a constant, is first
+// written to a temporary slot.
+func (g *fgen) mem(v ssa.Value) (asm.Register, int16) {
+	if g.elide[v] {
+		u := v.(*ssa.UnOp)
+		return g.ea(g.addrOf(u.X), g.memSize(v.Type()))
+	}
+	if c, ok := v.(*ssa.Const); ok {
+		// Zero-valued structs arrive here too.
+		l := g.temp(max(g.slotSize(c.Type()), 8))
+		if g.kindOf(c.Type()) != kScalar {
+			g.zero(l)
+		} else if n := g.constVal(c); fits32(n) {
+			g.emit(storeImm(l.off, n))
+		} else {
+			g.emit(asm.LoadImm(asm.R5, n, asm.DWord))
+			g.emit(asm.StoreMem(asm.R10, l.off, asm.R5, asm.DWord))
+		}
+		return asm.R10, l.off
+	}
+	if h, ok := g.homes[v]; ok {
+		l := g.temp(8)
+		g.emit(asm.StoreMem(asm.R10, l.off, h, asm.DWord))
+		return asm.R10, l.off
+	}
+	if isAddr(v) {
+		g.errorf("a pointer cannot be stored in a map or sent on a channel in BPF")
+		return asm.R10, -8
+	}
+	return asm.R10, g.loc(v).off
+}
+
+// ptrTo puts a pointer to the in-memory form of v into r, for use as a map
+// key, a map value or ring buffer data.
+func (g *fgen) ptrTo(v ssa.Value, r asm.Register) {
+	base, off := g.mem(v)
+	if base != r {
+		g.emit(asm.Mov.Reg(r, base))
+	}
+	if off != 0 {
+		g.emit(asm.Add.Imm(r, int32(off)))
+	}
+}
+
+// storeImm stores a 64 bit immediate into the frame.
+func storeImm(off int16, v int64) asm.Instruction {
+	return asm.Instruction{OpCode: asm.StoreImmOp(asm.DWord), Dst: asm.R10, Offset: off, Constant: v}
+}
+
+func (g *fgen) zero(l loc) {
+	for i := 0; i < l.size; i += 8 {
+		g.emit(storeImm(l.off+int16(i), 0))
+	}
+}
+
+// lowbit returns the largest power of two, at most 8, that divides n.
+func lowbit(n int64) int64 {
+	for _, a := range []int64{8, 4, 2} {
+		if n%a == 0 {
+			return a
+		}
+	}
+	return 1
+}
+
+// copyMem copies n bytes using R5 as the temporary. The verifier insists on
+// aligned stack accesses, so each step is no wider than the alignment of both
+// addresses: exact for frame offsets, and align (the alignment of the type
+// being copied) for memory behind a pointer.
+func (g *fgen) copyMem(dst asm.Register, dstOff int16, src asm.Register, srcOff int16, n, align int64) {
+	alignAt := func(base asm.Register, off int16, i int64) int64 {
+		if base == asm.R10 {
+			return lowbit(int64(off) + i)
+		}
+		return min(align, lowbit(i))
+	}
+	for i := int64(0); i < n; {
+		step := min(alignAt(dst, dstOff, i), alignAt(src, srcOff, i))
+		for step > n-i {
+			step /= 2
+		}
+		g.emit(asm.LoadMem(asm.R5, src, srcOff+int16(i), asmSize(step)))
+		g.emit(asm.StoreMem(dst, dstOff+int16(i), asm.R5, asmSize(step)))
+		i += step
+	}
+}
+
+// copyTo copies the value src into the frame location dst.
+func (g *fgen) copyTo(dst loc, src ssa.Value) {
+	switch g.kindOf(src.Type()) {
+	case kScalar:
+		if n, ok := g.imm(src); ok {
+			g.emit(storeImm(dst.off, int64(n)))
+			return
+		}
+		g.emit(asm.StoreMem(asm.R10, dst.off, g.use(src, asm.R1), asm.DWord))
+	case kSlice:
+		if _, ok := src.(*ssa.Const); ok { // nil slice
+			g.zero(dst)
+			return
+		}
+		g.copyMem(asm.R10, dst.off, asm.R10, g.loc(src).off, 16, 8)
+	case kAgg:
+		base, off := g.mem(src)
+		g.copyMem(asm.R10, dst.off, base, off, g.memSize(src.Type()), g.alignOf(src.Type()))
+	case kNone:
+	default:
+		g.errorf("%s", why(src.Type()))
+	}
+}
+
+// assign gives dst the value of src.
+func (g *fgen) assign(dst, src ssa.Value) {
+	if h, ok := g.homes[dst]; ok {
+		g.reg(src, h)
+		return
+	}
+	g.copyTo(g.loc(dst), src)
+}
+
+// ---- function body --------------------------------------------------------
+
+func (g *fgen) run() {
+	f := g.f
+	g.prepare()
+	g.allocRegs()
+	g.planReuse()
+
+	g.e.label(g.name)
+	// Take the parameters: R1-R5 hold up to five words.
+	word := 0
+	for _, p := range f.Params {
+		k := g.kindOf(p.Type())
+		n := g.slotSize(p.Type()) / 8
+		if k != kScalar && k != kSlice {
+			g.c.errorf(p.Pos(), "parameter %s: type %s cannot be passed to a function in BPF; pass a pointer instead", p.Name(), p.Type())
+			continue
+		}
+		if word+n > 5 {
+			g.c.errorf(p.Pos(), "%s: BPF functions take at most five machine words of arguments", g.name)
+			break
+		}
+		if k == kScalar {
+			g.set(p, asm.R1+asm.Register(word))
+			word++
+			continue
+		}
+		l := g.loc(p)
+		for i := 0; i < n; i++ {
+			g.emit(asm.StoreMem(asm.R10, l.off+int16(8*i), asm.R1+asm.Register(word), asm.DWord))
+			word++
+		}
+	}
+	if len(f.FreeVars) > 0 {
+		g.c.errorf(f.Pos(), "closures are not supported in BPF")
+	}
+
+	for i, b := range f.Blocks {
+		g.next = nil
+		if i+1 < len(f.Blocks) {
+			g.next = f.Blocks[i+1]
+		}
+		g.pktChecked = map[ssa.Value]int64{}
+		g.e.label(g.blockLabel(b))
+		for _, ins := range b.Instrs {
+			if p, ok := ins.(*ssa.Phi); ok {
+				if tmp, ok := g.phiTmp[p]; ok {
+					if h, ok := g.homes[p]; ok {
+						g.emit(asm.LoadMem(h, asm.R10, tmp.off, asm.DWord))
+					} else {
+						g.copyMem(asm.R10, g.loc(p).off, asm.R10, tmp.off, int64(tmp.size), 8)
+					}
+				}
+				continue
+			}
+			g.pos = ins.Pos()
+			g.instr(ins)
+			g.release(ins)
+		}
+	}
+	if g.panics {
+		// Where Go would panic, the program ends with result 0.
+		g.e.label(g.name + ".panic")
+		g.emit(asm.Mov.Imm(asm.R0, 0))
+		g.emit(asm.Return())
+	}
+}
+
+// prepare decides which loads and comparisons fold into their only use, and
+// which phis need a temporary.
+func (g *fgen) prepare() {
+	for _, b := range g.f.Blocks {
+		// Phis that read other phis of the same block must be assigned in
+		// parallel, through temporaries.
+		var phis []*ssa.Phi
+		for _, ins := range b.Instrs {
+			p, ok := ins.(*ssa.Phi)
+			if !ok {
+				break
+			}
+			phis = append(phis, p)
+		}
+		parallel := false
+		for _, p := range phis {
+			for _, e := range p.Edges {
+				if q, ok := e.(*ssa.Phi); ok && q.Block() == b {
+					parallel = true
+				}
+			}
+		}
+		if parallel {
+			for _, p := range phis {
+				g.phiTmp[p] = g.alloc(g.slotSize(p.Type()))
+			}
+		}
+
+		for i, ins := range b.Instrs {
+			switch v := ins.(type) {
+			case *ssa.UnOp:
+				// x := *p used once, right away: use p's memory directly
+				// instead of copying the struct.
+				if v.Op != token.MUL || g.kindOf(v.Type()) != kAgg || g.throughKernel(v.X) {
+					continue
+				}
+				refs := v.Referrers()
+				if refs == nil || len(*refs) != 1 {
+					continue
+				}
+				user := (*refs)[0]
+				if user.Block() != b {
+					continue
+				}
+				switch user.(type) {
+				case *ssa.Send, *ssa.MapUpdate, *ssa.Lookup, *ssa.Store, *ssa.Select:
+				default:
+					continue
+				}
+				ok := false
+				for _, between := range b.Instrs[i+1:] {
+					if between == user {
+						ok = true
+						break
+					}
+					switch between.(type) {
+					case *ssa.Store, *ssa.MapUpdate, *ssa.Call, *ssa.Send, *ssa.Select:
+						// might write the memory we would read later
+						goto next
+					}
+				}
+				if ok {
+					g.elide[v] = true
+				}
+			case *ssa.BinOp:
+				if !isCompare(v.Op) {
+					continue
+				}
+				refs := v.Referrers()
+				if refs == nil || len(*refs) != 1 {
+					continue
+				}
+				if br, ok := (*refs)[0].(*ssa.If); ok && br.Block() == b {
+					g.fused[v] = true
+				}
+			}
+		next:
+		}
+	}
+}
+
+// useSites collects the instructions that read v's storage, looking through
+// the values that are computed at their point of use.
+func (g *fgen) useSites(v ssa.Value, out *[]ssa.Instruction) {
+	refs := v.Referrers()
+	if refs == nil {
+		return
+	}
+	for _, r := range *refs {
+		switch r := r.(type) {
+		case *ssa.DebugRef:
+			continue
+		case *ssa.FieldAddr:
+			g.useSites(r, out)
+			continue
+		case *ssa.IndexAddr:
+			g.useSites(r, out)
+			continue
+		case *ssa.Extract:
+			g.useSites(r, out)
+			continue
+		case *ssa.UnOp:
+			if g.elide[r] {
+				g.useSites(r, out)
+				continue
+			}
+		case *ssa.BinOp:
+			if g.fused[r] {
+				g.useSites(r, out)
+				continue
+			}
+		}
+		*out = append(*out, r)
+	}
+}
+
+// planReuse finds stack values that are defined and last used within one
+// block, so their frame space can be handed to later values.
+func (g *fgen) planReuse() {
+	for _, b := range g.f.Blocks {
+		index := map[ssa.Instruction]int{}
+		for i, ins := range b.Instrs {
+			index[ins] = i
+		}
+		for i, ins := range b.Instrs {
+			v, ok := ins.(ssa.Value)
+			if !ok || g.elide[v] || g.fused[v] {
+				continue
+			}
+			if _, inReg := g.homes[v]; inReg {
+				continue
+			}
+			switch ins.(type) {
+			case *ssa.FieldAddr, *ssa.IndexAddr, *ssa.Extract, *ssa.Phi:
+				continue
+			}
+			_, isAlloc := ins.(*ssa.Alloc)
+			var sites []ssa.Instruction
+			g.useSites(v, &sites)
+			last, ok := i, true
+			for _, s := range sites {
+				j, same := index[s]
+				if !same || j <= i {
+					ok = false
+					break
+				}
+				if isAlloc && !g.keepsNoPointer(s) {
+					ok = false
+					break
+				}
+				last = max(last, j)
+			}
+			if ok {
+				g.freeAfter[b.Instrs[last]] = append(g.freeAfter[b.Instrs[last]], v)
+			}
+		}
+	}
+}
+
+// keepsNoPointer reports whether instruction s, which uses the address of a
+// local variable, is known not to keep that address beyond itself.
+func (g *fgen) keepsNoPointer(s ssa.Instruction) bool {
+	switch s := s.(type) {
+	case *ssa.UnOp, *ssa.Send, *ssa.Lookup, *ssa.MapUpdate, *ssa.Select:
+		return true
+	case *ssa.Store:
+		return !isAddr(s.Val)
+	case *ssa.Call:
+		if callee := s.Common().StaticCallee(); callee != nil {
+			origin := callee
+			if o := callee.Origin(); o != nil {
+				origin = o
+			}
+			_, ok := intrinsics[origin.RelString(nil)]
+			return ok
+		}
+	}
+	return false
+}
+
+func (g *fgen) release(ins ssa.Instruction) {
+	for _, v := range g.freeAfter[ins] {
+		if a, ok := v.(*ssa.Alloc); ok {
+			if l, ok := g.regions[a]; ok {
+				g.pool[l.size] = append(g.pool[l.size], l)
+			}
+			continue
+		}
+		if l, ok := g.locs[v]; ok && l.size > 0 {
+			g.pool[l.size] = append(g.pool[l.size], l)
+		}
+	}
+	for _, l := range g.temps {
+		g.pool[l.size] = append(g.pool[l.size], l)
+	}
+	g.temps = nil
+}
+
+func isCompare(op token.Token) bool {
+	switch op {
+	case token.EQL, token.NEQ, token.LSS, token.LEQ, token.GTR, token.GEQ:
+		return true
+	}
+	return false
+}
+
+// phiMoves assigns the phis of block to for the edge from -> to. which
+// selects between duplicate edges (both branches of an if to one block).
+func (g *fgen) phiMoves(from, to *ssa.BasicBlock, which int) {
+	idx, seen := -1, 0
+	for i, p := range to.Preds {
+		if p == from {
+			if seen == which {
+				idx = i
+				break
+			}
+			seen++
+		}
+	}
+	for _, ins := range to.Instrs {
+		p, ok := ins.(*ssa.Phi)
+		if !ok {
+			break
+		}
+		if tmp, ok := g.phiTmp[p]; ok {
+			g.copyTo(tmp, p.Edges[idx])
+		} else {
+			g.assign(p, p.Edges[idx])
+		}
+	}
+	g.release(nil) // temporaries of the moves
+}
+
+func hasPhi(b *ssa.BasicBlock) bool {
+	_, ok := b.Instrs[0].(*ssa.Phi)
+	return ok
+}
+
+func (g *fgen) instr(ins ssa.Instruction) {
+	switch v := ins.(type) {
+	case *ssa.DebugRef:
+	case *ssa.Alloc:
+		g.zero(g.region(v))
+	case *ssa.FieldAddr, *ssa.IndexAddr:
+		// computed where used
+	case *ssa.UnOp:
+		g.unop(v)
+	case *ssa.BinOp:
+		g.binop(v)
+	case *ssa.Store:
+		g.store(v)
+	case *ssa.Convert:
+		if g.kindOf(v.X.Type()) != kScalar {
+			g.errorf("%s", why(v.X.Type()))
+			return
+		}
+		if g.kindOf(v.Type()) != kScalar {
+			g.errorf("%s", why(v.Type()))
+			return
+		}
+		d := g.out(v, asm.R1)
+		if x := g.use(v.X, asm.R1); x != d {
+			g.emit(asm.Mov.Reg(d, x))
+		}
+		g.norm(d, v.Type())
+		g.set(v, d)
+	case *ssa.ChangeType:
+		g.assign(v, v.X)
+	case *ssa.Field:
+		st := v.X.Type().Underlying().(*types.Struct)
+		base, off := g.mem(v.X)
+		g.load(v, base, off+int16(g.fieldOffset(st, v.Field)))
+	case *ssa.Index:
+		arr, ok := v.X.Type().Underlying().(*types.Array)
+		c, isConst := v.Index.(*ssa.Const)
+		if !ok || !isConst {
+			g.errorf("indexing an array value with a run-time index is not supported in BPF; index through a pointer or a local variable")
+			return
+		}
+		base, off := g.mem(v.X)
+		g.load(v, base, off+int16(g.constVal(c)*g.memSize(arr.Elem())))
+	case *ssa.Extract:
+		g.loc(v) // aliases the tuple
+	case *ssa.Slice:
+		g.slice(v)
+	case *ssa.Lookup:
+		g.lookup(v)
+	case *ssa.MapUpdate:
+		g.mapUpdate(v)
+	case *ssa.Send:
+		g.ringbufOutput(v.Chan, v.X)
+	case *ssa.Select:
+		g.selectSend(v)
+	case *ssa.Call:
+		g.call(v)
+	case *ssa.Jump:
+		to := v.Block().Succs[0]
+		g.phiMoves(v.Block(), to, 0)
+		g.jump(to)
+	case *ssa.If:
+		g.branch(v)
+	case *ssa.Return:
+		switch len(v.Results) {
+		case 0:
+			g.emit(asm.Mov.Imm(asm.R0, 0))
+		case 1:
+			g.reg(v.Results[0], asm.R0)
+		default:
+			g.errorf("functions with several results are not supported in BPF")
+		}
+		g.emit(asm.Return())
+	case *ssa.Panic:
+		g.emit(asm.Ja.Label(g.panicLabel()))
+	case *ssa.MakeInterface:
+		// Only as the argument of panic.
+		for _, ref := range *v.Referrers() {
+			if _, ok := ref.(*ssa.Panic); !ok {
+				g.errorf("interfaces are not supported in BPF")
+				return
+			}
+		}
+	case *ssa.Go:
+		g.errorf("goroutines are not supported in BPF")
+	case *ssa.Defer:
+		g.errorf("defer is not supported in BPF")
+	case *ssa.RunDefers:
+	case *ssa.MakeClosure:
+		g.errorf("closures are not supported in BPF")
+	case *ssa.MakeMap, *ssa.MakeChan:
+		g.errorf("maps and channels must be package-level variables in BPF")
+	case *ssa.MakeSlice:
+		g.errorf("slices other than the packet are not supported in BPF; use a fixed-size array")
+	case *ssa.Range, *ssa.Next:
+		g.errorf("ranging over a map or string is not supported in BPF; iterate from userland")
+	case *ssa.TypeAssert, *ssa.ChangeInterface:
+		g.errorf("interfaces are not supported in BPF")
+	default:
+		g.errorf("%T is not supported in BPF", ins)
+	}
+}
+
+// load reads the value v from memory at [base+off].
+func (g *fgen) load(v ssa.Value, base asm.Register, off int16) {
+	switch g.kindOf(v.Type()) {
+	case kScalar:
+		d := g.out(v, asm.R1)
+		g.emit(asm.LoadMem(d, base, off, asmSize(g.memSize(v.Type()))))
+		if _, signed := g.intInfo(v.Type()); signed {
+			g.norm(d, v.Type())
+		}
+		g.set(v, d)
+	case kAgg:
+		g.copyMem(asm.R10, g.loc(v).off, base, off, g.memSize(v.Type()), g.alignOf(v.Type()))
+	case kNone:
+	default:
+		g.errorf("%s", why(v.Type()))
+	}
+}
+
+func (g *fgen) unop(v *ssa.UnOp) {
+	switch v.Op {
+	case token.MUL:
+		if _, ok := v.X.(*ssa.Global); ok {
+			if k := g.kindOf(v.Type()); k == kHandle || k == kNone {
+				return // maps, channels and things like binary.BigEndian
+			}
+		}
+		if g.elide[v] {
+			return
+		}
+		a := g.addrOf(v.X)
+		if a.kernel {
+			g.kernelLoad(v, a)
+			return
+		}
+		base, off := g.ea(a, g.memSize(v.Type()))
+		g.load(v, base, off)
+	case token.SUB, token.XOR, token.NOT:
+		d := g.out(v, asm.R0)
+		if x := g.use(v.X, asm.R1); x != d {
+			g.emit(asm.Mov.Reg(d, x))
+		}
+		switch v.Op {
+		case token.SUB:
+			g.emit(asm.Neg.Imm(d, 0))
+			g.norm(d, v.Type())
+		case token.XOR:
+			g.emit(asm.Xor.Imm(d, -1))
+			g.norm(d, v.Type())
+		case token.NOT:
+			g.emit(asm.Xor.Imm(d, 1))
+		}
+		g.set(v, d)
+	case token.ARROW:
+		g.errorf("receiving from a channel is not supported in BPF; channels only carry events to userland")
+	default:
+		g.errorf("operator %s is not supported in BPF", v.Op)
+	}
+}
+
+func (g *fgen) store(s *ssa.Store) {
+	t := s.Val.Type()
+	if gl, ok := s.Addr.(*ssa.Global); ok && g.kindOf(t) == kHandle {
+		g.errorf("%s: a map or channel variable cannot be reassigned in BPF", gl.Name())
+		return
+	}
+	a := g.addrOf(s.Addr)
+	if a.kernel {
+		g.errorf("kernel memory is read-only")
+		return
+	}
+	size := g.memSize(t)
+	switch g.kindOf(t) {
+	case kScalar:
+		if n, ok := g.imm(s.Val); ok {
+			base, off := g.ea(a, size)
+			g.emit(asm.Instruction{OpCode: asm.StoreImmOp(asmSize(size)), Dst: base, Offset: off, Constant: int64(n)})
+			return
+		}
+		val := g.use(s.Val, asm.R1)
+		base, off := g.ea(a, size)
+		g.emit(asm.StoreMem(base, off, val, asmSize(size)))
+	case kAgg:
+		src, srcOff := g.mem(s.Val)
+		if src == asm.R0 {
+			g.emit(asm.Mov.Reg(asm.R1, src)) // the destination may need R0 too
+			src = asm.R1
+		}
+		base, off := g.ea(a, size)
+		g.copyMem(base, off, src, srcOff, size, g.alignOf(t))
+	case kNone:
+	default:
+		g.errorf("%s", why(t))
+	}
+}
+
+var aluOps = map[token.Token]asm.ALUOp{
+	token.ADD: asm.Add, token.SUB: asm.Sub, token.MUL: asm.Mul,
+	token.AND: asm.And, token.OR: asm.Or, token.XOR: asm.Xor,
+}
+
+func (g *fgen) binop(v *ssa.BinOp) {
+	if g.fused[v] {
+		return
+	}
+	t := v.X.Type()
+	if g.kindOf(t) != kScalar {
+		if g.kindOf(t) == kAgg {
+			g.errorf("comparing structs or arrays is not supported in BPF; compare the fields")
+		} else {
+			g.errorf("%s", why(t))
+		}
+		return
+	}
+	_, signed := g.intInfo(t)
+
+	if isCompare(v.Op) {
+		done := g.e.newLabel(g.name)
+		g.compare(v, done, func() { g.emit(asm.Mov.Imm(asm.R3, 1)) }, false)
+		g.emit(asm.Mov.Imm(asm.R3, 0))
+		g.e.label(done)
+		g.set(v, asm.R3)
+		return
+	}
+
+	// The result is computed in w: v's home register when it has one,
+	// unless that register still holds the right operand.
+	x := g.use(v.X, asm.R1)
+	work := func(y asm.Register) asm.Register {
+		w := g.out(v, asm.R0)
+		if w == y && w != x {
+			w = asm.R0
+		}
+		if w != x {
+			g.emit(asm.Mov.Reg(w, x))
+		}
+		return w
+	}
+	var w asm.Register
+	yc, yConst := v.Y.(*ssa.Const)
+
+	switch op, simple := aluOps[v.Op]; {
+	case simple:
+		if n, ok := g.imm(v.Y); ok {
+			w = work(asm.R2)
+			g.emit(op.Imm(w, n))
+		} else {
+			y := g.use(v.Y, asm.R2)
+			w = work(y)
+			g.emit(op.Reg(w, y))
+		}
+	case v.Op == token.AND_NOT:
+		g.reg(v.Y, asm.R2)
+		g.emit(asm.Xor.Imm(asm.R2, -1))
+		w = work(asm.R2)
+		g.emit(asm.And.Reg(w, asm.R2))
+	case v.Op == token.QUO || v.Op == token.REM:
+		y := g.use(v.Y, asm.R2)
+		// Go panics on division by zero; BPF would quietly give 0.
+		if !yConst {
+			g.emit(asm.JEq.Imm(y, 0, g.panicLabel()))
+		}
+		op := map[bool]asm.ALUOp{false: asm.Div, true: asm.SDiv}[signed]
+		if v.Op == token.REM {
+			op = map[bool]asm.ALUOp{false: asm.Mod, true: asm.SMod}[signed]
+		}
+		w = work(y)
+		g.emit(op.Reg(w, y))
+	case v.Op == token.SHL || v.Op == token.SHR:
+		arith := v.Op == token.SHR && signed
+		op := asm.RSh
+		switch {
+		case v.Op == token.SHL:
+			op = asm.LSh
+		case arith:
+			op = asm.ArSh
+		}
+		if yConst && uint64(g.constVal(yc)) <= 63 {
+			w = work(asm.R2)
+			g.emit(op.Imm(w, int32(g.constVal(yc))))
+			break
+		}
+		// Go defines shifts by 64 or more; BPF masks the count.
+		g.reg(v.Y, asm.R2)
+		w = work(asm.R2)
+		ok := g.e.newLabel(g.name)
+		g.emit(asm.JLE.Imm(asm.R2, 63, ok))
+		if arith {
+			g.emit(asm.Mov.Imm(asm.R2, 63))
+		} else {
+			g.emit(asm.Mov.Imm(w, 0))
+			g.emit(asm.Mov.Imm(asm.R2, 0))
+		}
+		g.e.label(ok)
+		g.emit(op.Reg(w, asm.R2))
+	default:
+		g.errorf("operator %s is not supported in BPF", v.Op)
+		return
+	}
+	g.norm(w, v.Type())
+	g.set(v, w)
+}
+
+// compare emits "if X op Y { before(); goto target }". before runs just
+// ahead of the jump, with the operands already loaded; it may use R3.
+func (g *fgen) compare(v *ssa.BinOp, target string, before func(), invert bool) {
+	t := v.X.Type()
+	_, signed := g.intInfo(t)
+	var op asm.JumpOp
+	tok := v.Op
+	if invert {
+		tok = map[token.Token]token.Token{
+			token.EQL: token.NEQ, token.NEQ: token.EQL,
+			token.LSS: token.GEQ, token.GEQ: token.LSS,
+			token.LEQ: token.GTR, token.GTR: token.LEQ,
+		}[tok]
+	}
+	switch tok {
+	case token.EQL:
+		op = asm.JEq
+	case token.NEQ:
+		op = asm.JNE
+	case token.LSS:
+		op = map[bool]asm.JumpOp{false: asm.JLT, true: asm.JSLT}[signed]
+	case token.LEQ:
+		op = map[bool]asm.JumpOp{false: asm.JLE, true: asm.JSLE}[signed]
+	case token.GTR:
+		op = map[bool]asm.JumpOp{false: asm.JGT, true: asm.JSGT}[signed]
+	case token.GEQ:
+		op = map[bool]asm.JumpOp{false: asm.JGE, true: asm.JSGE}[signed]
+	}
+	if g.kindOf(t) != kScalar {
+		if g.kindOf(t) == kAgg {
+			g.errorf("comparing structs or arrays is not supported in BPF; compare the fields")
+		} else {
+			g.errorf("%s", why(t))
+		}
+		return
+	}
+	x := g.use(v.X, asm.R1)
+	if n, ok := g.imm(v.Y); ok {
+		// Comparing a pointer with the immediate 0 is how the verifier
+		// learns that a map lookup result is not nil.
+		if before != nil {
+			before()
+		}
+		g.emit(op.Imm(x, n, target))
+		return
+	}
+	y := g.use(v.Y, asm.R2)
+	if before != nil {
+		before()
+	}
+	g.emit(op.Reg(x, y, target))
+}
+
+// jump goes to block to, unless it is laid out next anyway.
+func (g *fgen) jump(to *ssa.BasicBlock) {
+	if to != g.next {
+		g.emit(asm.Ja.Label(g.blockLabel(to)))
+	}
+}
+
+func (g *fgen) branch(v *ssa.If) {
+	b := v.Block()
+	then, els := b.Succs[0], b.Succs[1]
+	cmp, fused := v.Cond.(*ssa.BinOp)
+	fused = fused && g.fused[cmp]
+	if fused {
+		g.pos = cmp.Pos()
+	}
+
+	// When the true branch is laid out next, branch on the opposite
+	// condition and fall through.
+	if then == g.next && then != els && !hasPhi(then) && !hasPhi(els) {
+		if fused {
+			g.compare(cmp, g.blockLabel(els), nil, true)
+		} else {
+			g.emit(asm.JEq.Imm(g.use(v.Cond, asm.R1), 0, g.blockLabel(els)))
+		}
+		return
+	}
+
+	thenLabel := g.blockLabel(then)
+	if hasPhi(then) {
+		thenLabel = g.e.newLabel(g.name)
+	}
+	if fused {
+		g.compare(cmp, thenLabel, nil, false)
+	} else {
+		g.emit(asm.JNE.Imm(g.use(v.Cond, asm.R1), 0, thenLabel))
+	}
+	// Phi assignments happen on the edge, after the decision, so that the
+	// path not taken keeps its values.
+	which := 0
+	if then == els {
+		which = 1
+	}
+	g.phiMoves(b, els, which)
+	if hasPhi(then) {
+		g.emit(asm.Ja.Label(g.blockLabel(els)))
+		g.e.label(thenLabel)
+		g.phiMoves(b, then, 0)
+		g.jump(then)
+	} else {
+		g.jump(els)
+	}
+}
+
+// slice handles pkt[lo:hi] on packet slices.
+func (g *fgen) slice(v *ssa.Slice) {
+	if g.kindOf(v.X.Type()) != kSlice {
+		g.errorf("slices other than the packet are not supported in BPF; use a fixed-size array")
+		return
+	}
+	if v.Max != nil {
+		g.errorf("three-index slices are not supported in BPF")
+		return
+	}
+	src := g.loc(v.X)
+	g.emit(asm.LoadMem(asm.R2, asm.R10, src.off, asm.DWord))   // ptr
+	g.emit(asm.LoadMem(asm.R3, asm.R10, src.off+8, asm.DWord)) // data_end
+	if v.High != nil {
+		g.emit(asm.Mov.Reg(asm.R0, asm.R2))
+		if n, ok := g.imm(v.High); ok {
+			g.emit(asm.Add.Imm(asm.R0, n))
+		} else {
+			g.emit(asm.Add.Reg(asm.R0, g.use(v.High, asm.R1)))
+		}
+		g.emit(asm.JGT.Reg(asm.R0, asm.R3, g.panicLabel()))
+	}
+	if v.Low != nil {
+		if n, ok := g.imm(v.Low); ok {
+			g.emit(asm.Add.Imm(asm.R2, n))
+		} else {
+			g.emit(asm.Add.Reg(asm.R2, g.use(v.Low, asm.R1)))
+		}
+	}
+	dst := g.loc(v)
+	g.emit(asm.StoreMem(asm.R10, dst.off, asm.R2, asm.DWord))
+	g.emit(asm.StoreMem(asm.R10, dst.off+8, asm.R3, asm.DWord))
+}
+
+// ---- maps and channels ----------------------------------------------------
+
+// mapOf resolves a map or channel operand to its package-level variable.
+func (g *fgen) mapOf(v ssa.Value) *Map {
+	if u, ok := v.(*ssa.UnOp); ok && u.Op == token.MUL {
+		if gl, ok := u.X.(*ssa.Global); ok {
+			if obj, ok := gl.Object().(*types.Var); ok {
+				if m := g.c.maps[obj]; m != nil {
+					return m
+				}
+			}
+		}
+	}
+	g.errorf("maps and channels must be used directly through their package-level variable in BPF")
+	return nil
+}
+
+func (g *fgen) mapPtr(m *Map, r asm.Register) {
+	g.emit(asm.LoadMapPtr(r, 0).WithReference(m.Name))
+}
+
+// lookup compiles v := m[k] and v, ok := m[k].
+func (g *fgen) lookup(v *ssa.Lookup) {
+	if _, ok := v.X.Type().Underlying().(*types.Map); !ok {
+		g.errorf("strings are not supported in BPF; use a fixed-size byte array")
+		return
+	}
+	m := g.mapOf(v.X)
+	if m == nil {
+		return
+	}
+	g.ptrTo(v.Index, asm.R2)
+	g.mapPtr(m, asm.R1)
+	g.emit(asm.FnMapLookupElem.Call())
+
+	if m.ValuePtr {
+		// map[K]*V: the lookup result is the pointer, nil when missing.
+		if !v.CommaOk {
+			g.set(v, asm.R0)
+			return
+		}
+		dst := g.loc(v)
+		found := g.e.newLabel(g.name)
+		g.emit(asm.StoreMem(asm.R10, dst.off, asm.R0, asm.DWord))
+		g.emit(asm.Mov.Imm(asm.R1, 1))
+		g.emit(asm.JNE.Imm(asm.R0, 0, found))
+		g.emit(asm.Mov.Imm(asm.R1, 0))
+		g.e.label(found)
+		g.emit(asm.StoreMem(asm.R10, dst.off+8, asm.R1, asm.DWord))
+		return
+	}
+
+	// map[K]V: copy the value out, or the zero value when missing.
+	if !v.CommaOk && g.kindOf(m.Value) == kScalar {
+		d := g.out(v, asm.R1)
+		done := g.e.newLabel(g.name)
+		g.emit(asm.Mov.Imm(d, 0))
+		g.emit(asm.JEq.Imm(asm.R0, 0, done))
+		g.emit(asm.LoadMem(d, asm.R0, 0, asmSize(g.memSize(m.Value))))
+		if _, signed := g.intInfo(m.Value); signed {
+			g.norm(d, m.Value)
+		}
+		g.e.label(done)
+		g.set(v, d)
+		return
+	}
+	dst := g.loc(v)
+	valSlot := g.slotSize(m.Value)
+	missing, done := g.e.newLabel(g.name), g.e.newLabel(g.name)
+	g.emit(asm.JEq.Imm(asm.R0, 0, missing))
+	switch g.kindOf(m.Value) {
+	case kScalar:
+		g.emit(asm.LoadMem(asm.R1, asm.R0, 0, asmSize(g.memSize(m.Value))))
+		if _, signed := g.intInfo(m.Value); signed {
+			g.norm(asm.R1, m.Value)
+		}
+		g.emit(asm.StoreMem(asm.R10, dst.off, asm.R1, asm.DWord))
+	default:
+		g.copyMem(asm.R10, dst.off, asm.R0, 0, g.memSize(m.Value), 8)
+	}
+	if v.CommaOk {
+		g.emit(storeImm(dst.off+int16(valSlot), 1))
+	}
+	g.emit(asm.Ja.Label(done))
+	g.e.label(missing)
+	g.zero(loc{off: dst.off, size: valSlot})
+	if v.CommaOk {
+		g.emit(storeImm(dst.off+int16(valSlot), 0))
+	}
+	g.e.label(done)
+}
+
+// mapUpdate compiles m[k] = v.
+func (g *fgen) mapUpdate(v *ssa.MapUpdate) {
+	m := g.mapOf(v.Map)
+	if m == nil {
+		return
+	}
+	g.ptrTo(v.Key, asm.R2)
+	if m.ValuePtr {
+		g.reg(v.Value, asm.R3) // already a pointer to the struct
+	} else {
+		g.ptrTo(v.Value, asm.R3)
+	}
+	g.mapPtr(m, asm.R1)
+	g.emit(asm.Mov.Imm(asm.R4, 0)) // BPF_ANY
+	g.emit(asm.FnMapUpdateElem.Call())
+}
+
+// ringbufOutput compiles ch <- x to bpf_ringbuf_output(ch, &x, sizeof x, 0).
+// A full ring buffer drops the event.
+func (g *fgen) ringbufOutput(ch, x ssa.Value) bool {
+	m := g.mapOf(ch)
+	if m == nil {
+		return false
+	}
+	g.ptrTo(x, asm.R2)
+	g.mapPtr(m, asm.R1)
+	g.emit(asm.Mov.Imm(asm.R3, int32(m.ValueSize)))
+	g.emit(asm.Mov.Imm(asm.R4, 0))
+	g.emit(asm.FnRingbufOutput.Call())
+	return true
+}
+
+// selectSend compiles the non-blocking send
+//
+//	select {
+//	case ch <- x:
+//	default:
+//	}
+//
+// whose default branch runs when the ring buffer is full.
+func (g *fgen) selectSend(v *ssa.Select) {
+	if v.Blocking || len(v.States) != 1 || v.States[0].Dir != types.SendOnly {
+		g.errorf("only a select with one send case and a default is supported in BPF")
+		return
+	}
+	if !g.ringbufOutput(v.States[0].Chan, v.States[0].Send) {
+		return
+	}
+	// The result tuple is (index int, recvOk bool): 0 when sent, -1 for
+	// default.
+	dst := g.loc(v)
+	sent := g.e.newLabel(g.name)
+	g.emit(asm.JEq.Imm(asm.R0, 0, sent))
+	g.emit(asm.Mov.Imm(asm.R0, -1))
+	g.e.label(sent)
+	g.emit(asm.StoreMem(asm.R10, dst.off, asm.R0, asm.DWord))
+	g.emit(storeImm(dst.off+8, 0))
+}

@@ -1,0 +1,536 @@
+// Package compiler turns the //go:build bpf files of a Go package into eBPF
+// programs and map definitions.
+//
+// The pipeline is: go/packages (with the bpf tag) -> go/types -> go/ssa ->
+// cilium/ebpf asm instructions. There is no LLVM or C step.
+package compiler
+
+import (
+	"errors"
+	"fmt"
+	"go/ast"
+	"go/build/constraint"
+	"go/token"
+	"go/types"
+	"sort"
+	"strings"
+
+	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/asm"
+	"golang.org/x/tools/go/packages"
+	"golang.org/x/tools/go/ssa"
+	"golang.org/x/tools/go/ssa/ssautil"
+
+	"github.com/miekg/bpf/rt"
+)
+
+// BPFPkg is the import path of the kernel-side API package.
+const BPFPkg = "github.com/miekg/bpf/bpf"
+
+// Tag is the build tag that marks kernel-side files.
+const Tag = "bpf"
+
+// Map describes a package-level map or channel variable.
+type Map struct {
+	Name       string       // Go variable name
+	Type       ebpf.MapType // Hash, LRUHash or RingBuf
+	Key        types.Type   // nil for channels
+	Value      types.Type   // element type (pointer removed for map[K]*V)
+	ValuePtr   bool         // declared as map[K]*V
+	KeySize    uint32
+	ValueSize  uint32
+	MaxEntries uint32
+	Pos        token.Pos
+}
+
+// DataMap is the name of the array map that holds the package-level
+// variables.
+const DataMap = "pkgdata"
+
+// Global is a package-level variable used by kernel code. It lives in the
+// DataMap, which userland maps into its own memory.
+type Global struct {
+	Name   string
+	Type   types.Type
+	Offset int64
+	Size   int64
+	Pos    token.Pos
+}
+
+// Program is one compiled entry point.
+type Program struct {
+	Name   string
+	Kind   string // xdp, tracepoint, raw_tracepoint, kprobe, kretprobe
+	Attach string // tracepoint "group/name", raw tracepoint name or kprobe symbol
+	Type   ebpf.ProgramType
+	Insns  asm.Instructions
+
+	// Relos lists the instructions that add a kernel struct field offset,
+	// to be filled in from the running kernel's BTF when loading.
+	Relos []rt.Relo
+}
+
+// Result is the output of compiling one package.
+type Result struct {
+	PkgName string
+	PkgPath string
+	License string
+	Maps    []*Map
+	Progs   []*Program
+
+	// Globals are the package-level variables, DataInit their initial
+	// memory image.
+	Globals  []*Global
+	DataInit []byte
+
+	pkg *packages.Package
+}
+
+// CollectionSpec returns the compiled package in the form cilium/ebpf loads.
+// Kernel struct field offsets are resolved against the running kernel.
+func (r *Result) CollectionSpec() (*ebpf.CollectionSpec, error) {
+	spec := &ebpf.CollectionSpec{
+		Maps:     map[string]*ebpf.MapSpec{},
+		Programs: map[string]*ebpf.ProgramSpec{},
+	}
+	for _, m := range r.Maps {
+		ms := &ebpf.MapSpec{
+			Name:       m.Name,
+			Type:       m.Type,
+			KeySize:    m.KeySize,
+			ValueSize:  m.ValueSize,
+			MaxEntries: m.MaxEntries,
+		}
+		if m.Type == ebpf.RingBuf {
+			ms.ValueSize = 0 // records are sized per send
+		}
+		spec.Maps[m.Name] = ms
+	}
+	if len(r.DataInit) > 0 {
+		spec.Maps[DataMap] = rt.DataMapSpec(DataMap, r.DataInit)
+	}
+	for _, p := range r.Progs {
+		insns := make(asm.Instructions, len(p.Insns))
+		copy(insns, p.Insns)
+		if err := rt.Relocate(insns, p.Relos); err != nil {
+			return nil, fmt.Errorf("%s: %w", p.Name, err)
+		}
+		spec.Programs[p.Name] = &ebpf.ProgramSpec{
+			Name:         p.Name,
+			Type:         p.Type,
+			Instructions: insns,
+			License:      r.License,
+		}
+	}
+	return spec, nil
+}
+
+type compiler struct {
+	fset  *token.FileSet
+	pkg   *packages.Package
+	spkg  *ssa.Package
+	sizes types.Sizes
+	maps  map[*types.Var]*Map
+	errs  []error
+	seen  map[string]bool
+
+	kernel   map[*types.TypeName]string // //bpf:kernel structs
+	inits    map[*types.Var]ast.Expr    // initialisers of package-level variables
+	globals  map[*types.Var]*Global
+	globalsL []*Global
+	data     []byte
+}
+
+func (c *compiler) errorf(pos token.Pos, format string, args ...any) {
+	msg := fmt.Sprintf(format, args...)
+	// One report per message and line: a single unsupported construct
+	// usually trips several instructions.
+	key := msg
+	if pos.IsValid() {
+		p := c.fset.Position(pos)
+		key = fmt.Sprintf("%s:%d: %s", p.Filename, p.Line, msg)
+		msg = p.String() + ": " + msg
+	}
+	if c.seen[key] {
+		return
+	}
+	c.seen[key] = true
+	c.errs = append(c.errs, errors.New(msg))
+}
+
+// Compile loads the package in dir with the bpf build tag and compiles every
+// function carrying a //bpf: directive.
+func Compile(dir string) (*Result, error) {
+	cfg := &packages.Config{
+		Mode: packages.NeedName | packages.NeedFiles | packages.NeedCompiledGoFiles |
+			packages.NeedImports | packages.NeedTypes | packages.NeedTypesSizes |
+			packages.NeedSyntax | packages.NeedTypesInfo,
+		Dir:        dir,
+		BuildFlags: []string{"-tags=" + Tag},
+	}
+	pkgs, err := packages.Load(cfg, ".")
+	if err != nil {
+		return nil, err
+	}
+	if len(pkgs) != 1 {
+		return nil, fmt.Errorf("expected one package in %s, found %d", dir, len(pkgs))
+	}
+	pkg := pkgs[0]
+	if len(pkg.Errors) > 0 {
+		var errs []error
+		for _, e := range pkg.Errors {
+			errs = append(errs, e)
+		}
+		return nil, errors.Join(errs...)
+	}
+
+	prog, spkgs := ssautil.Packages(pkgs, ssa.InstantiateGenerics)
+	prog.Build()
+
+	c := &compiler{
+		fset:  pkg.Fset,
+		pkg:   pkg,
+		spkg:  spkgs[0],
+		sizes: pkg.TypesSizes,
+		maps:  map[*types.Var]*Map{},
+		seen:  map[string]bool{},
+
+		kernel:  map[*types.TypeName]string{},
+		inits:   map[*types.Var]ast.Expr{},
+		globals: map[*types.Var]*Global{},
+	}
+	res := &Result{PkgName: pkg.Name, PkgPath: pkg.PkgPath, License: "GPL", pkg: pkg}
+
+	type entry struct {
+		decl         *ast.FuncDecl
+		kind, attach string
+	}
+	var entries []entry
+
+	for _, file := range pkg.Syntax {
+		for _, cg := range file.Comments {
+			for _, cm := range cg.List {
+				if rest, ok := strings.CutPrefix(cm.Text, "//bpf:license "); ok {
+					res.License = strings.TrimSpace(rest)
+				}
+			}
+		}
+		for _, decl := range file.Decls {
+			switch d := decl.(type) {
+			case *ast.GenDecl:
+				switch d.Tok {
+				case token.VAR:
+					c.collectVars(d, res)
+				case token.TYPE:
+					c.collectKernelTypes(d)
+				}
+			case *ast.FuncDecl:
+				dirs := directives(d.Doc)
+				if len(dirs) == 0 {
+					continue
+				}
+				kind, attach, _ := strings.Cut(dirs[0], " ")
+				entries = append(entries, entry{d, kind, strings.TrimSpace(attach)})
+			}
+		}
+	}
+
+	for _, e := range entries {
+		p := &Program{Name: e.decl.Name.Name, Kind: e.kind, Attach: e.attach}
+		switch e.kind {
+		case "xdp":
+			p.Type = ebpf.XDP
+		case "tracepoint":
+			p.Type = ebpf.TracePoint
+			if g, n, ok := strings.Cut(e.attach, "/"); !ok || g == "" || n == "" {
+				c.errorf(e.decl.Pos(), "//bpf:tracepoint needs group/name, for example //bpf:tracepoint syscalls/sys_enter_execve")
+			}
+		case "raw_tracepoint":
+			p.Type = ebpf.RawTracepoint
+			if e.attach == "" {
+				c.errorf(e.decl.Pos(), "//bpf:raw_tracepoint needs a tracepoint name, for example //bpf:raw_tracepoint sched_process_exec")
+			}
+		case "kprobe", "kretprobe":
+			p.Type = ebpf.Kprobe
+			if e.attach == "" {
+				c.errorf(e.decl.Pos(), "//bpf:%s needs a kernel symbol", e.kind)
+			}
+		default:
+			c.errorf(e.decl.Pos(), "unknown directive //bpf:%s (want xdp, tracepoint, raw_tracepoint, kprobe or kretprobe)", e.kind)
+			continue
+		}
+		if e.decl.Recv != nil {
+			c.errorf(e.decl.Pos(), "a BPF program must be a plain function, not a method")
+			continue
+		}
+		fn := c.spkg.Func(p.Name)
+		if fn == nil || len(fn.Blocks) == 0 {
+			c.errorf(e.decl.Pos(), "no body for %s", p.Name)
+			continue
+		}
+		if len(fn.Params) != 1 || !isPointer(fn.Params[0].Type()) {
+			c.errorf(e.decl.Pos(), "a BPF program takes exactly one parameter, the context pointer")
+			continue
+		}
+		p.Insns, p.Relos = c.compileProgram(fn)
+		res.Progs = append(res.Progs, p)
+	}
+	if len(entries) == 0 {
+		c.errorf(token.NoPos, "%s: no function has a //bpf: directive (is the file tagged //go:build %s?)", pkg.PkgPath, Tag)
+	}
+
+	sort.Slice(res.Maps, func(i, j int) bool { return res.Maps[i].Pos < res.Maps[j].Pos })
+	res.Globals, res.DataInit = c.globalsL, c.data
+	for _, m := range res.Maps {
+		if m.Name == DataMap && len(c.data) > 0 {
+			c.errorf(m.Pos, "the name %s is reserved for the package-level variables", DataMap)
+		}
+	}
+	if len(c.errs) > 0 {
+		return nil, errors.Join(c.errs...)
+	}
+	return res, nil
+}
+
+// directives returns the //bpf: lines of a doc comment, without the prefix.
+func directives(doc *ast.CommentGroup) []string {
+	if doc == nil {
+		return nil
+	}
+	var out []string
+	for _, cm := range doc.List {
+		if rest, ok := strings.CutPrefix(cm.Text, "//bpf:"); ok {
+			out = append(out, strings.TrimSpace(rest))
+		}
+	}
+	return out
+}
+
+// collectVars records package-level map and channel variables.
+func (c *compiler) collectVars(d *ast.GenDecl, res *Result) {
+	for _, spec := range d.Specs {
+		vs := spec.(*ast.ValueSpec)
+		dirs := append(directives(d.Doc), directives(vs.Doc)...)
+		for i, name := range vs.Names {
+			obj, _ := c.pkg.TypesInfo.Defs[name].(*types.Var)
+			if obj == nil {
+				continue
+			}
+			var capacity int64 = -1
+			if i < len(vs.Values) {
+				capacity = c.makeCap(vs.Values[i])
+				if len(vs.Values) == len(vs.Names) {
+					c.inits[obj] = vs.Values[i]
+				}
+			}
+			switch t := obj.Type().Underlying().(type) {
+			case *types.Map:
+				m := &Map{Name: obj.Name(), Type: ebpf.Hash, Key: t.Key(), Value: t.Elem(), MaxEntries: 1024, Pos: name.Pos()}
+				for _, dir := range dirs {
+					switch dir {
+					case "lru":
+						m.Type = ebpf.LRUHash
+					default:
+						c.errorf(name.Pos(), "unknown map directive //bpf:%s (want lru)", dir)
+					}
+				}
+				if p, ok := t.Elem().Underlying().(*types.Pointer); ok {
+					m.Value, m.ValuePtr = p.Elem(), true
+				}
+				if !c.plain(m.Key) {
+					c.errorf(name.Pos(), "map %s: key type %s must be made of integers, bools, arrays and structs only", m.Name, m.Key)
+				}
+				if !c.plain(m.Value) {
+					c.errorf(name.Pos(), "map %s: value type %s must be made of integers, bools, arrays and structs only (or a pointer to such a struct)", m.Name, t.Elem())
+				}
+				m.KeySize = uint32(c.sizes.Sizeof(m.Key))
+				m.ValueSize = uint32(c.sizes.Sizeof(m.Value))
+				if capacity > 0 {
+					m.MaxEntries = uint32(capacity)
+				}
+				c.maps[obj] = m
+				res.Maps = append(res.Maps, m)
+			case *types.Chan:
+				m := &Map{Name: obj.Name(), Type: ebpf.RingBuf, Value: t.Elem(), Pos: name.Pos()}
+				m.ValueSize = uint32(c.sizes.Sizeof(m.Value))
+				if !c.plain(m.Value) {
+					c.errorf(name.Pos(), "channel %s: element type %s must be made of integers, bools, arrays and structs only", m.Name, m.Value)
+				}
+				if capacity <= 0 {
+					capacity = 1024
+				}
+				// A ring buffer is sized in bytes: a power of two and a
+				// multiple of the page size. Each record carries an 8 byte
+				// header and is padded to 8 bytes.
+				rec := (c.sizes.Sizeof(m.Value)+7)&^7 + 8
+				size := uint32(4096)
+				for int64(size) < capacity*rec {
+					size <<= 1
+				}
+				m.MaxEntries = size
+				c.maps[obj] = m
+				res.Maps = append(res.Maps, m)
+			}
+		}
+	}
+}
+
+// makeCap returns n for an initialiser of the form make(T, n), or -1.
+func (c *compiler) makeCap(e ast.Expr) int64 {
+	call, ok := e.(*ast.CallExpr)
+	if !ok || len(call.Args) != 2 {
+		return -1
+	}
+	if id, ok := call.Fun.(*ast.Ident); !ok || id.Name != "make" {
+		return -1
+	}
+	tv, ok := c.pkg.TypesInfo.Types[call.Args[1]]
+	if !ok || tv.Value == nil {
+		c.errorf(call.Args[1].Pos(), "the size in make must be a constant")
+		return -1
+	}
+	c2 := ssa.NewConst(tv.Value, types.Typ[types.Int64])
+	return c2.Int64()
+}
+
+// plain reports whether t has a fixed layout without pointers.
+func (c *compiler) plain(t types.Type) bool {
+	switch u := t.Underlying().(type) {
+	case *types.Basic:
+		return u.Info()&(types.IsInteger|types.IsBoolean) != 0
+	case *types.Array:
+		return c.plain(u.Elem())
+	case *types.Struct:
+		for i := 0; i < u.NumFields(); i++ {
+			if !c.plain(u.Field(i).Type()) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+func isPointer(t types.Type) bool {
+	_, ok := t.Underlying().(*types.Pointer)
+	return ok
+}
+
+// UserVisible reports whether the file declaring pos is also compiled
+// without the bpf tag, so userland code can refer to what it declares.
+func (r *Result) userVisible(pos token.Pos) bool {
+	for _, f := range r.pkg.Syntax {
+		if f.FileStart <= pos && pos <= f.FileEnd {
+			for _, cg := range f.Comments {
+				if cg.Pos() > f.Package {
+					break
+				}
+				for _, cm := range cg.List {
+					if !constraint.IsGoBuild(cm.Text) {
+						continue
+					}
+					expr, err := constraint.Parse(cm.Text)
+					if err != nil {
+						return true
+					}
+					return expr.Eval(func(tag string) bool { return tag != Tag })
+				}
+			}
+			return true
+		}
+	}
+	return true
+}
+
+// collectKernelTypes records struct types marked //bpf:kernel name.
+func (c *compiler) collectKernelTypes(d *ast.GenDecl) {
+	for _, spec := range d.Specs {
+		ts := spec.(*ast.TypeSpec)
+		for _, dir := range append(directives(d.Doc), directives(ts.Doc)...) {
+			name, ok := strings.CutPrefix(dir, "kernel")
+			if !ok {
+				continue
+			}
+			name = strings.TrimSpace(name)
+			obj, _ := c.pkg.TypesInfo.Defs[ts.Name].(*types.TypeName)
+			if obj == nil {
+				continue
+			}
+			if _, isStruct := obj.Type().Underlying().(*types.Struct); !isStruct || name == "" {
+				c.errorf(ts.Pos(), "//bpf:kernel needs the kernel struct name and goes on a struct type, for example //bpf:kernel task_struct")
+				continue
+			}
+			c.kernel[obj] = name
+		}
+	}
+}
+
+// kernelStruct reports whether t is a //bpf:kernel struct, and its kernel
+// name.
+func (c *compiler) kernelStruct(t types.Type) (string, bool) {
+	if n, ok := t.(*types.Named); ok {
+		name, ok := c.kernel[n.Obj()]
+		return name, ok
+	}
+	return "", false
+}
+
+// global returns the storage of a package-level variable, laying it out in
+// the data map on first use.
+func (c *compiler) global(g *fgen, gl *ssa.Global) *Global {
+	obj, _ := gl.Object().(*types.Var)
+	if obj == nil || gl.Pkg != c.spkg {
+		g.errorf("package-level variable %s of another package is not available in BPF", gl.Name())
+		return nil
+	}
+	if gv := c.globals[obj]; gv != nil {
+		return gv
+	}
+	t := obj.Type()
+	if !c.plain(t) {
+		g.errorf("package-level variable %s: %s", obj.Name(), why(t))
+		return nil
+	}
+	align, size := c.sizes.Alignof(t), c.sizes.Sizeof(t)
+	for int64(len(c.data))%align != 0 {
+		c.data = append(c.data, 0)
+	}
+	gv := &Global{Name: obj.Name(), Type: t, Offset: int64(len(c.data)), Size: size, Pos: obj.Pos()}
+	c.data = append(c.data, make([]byte, size)...)
+	if init := c.inits[obj]; init != nil {
+		tv := c.pkg.TypesInfo.Types[init]
+		if tv.Value == nil {
+			c.errorf(init.Pos(), "the initial value of package-level variable %s must be a constant in BPF", obj.Name())
+		} else {
+			k := ssa.NewConst(tv.Value, t)
+			n := uint64(g.constVal(k))
+			for i := int64(0); i < size && i < 8; i++ {
+				c.data[gv.Offset+i] = byte(n >> (8 * i))
+			}
+		}
+	}
+	c.globals[obj] = gv
+	c.globalsL = append(c.globalsL, gv)
+	return gv
+}
+
+// compileProgram compiles entry and every function it calls into one
+// instruction stream.
+func (c *compiler) compileProgram(entry *ssa.Function) (asm.Instructions, []rt.Relo) {
+	e := &emitter{alias: map[string]string{}}
+	queue := []*ssa.Function{entry}
+	seen := map[*ssa.Function]bool{entry: true}
+	for len(queue) > 0 {
+		f := queue[0]
+		queue = queue[1:]
+		g := newFgen(c, e, f, f == entry)
+		g.run()
+		for _, callee := range g.callees {
+			if !seen[callee] {
+				seen[callee] = true
+				queue = append(queue, callee)
+			}
+		}
+	}
+	return e.finish(), e.relos
+}
