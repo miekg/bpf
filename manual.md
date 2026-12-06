@@ -1,0 +1,787 @@
+# The go2bpf manual
+
+go2bpf compiles a subset of Go to eBPF. You write the kernel side of a
+program as ordinary Go, in the same package as the userland code that loads
+it. There is no C, no clang and no LLVM.
+
+This manual describes what you can write, how each Go construct behaves once
+it runs in the kernel, and where that behaviour differs from Go.
+
+Contents:
+
+1. [Getting started](#1-getting-started)
+2. [Program types](#2-program-types)
+3. [Data: maps, channels and variables](#3-data-maps-channels-and-variables)
+4. [Packets](#4-packets)
+5. [Kernel structs](#5-kernel-structs)
+6. [The Go subset](#6-the-go-subset)
+7. [Where behaviour differs from Go](#7-where-behaviour-differs-from-go)
+8. [Debugging](#8-debugging)
+9. [Reference](#9-reference)
+
+## 1. Getting started
+
+### The shape of a package
+
+A go2bpf package has kernel code and userland code side by side, separated by
+the `bpf` build tag:
+
+| File       | Build tag         | Contents                                             |
+| ---------- | ----------------- | ---------------------------------------------------- |
+| `probe.go` | `//go:build bpf`  | the kernel side: maps, channels, variables, programs |
+| `types.go` | none              | types both sides use                                 |
+| `main.go`  | `//go:build !bpf` | your userland code                                   |
+| `zbpf.go`  | `//go:build !bpf` | generated: loads and attaches the kernel side        |
+
+The file names are free; the tags matter. Types that travel between kernel and
+userland (map keys and values, channel elements) must be declared in a file
+without a tag, so that both sides see the same declaration.
+
+### A complete example
+
+`types.go`:
+
+```go
+package main
+
+type Event struct {
+	Pid  uint32
+	Comm [16]byte
+}
+```
+
+`probe.go`:
+
+```go
+//go:build bpf
+
+package main
+
+import "github.com/miekg/bpf/bpf"
+
+var (
+	execs  = make(map[uint32]uint64, 4096) // executions per uid
+	events = make(chan Event, 1024)
+)
+
+//bpf:tracepoint syscalls/sys_enter_execve
+func execve(ctx *bpf.SyscallEnter) int {
+	uid := uint32(bpf.GetCurrentUidGid())
+	execs[uid]++
+
+	var ev Event
+	ev.Pid = uint32(bpf.GetCurrentPidTgid() >> 32)
+	bpf.GetCurrentComm(&ev.Comm)
+	events <- ev
+	return 0
+}
+```
+
+`main.go`:
+
+```go
+//go:build !bpf
+
+package main
+
+//go:generate go run github.com/miekg/bpf/cmd/go2bpf
+
+import (
+	"fmt"
+	"log"
+)
+
+func main() {
+	objs, err := Load() // loads maps and programs; the verifier runs here
+	if err != nil {
+		log.Fatalf("%+v", err)
+	}
+	defer objs.Close()
+
+	tp, err := objs.AttachExecve()
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer tp.Close()
+
+	for ev := range objs.Events {
+		fmt.Println(ev.Pid, string(ev.Comm[:]))
+	}
+}
+```
+
+Build and run:
+
+```
+go generate ./...     # runs go2bpf, writes zbpf.go
+go build && sudo ./yourprogram
+```
+
+### What gets generated
+
+`zbpf.go` contains the compiled programs as cilium/ebpf assembly, with each
+Go source line as a comment above its instructions, and:
+
+- `Load() (*Objects, error)` loads everything into the kernel.
+- `Objects` has one field per kernel-side map, channel, variable and program,
+  named after it with the first letter capitalised.
+- `Objects.Close()` unloads everything.
+- An `AttachX` method for each program `x`. Its parameters depend on the
+  program type; see section 2. Close the returned link to detach.
+
+Regenerate after every change to the kernel side.
+
+### The command
+
+```
+go2bpf [-o file] [-dump] [dir]
+```
+
+`-dump` prints the maps, variables, kernel field relocations and the assembly
+of every program instead of writing the file.
+
+## 2. Program types
+
+A program is a plain function with a `//bpf:` directive in its doc comment.
+It takes one parameter, the context, and returns an integer.
+
+| Directive                                         | Context                                                     | Generated attach method      |
+| ------------------------------------------------- | ----------------------------------------------------------- | ---------------------------- |
+| `//bpf:xdp`                                       | `*bpf.XDP`                                                  | `AttachX(ifindex int)`       |
+| `//bpf:tc ingress` or `egress`                    | `*bpf.SKB`                                                  | `AttachX(ifindex int)`       |
+| `//bpf:cgroup_skb ingress` or `egress`            | `*bpf.SKB`                                                  | `AttachX(cgroupPath string)` |
+| `//bpf:cgroup_sock_addr hook`                     | `*bpf.SockAddr`                                             | `AttachX(cgroupPath string)` |
+| `//bpf:tracepoint group/name`                     | `*bpf.SyscallEnter`, `*bpf.SyscallExit`, or your own struct | `AttachX()`                  |
+| `//bpf:raw_tracepoint name`                       | `*bpf.RawTracepoint`                                        | `AttachX()`                  |
+| `//bpf:tp_btf name`                               | `*bpf.Tracing`                                              | `AttachX()`                  |
+| `//bpf:kprobe func`, `//bpf:kretprobe func`       | `*bpf.Regs`                                                 | `AttachX()`                  |
+| `//bpf:fentry func`, `//bpf:fexit func`           | `*bpf.Tracing`                                              | `AttachX()`                  |
+| `//bpf:uprobe [path:]symbol`, `//bpf:uretprobe …` | `*bpf.Regs`                                                 | `AttachX(path string)`       |
+| `//bpf:perf_event`                                | `*bpf.PerfEvent`                                            | `AttachX(hz int)`            |
+
+Several programs can live in one package and share its maps and variables.
+The licence is GPL unless a comment `//bpf:license X` says otherwise; many
+helpers require GPL.
+
+### XDP
+
+Runs on every packet a network interface receives, before the kernel's stack.
+Return `bpf.XDPPass`, `XDPDrop`, `XDPTx`, `XDPAborted`, or the result of
+`bpf.Redirect`.
+
+```go
+//bpf:xdp
+func drop(ctx *bpf.XDP) int {
+	pkt := ctx.Packet()
+	if pkt[23] == 17 { // UDP
+		return bpf.XDPDrop
+	}
+	return bpf.XDPPass
+}
+```
+
+`ctx.AdjustHead(delta)` and `ctx.AdjustTail(delta)` move the start and the
+end of the packet, to push or pop headers. After either call, slices from an
+earlier `ctx.Packet()` are invalid: call `Packet` again.
+
+### TC
+
+Runs on packets entering (`ingress`) or leaving (`egress`) an interface, with
+the full socket buffer available. Return `bpf.TCOk` to pass or `bpf.TCShot`
+to drop. The program may write the packet and set `ctx.Mark`, `Priority`,
+`TCIndex`, `TCClassid` and `CB`. Attaching uses tcx, which needs Linux 6.6.
+
+### Cgroup programs
+
+`cgroup_skb` runs on the packets of the processes in a cgroup. The packet
+starts at the IP header and is read-only. Return `bpf.CgroupAllow` or
+`bpf.CgroupDeny`.
+
+`cgroup_sock_addr` runs when a process in the cgroup calls `connect`, `bind`
+or sends a datagram. The hook is one of `connect4`, `connect6`, `bind4`,
+`bind6`, `sendmsg4`, `sendmsg6`, `recvmsg4`, `recvmsg6`, `getpeername4`,
+`getpeername6`, `getsockname4`, `getsockname6`. The program sees the address
+in `ctx.UserIP4`, `UserIP6` and `UserPort` (network byte order) and may
+rewrite it.
+
+Both attach to a cgroup v2 directory, for example `/sys/fs/cgroup`.
+
+### Tracepoints
+
+`//bpf:tracepoint group/name` attaches to a kernel tracepoint. The context is
+the tracepoint's record. For system calls use `*bpf.SyscallEnter` (`ID`,
+`Args[0..5]`) and `*bpf.SyscallExit` (`ID`, `Ret`). For other tracepoints,
+declare a struct that mirrors the format in
+`/sys/kernel/tracing/events/<group>/<name>/format`, starting with 8 bytes of
+common fields.
+
+`//bpf:raw_tracepoint name` gets the tracepoint's raw arguments in
+`ctx.Args`.
+
+`//bpf:tp_btf name` is the typed form of a raw tracepoint: see
+[Direct loads](#direct-loads).
+
+### Kprobes and uprobes
+
+`//bpf:kprobe func` runs when a kernel function is entered, `kretprobe` when
+it returns. The context is the CPU registers, `*bpf.Regs`, which is specific
+to the architecture: on amd64 the arguments are in `Di`, `Si`, `Dx`, `Cx`,
+`R8`, `R9` and the result in `Ax`; on arm64 they are in `X[0]`… and the
+result in `X[0]`.
+
+`//bpf:uprobe symbol` does the same for a function of a user-space program or
+library. The executable is given when attaching, or in the directive as
+`/path/to/binary:symbol`, which `AttachX("")` then uses.
+
+### fentry and fexit
+
+`//bpf:fentry func` and `//bpf:fexit func` attach to a kernel function with
+less overhead than a kprobe, and with typed arguments: see
+[Direct loads](#direct-loads). An fexit program finds the function's result
+after its arguments, in `ctx.Args[n]`.
+
+### Perf events
+
+`//bpf:perf_event` runs each time a perf event fires. `AttachX(hz)` opens a
+CPU clock event on every CPU at that frequency, which makes the program a
+sampling profiler. Record what was running with `bpf.StackID`:
+
+```go
+var (
+	stacks = bpf.NewStackMap(4096)
+	counts = make(map[int64]uint64, 4096)
+)
+
+//bpf:perf_event
+func sample(ctx *bpf.PerfEvent) int {
+	if id := bpf.StackID(ctx, &stacks, bpf.UserStack); id >= 0 {
+		counts[id]++
+	}
+	return 0
+}
+```
+
+## 3. Data: maps, channels and variables
+
+Everything the kernel side shares with userland is a package-level variable.
+
+### Maps
+
+```go
+var counts = make(map[uint32]uint64, 4096)
+```
+
+A package-level map becomes a BPF hash map with the given number of entries
+(1024 if you leave it out). Keys and values are integers, bools, arrays and
+structs of those. In kernel code:
+
+| Go                    | Behaviour                                          |
+| --------------------- | -------------------------------------------------- |
+| `v := m[k]`           | the value, or the zero value if the key is missing |
+| `v, ok := m[k]`       | as in Go                                           |
+| `m[k] = v`            | insert or replace                                  |
+| `m[k]++`, `m[k] += n` | a lookup followed by an update                     |
+| `delete(m, k)`        | remove                                             |
+
+Declare the map as `map[K]*V` to work on values in place:
+
+```go
+var stats = make(map[uint32]*Stat, 1024)
+
+if s := stats[pid]; s != nil {
+	s.Calls++                       // changes the value in the map
+} else {
+	stats[pid] = &Stat{Calls: 1}    // copies the struct into the map
+}
+```
+
+A lookup returns a pointer into the map or nil, and the nil check is
+required, as it is by the verifier.
+
+Userland gets `objs.Counts`, an `*rt.Map[K, V]`:
+
+```go
+v, ok := objs.Counts.Get(k)
+err := objs.Counts.Put(k, v)
+err = objs.Counts.Delete(k)
+for k, v := range objs.Counts.All() { … }
+```
+
+For a `map[K]*V`, the userland type is `rt.Map[K, V]`.
+
+### Map kinds
+
+A directive in the comment above the map selects another kind:
+
+| Directive                        | Kind                 | Notes                                                          |
+| -------------------------------- | -------------------- | -------------------------------------------------------------- |
+| none                             | hash                 |                                                                |
+| `//bpf:lru`                      | LRU hash             | the least recently used entry is evicted when full             |
+| `//bpf:percpu`                   | per-CPU hash         | every CPU has its own value per key                            |
+| `//bpf:lru` and `//bpf:percpu`   | per-CPU LRU hash     |                                                                |
+| `//bpf:array`                    | array                | keys are `uint32` indexes `0..n-1`, all present from the start |
+| `//bpf:array` and `//bpf:percpu` | per-CPU array        |                                                                |
+| `//bpf:lpm`                      | longest prefix match | see below                                                      |
+
+**Per-CPU maps** make counters exact without atomics: a program only touches
+the value of the CPU it runs on. Userland gets an `*rt.PerCPUMap[K, V]` whose
+`Get` and `All` return a slice with one value per CPU; `rt.Sum` adds up
+counters.
+
+**Array maps** cannot have entries deleted, and a lookup of an index in
+range always succeeds.
+
+**LPM maps** match the longest stored prefix. The key is a struct that starts
+with a `uint32` prefix length in bits:
+
+```go
+type Prefix struct {
+	Bits uint32
+	Addr [4]byte
+}
+
+//bpf:lpm
+var routes = make(map[Prefix]uint32, 1024)
+
+hop, ok := routes[Prefix{Bits: 32, Addr: addr}] // finds e.g. 10.1.0.0/16
+```
+
+Userland stores prefixes with `objs.Routes.Put(Prefix{Bits: 16, …}, hop)`.
+
+### Channels
+
+```go
+var events = make(chan Event, 1024)
+```
+
+A package-level channel becomes a ring buffer with room for that many
+elements. Kernel code can only send:
+
+```go
+events <- ev            // dropped if the buffer is full
+
+select {                // the same, noticing the drop
+case events <- ev:
+default:
+	lost++
+}
+```
+
+Userland gets `objs.Events`, a real `<-chan Event`. It is closed by
+`objs.Close()`.
+
+### Package-level variables
+
+```go
+var (
+	total   uint64
+	enabled bool   = true
+	limits  = [4]uint32{10, 100, 1000, 10000}
+	conf    struct{ MinUID, MaxUID uint32 }
+)
+```
+
+Variables of integer, bool, array and struct type live in memory that the
+kernel programs and userland share. Kernel code reads and writes them
+directly. Initial values must be built from constants: constant expressions
+and array or struct literals of them.
+
+Userland gets an `*rt.Var[T]` per variable, with `Load()` and `Store(v)`.
+Because the memory is shared, a `Store` is visible to the kernel at once.
+This is the way to pass configuration in and read counters out.
+
+A variable of an atomic type (`atomic.Uint64`) is seen from userland as the
+integer it holds.
+
+### Stack traces
+
+```go
+var stacks = bpf.NewStackMap(4096)
+
+id := bpf.StackID(ctx, &stacks, 0)              // kernel stack
+id  = bpf.StackID(ctx, &stacks, bpf.UserStack)  // user stack
+```
+
+`StackID` records the current stack and returns its id, or a negative error.
+Equal stacks get the same id, so the id can be a map key. Userland reads the
+return addresses with `objs.Stacks.Lookup(id)`. Addresses are not symbolised.
+
+## 4. Packets
+
+`ctx.Packet()` returns the packet as a `[]byte`. Every access is
+bounds-checked against the end of the packet, which is the check the verifier
+insists on; you do not write it yourself.
+
+```go
+pkt := ctx.Packet()
+proto := pkt[23]                              // one byte
+port := binary.BigEndian.Uint16(pkt[36:38])   // two bytes, big-endian
+tail := pkt[14:]                              // a sub-slice
+n := len(pkt)
+pkt[22]--                                     // XDP and TC may write
+```
+
+An access past the end of the packet is a run-time panic: the program ends
+and returns 0 (see section 7).
+
+### Headers as structs
+
+```go
+type ethhdr struct {
+	dst, src [6]byte
+	proto    uint16 // big-endian
+}
+
+eth := (*ethhdr)(unsafe.Pointer(&pkt[0]))
+if bits.ReverseBytes16(eth.proto) != 0x0800 {
+	return bpf.XDPPass
+}
+ip := (*iphdr)(unsafe.Pointer(&pkt[14]))
+ihl := int(ip.verIHL&0x0f) * 4
+tcp := (*tcphdr)(unsafe.Pointer(&pkt[14+ihl]))
+```
+
+The cast compiles to nothing; each field access is a bounds-checked packet
+access. Fields hold the bytes as they are on the wire, so multi-byte fields
+are big-endian: convert with `bits.ReverseBytes16`, `32` or `64`, the
+equivalents of `ntohs` and `ntohl`.
+
+### Loops over the packet
+
+The verifier must be able to bound every loop and every offset. Give loops
+over the packet a constant limit:
+
+```go
+for i, b := range pkt[14:54] { … }
+for i := 0; i < len(pkt) && i < 64; i++ { … }
+```
+
+A plain `range pkt` is rejected by the verifier.
+
+### Limits
+
+- `len` works on `ctx.Packet()` and on slices cut from it in the same
+  function, not on a slice received as a parameter.
+- Indexing a sub-slice is checked against the end of the packet, not the end
+  of the sub-slice.
+- Slices of anything other than the packet are not supported.
+
+## 5. Kernel structs
+
+To read a kernel data structure, declare a Go struct with the fields you need
+and mark it with the kernel struct's name:
+
+```go
+//bpf:kernel task_struct
+type task struct {
+	Pid        int32            // matched to "pid"
+	ProcessID  int32 `bpf:"tgid"`
+	Comm       [16]byte
+	RealParent *task            // matched to "real_parent"
+}
+
+t := bpf.CurrentTask[task]()
+parent := t.RealParent.ProcessID
+```
+
+- A field is matched to the kernel's by name: the `bpf:"…"` tag, or the Go
+  name in snake_case. Fields inside anonymous structs and unions are found.
+- You list only the fields you use. The layout of your struct does not matter:
+  the offset of every field is looked up in the running kernel's type
+  information when the program is loaded. One compiled program follows the
+  layout of whatever kernel it runs on.
+- `Load` fails with a clear error if the kernel has no such field or the
+  field has a different size. Bitfields are not supported.
+- Kernel memory is read-only.
+
+Pointers come from `bpf.CurrentTask[T]()`, from `bpf.Arg` (below), from
+pointer fields of other kernel structs, or from an address in a register or
+tracepoint argument through `bpf.KernelPointer[T](addr)`.
+
+By default a field read calls `bpf_probe_read_kernel`. A nil or bad pointer
+reads as zero.
+
+Reading kernel structs needs a kernel built with `CONFIG_DEBUG_INFO_BTF`
+(`/sys/kernel/btf/vmlinux` exists), which distribution kernels have.
+
+### Direct loads
+
+In `fentry`, `fexit` and `tp_btf` programs the kernel knows the type of every
+argument. Take pointer arguments with `bpf.Arg`:
+
+```go
+//bpf:kernel open_how
+type openHow struct{ Flags, Mode uint64 }
+
+// long do_sys_openat2(int dfd, const char __user *filename, struct open_how *how)
+//
+//bpf:fentry do_sys_openat2
+func open(ctx *bpf.Tracing) int {
+	dfd := int32(ctx.Args[0])
+	how := bpf.Arg[openHow](ctx, 2)
+	flags := how.Flags
+	…
+}
+```
+
+Reading a field through `bpf.Arg`, through `bpf.CurrentTask`, or through a
+pointer loaded from such a struct is then a single load instruction, with no
+helper call. The compiler falls back to the helper for arrays, run-time
+indexes, pointers that were passed to another function, and
+`bpf.KernelPointer`.
+
+## 6. The Go subset
+
+### Works
+
+- Integers of all sizes, bools, with Go's semantics: wraparound at the type's
+  width, signed and unsigned comparison, shifts by more than the width,
+  division.
+- Structs, arrays, nested as you like; pointers to them; `new`.
+- `if`, `for` (all forms), `switch`, `fallthrough`, `goto`, labeled `break`
+  and `continue`, `&&` and `||`.
+- `range` over an integer, an array, a pointer to an array, a package-level
+  table, and part of the packet.
+- Functions and methods (pointer and value receivers), generics, any number
+  of arguments and results, structs and arrays passed and returned by value.
+- `==` and `!=` on structs and arrays.
+- `min`, `max`, `len` of arrays, constants and `iota`.
+- `println` and `bpf.Printf` for debugging.
+- From the standard library: `sync/atomic` (Add, Load, Store, Swap,
+  CompareAndSwap, as functions and as the atomic types, for 32 and 64 bit
+  integers), `encoding/binary` (`BigEndian` and `LittleEndian` `Uint16`,
+  `Uint32`, `Uint64` on the packet), `math/bits.ReverseBytes16/32/64`,
+  `math/rand.Uint32` and `math/rand/v2.Uint32`.
+
+### Does not work, and what to do instead
+
+| Go                                                                             | Instead                                        |
+| ------------------------------------------------------------------------------ | ---------------------------------------------- |
+| strings                                                                        | fixed-size byte arrays; compare them with `==` |
+| slices other than the packet, `append`, `copy`, `make([]T)`                    | fixed-size arrays                              |
+| local maps and channels                                                        | package-level ones                             |
+| `range` over a map, `len(m)`                                                   | iterate from userland                          |
+| closures that capture variables                                                | a function with parameters                     |
+| `defer`                                                                        | call it before each return                     |
+| goroutines, receiving from a channel, `select` beyond the send-or-default form | none: a program runs to completion             |
+| interfaces, type switches                                                      | concrete types, generics                       |
+| floating point                                                                 | integers                                       |
+| recursion                                                                      | a bounded loop                                 |
+| `time`, `fmt`, `errors`, the rest of the standard library                      | the helpers in package `bpf`                   |
+
+Each of these is reported at compile time with its source position.
+
+### Limits that are not about the language
+
+- **Stack.** A function has 512 bytes of stack, and so does a chain of calls
+  in total. Large structs belong in a map or a package-level variable. The
+  compiler reports a function that does not fit.
+- **Loops.** The verifier simulates every iteration, so loops need a bound it
+  can see, and very long loops (hundreds of thousands of instructions in
+  total) are rejected.
+- **Code size.** The compiler keeps values in four registers and on the
+  stack; its output is larger than clang's.
+
+## 7. Where behaviour differs from Go
+
+The kernel side is real Go: it type-checks, and section 8 shows how to run it
+as an ordinary Go program. In the kernel a few things behave differently.
+
+- **Panics.** Where Go would panic (an index out of range, a division by
+  zero, reading past the end of the packet, an explicit `panic`), the program
+  stops and returns 0, wherever in the call chain that happens. For XDP, 0 is
+  `XDPAborted`. Nothing is printed.
+- **Channel sends never block.** When the ring buffer is full the element is
+  dropped. Use `select` with `default` to notice.
+- **Map updates can fail silently**, for example when the map is full.
+- **`m[k] = &v`** on a `map[K]*V` copies `v` into the map. Later changes to
+  `v` do not reach the map; changes through a pointer returned by a lookup
+  do.
+- **`m[k]++` and `n++` are not atomic.** They are a read followed by a write,
+  so two CPUs can lose an update. Use `sync/atomic` or a per-CPU map.
+- **Array maps.** `v, ok := m[i]` gives `ok == true` for every index in
+  range, and entries cannot be deleted.
+- **LPM maps** match prefixes; the same code run as plain Go matches keys
+  exactly.
+- **Kernel struct reads.** A nil or bad pointer reads as zero. As plain Go,
+  `bpf.CurrentTask` and `bpf.Arg` return nil.
+- **Sub-slices of the packet** are bounds-checked against the end of the
+  packet, not their own length.
+- **`println`** prints bools as 1 and 0.
+- **Byte order.** Only little-endian machines are supported.
+
+## 8. Debugging
+
+### When the compiler rejects the code
+
+Errors carry the source position and say what to use instead:
+
+```
+probe.go:23:2: goroutines are not supported in BPF
+probe.go:31:9: strings are not supported in BPF; use a fixed-size byte array
+```
+
+### When the verifier rejects the program
+
+`Load` returns the verifier's error. Print it with `%+v` to get the whole
+log, which quotes your Go source next to the instructions:
+
+```
+; bump(ctx) @ reject.go:17
+; ctx.IngressIfindex++ // the XDP context is read-only @ reject.go:8
+24: (63) *(u32 *)(r9 +12) = r8
+invalid bpf_context access off=12 size=4
+```
+
+The last lines name the problem; the source line above it says where. Common
+causes:
+
+| Message                                                          | Usual cause                                                                                      |
+| ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| `math between pkt pointer and register with unbounded min value` | a packet index the verifier cannot bound: mask it (`i & 63`) or compare it with a constant first |
+| `invalid mem access 'scalar'` on a packet                        | a slice used after `AdjustHead` or `AdjustTail`: call `Packet()` again                           |
+| `invalid bpf_context access`                                     | writing a read-only context field                                                                |
+| `BPF program is too large` or `infinite loop detected`           | a loop without a small constant bound                                                            |
+| `combined stack size … Too large`                                | too much stack across a chain of calls                                                           |
+| `unknown func`                                                   | a helper this program type may not call, or a kernel too old for it                              |
+
+`go2bpf -dump dir` shows the assembly, and `zbpf.go` shows it with source
+lines.
+
+### Printing
+
+```go
+bpf.Printf("pid %d comm %s flags 0x%x\n", pid, &comm, flags)
+println("got here", n)
+```
+
+The output goes to the kernel's trace pipe:
+
+```
+sudo cat /sys/kernel/tracing/trace_pipe
+```
+
+or `rt.Trace()` from Go. `bpf.Printf` takes a constant format with `%d`, `%x`,
+`%X`, `%c`, `%v` for integers and bools, `%s` for a pointer to a byte array
+holding a NUL-terminated string, and `%p`; widths and the flags `0`, `-`, `+`
+and space work. At most
+three values per call. The pipe is shared by the whole machine and printing
+is slow: remove it when done.
+
+### Running the kernel side as plain Go
+
+Because the kernel side is Go, it can run without a kernel. Package-level
+maps are Go maps, channels are Go channels, variables are variables, and the
+context constructors build a context around test data:
+
+```go
+//go:build bpf
+
+package main
+
+func TestCount(t *testing.T) {
+	pkt := make([]byte, 64)
+	pkt[12], pkt[13], pkt[23] = 0x08, 0x00, 17
+	if got := count(bpf.NewXDP(pkt)); got != bpf.XDPPass {
+		t.Fatal(got)
+	}
+	if c := packets[Proto{EtherType: 0x0800, IPProto: 17}]; c == nil || c.Packets != 1 {
+		t.Fatal(c)
+	}
+}
+```
+
+```
+go test -tags bpf ./...
+```
+
+`bpf.NewXDP` and `bpf.NewSKB` wrap a packet; `AdjustHead` and `AdjustTail`
+work on it. Helpers that ask the kernel something (`KtimeGetNs`,
+`GetCurrentPidTgid`, …) return zero, and kernel struct pointers are nil, so
+logic that depends on them cannot be tested this way. `bpf.Printf` and
+`println` write to standard error.
+
+gopls, `go vet` and other tools work on the kernel side when given
+`-tags bpf`.
+
+## 9. Reference
+
+### Directives
+
+On a function, as listed in section 2: `xdp`, `tc`, `cgroup_skb`,
+`cgroup_sock_addr`, `tracepoint`, `raw_tracepoint`, `tp_btf`, `kprobe`,
+`kretprobe`, `fentry`, `fexit`, `uprobe`, `uretprobe`, `perf_event`.
+
+On a package-level map: `lru`, `percpu`, `array`, `lpm`.
+
+On a struct type: `kernel name`.
+
+Anywhere in the package: `license X`.
+
+### Package bpf: helpers
+
+| Function                                                         | Returns                                                    |
+| ---------------------------------------------------------------- | ---------------------------------------------------------- |
+| `KtimeGetNs()`, `KtimeGetBootNs()`, `KtimeGetCoarseNs()`         | time since boot in nanoseconds                             |
+| `Jiffies64()`                                                    | the kernel's jiffies counter                               |
+| `GetCurrentPidTgid()`                                            | `tgid<<32 \| pid` (process id in the high half)            |
+| `GetCurrentUidGid()`                                             | `gid<<32 \| uid`                                           |
+| `GetCurrentComm(&buf)`                                           | fills a `[16]byte` with the task's name                    |
+| `GetCurrentCgroupID()`, `GetCurrentAncestorCgroupID(level)`      | cgroup v2 ids                                              |
+| `GetSmpProcessorID()`, `GetNumaNodeID()`                         | where the program runs                                     |
+| `CurrentTask[T]()`                                               | the current `task_struct` as a `//bpf:kernel` struct       |
+| `Arg[T](ctx, i)`                                                 | a typed pointer argument (fentry, fexit, tp_btf)           |
+| `KernelPointer[T](addr)`                                         | an address as a pointer to a `//bpf:kernel` struct         |
+| `ProbeReadKernel(&dst, addr)`, `ProbeReadUser(&dst, addr)`       | copies memory into `dst`                                   |
+| `ProbeReadKernelStr(&dst, addr)`, `ProbeReadUserStr(&dst, addr)` | copies a NUL-terminated string                             |
+| `StackID(ctx, &stacks, flags)`                                   | the id of the current stack trace                          |
+| `SendSignal(sig)`                                                | sends a signal to the current task                         |
+| `Redirect(ifindex, flags)`                                       | the verdict that sends the packet out of another interface |
+| `Printf(format, values…)`                                        | debug output                                               |
+
+Which helpers a program may call depends on its type; the verifier says
+`unknown func` otherwise. The tracing helpers (pid, comm, task, probe reads,
+stacks) are for tracing programs; `Redirect` is for XDP and TC.
+
+### Package bpf: contexts
+
+| Type                       | Fields and methods                                                                              |
+| -------------------------- | ----------------------------------------------------------------------------------------------- |
+| `XDP`                      | `Packet()`, `AdjustHead`, `AdjustTail`, `IngressIfindex`, `RxQueueIndex`, `EgressIfindex`       |
+| `SKB`                      | `Packet()`, `Len`, `Mark`, `Priority`, `Protocol`, `Ifindex`, `IngressIfindex`, `Hash`, `CB`, … |
+| `SockAddr`                 | `UserFamily`, `UserIP4`, `UserIP6`, `UserPort`, `Family`, `Type`, `Protocol`                    |
+| `SyscallEnter`             | `ID`, `Args`                                                                                    |
+| `SyscallExit`              | `ID`, `Ret`                                                                                     |
+| `RawTracepoint`, `Tracing` | `Args`                                                                                          |
+| `Regs`                     | the registers of the architecture                                                               |
+| `PerfEvent`                | `Regs`, `SamplePeriod`, `Addr`                                                                  |
+
+### Package rt: the userland side
+
+| Type or function          | Use                                          |
+| ------------------------- | -------------------------------------------- |
+| `Map[K, V]`               | `Get`, `Put`, `Delete`, `All`, `Raw`         |
+| `PerCPUMap[K, V]`         | the same with one value per CPU; `CPUs`      |
+| `Sum(values)`             | adds up per-CPU counters                     |
+| `Var[T]`                  | `Load`, `Store`                              |
+| `StackMap`                | `Lookup(id)`, `Delete(id)`                   |
+| `Trace()`                 | opens the trace pipe                         |
+| `AttachProfile(prog, hz)` | attaches a perf event program to a CPU clock |
+
+`Raw()` gives the underlying cilium/ebpf map for anything these do not cover.
+
+### Kernel versions
+
+The compiler targets recent kernels. Features and the first Linux release
+that has them:
+
+| Feature                                                        | Linux         |
+| -------------------------------------------------------------- | ------------- |
+| ring buffers (channels)                                        | 5.8           |
+| package-level variables                                        | 5.5           |
+| kernel struct access, fentry, fexit, tp_btf                    | 5.5, with BTF |
+| `atomic.Swap`, `CompareAndSwap`, and `Add` used for its result | 5.12          |
+| tcx attach (`//bpf:tc`)                                        | 6.6           |
+
+The tests have been run on Linux 6.18 on amd64. Other kernels and arm64 are
+covered by the CI workflow but had not been run when this was written.
