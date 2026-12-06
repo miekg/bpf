@@ -1,15 +1,14 @@
 module github.com/miekg/bpf
 
-go 1.23.2
+go 1.27.4
 
 require (
-	github.com/cilium/ebpf v0.16.0
-	golang.org/x/tools v0.26.1-0.20241023200604-1f162c6c5be3
+	github.com/cilium/ebpf v0.22.0
+	golang.org/x/tools v0.53.0
 )
 
 require (
-	golang.org/x/exp v0.0.0-20230224173230-c95f2b4c22f2 // indirect
-	golang.org/x/mod v0.21.0 // indirect
-	golang.org/x/sync v0.8.0 // indirect
-	golang.org/x/sys v0.26.0 // indirect
+	golang.org/x/mod v0.43.0 // indirect
+	golang.org/x/sync v0.25.0 // indirect
+	golang.org/x/sys v0.50.0 // indirect
 )

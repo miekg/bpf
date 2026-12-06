@@ -1,0 +1,114 @@
+package rt
+
+import (
+	"errors"
+	"fmt"
+
+	"github.com/cilium/ebpf/asm"
+	"github.com/cilium/ebpf/btf"
+)
+
+// FieldRef names a field of a kernel struct. Size, when not zero, is the
+// size the program assumes for the field.
+type FieldRef struct {
+	Struct string
+	Member string
+	Size   uint32
+}
+
+// Relo marks the instruction at index Insn as adding the offset of a kernel
+// struct field (or of a chain of nested fields) to a pointer. The compiler
+// leaves the offset out; Relocate fills it in.
+type Relo struct {
+	Insn   int
+	Fields []FieldRef
+}
+
+// Relocate resolves the kernel struct field offsets used by a program
+// against the BTF of the running kernel and patches them into insns. This is
+// what lets one compiled program run on kernels with different struct
+// layouts.
+func Relocate(insns asm.Instructions, relos []Relo) error {
+	if len(relos) == 0 {
+		return nil
+	}
+	spec, err := btf.LoadKernelSpec()
+	if err != nil {
+		return fmt.Errorf("reading kernel structs needs the kernel's type information (CONFIG_DEBUG_INFO_BTF): %w", err)
+	}
+	for _, r := range relos {
+		if r.Insn < 0 || r.Insn >= len(insns) {
+			return fmt.Errorf("relocation for instruction %d is out of range", r.Insn)
+		}
+		var sum uint32
+		for _, f := range r.Fields {
+			off, err := fieldOffset(spec, f)
+			if err != nil {
+				return err
+			}
+			sum += off
+		}
+		insns[r.Insn].Constant += int64(sum)
+	}
+	return nil
+}
+
+func members(t btf.Type) []btf.Member {
+	switch t := btf.UnderlyingType(t).(type) {
+	case *btf.Struct:
+		return t.Members
+	case *btf.Union:
+		return t.Members
+	}
+	return nil
+}
+
+// find looks for a member by name, descending into anonymous structs and
+// unions as C does.
+func find(ms []btf.Member, name string) (btf.Member, uint32, bool) {
+	for _, m := range ms {
+		if m.Name == name {
+			return m, m.Offset.Bytes(), true
+		}
+		if m.Name == "" {
+			if inner, off, ok := find(members(m.Type), name); ok {
+				return inner, m.Offset.Bytes() + off, true
+			}
+		}
+	}
+	return btf.Member{}, 0, false
+}
+
+func fieldOffset(spec *btf.Spec, f FieldRef) (uint32, error) {
+	candidates, err := spec.AnyTypesByName(f.Struct)
+	if errors.Is(err, btf.ErrNotFound) {
+		return 0, fmt.Errorf("the kernel has no struct or union named %s", f.Struct)
+	}
+	if err != nil {
+		return 0, fmt.Errorf("kernel struct %s: %w", f.Struct, err)
+	}
+	for _, t := range candidates {
+		ms := members(t)
+		if ms == nil {
+			continue
+		}
+		m, off, ok := find(ms, f.Member)
+		if !ok {
+			return 0, fmt.Errorf("kernel struct %s has no field %s on this kernel", f.Struct, f.Member)
+		}
+		if m.BitfieldSize != 0 {
+			return 0, fmt.Errorf("kernel field %s.%s is a bitfield, which is not supported", f.Struct, f.Member)
+		}
+		if f.Size != 0 {
+			size, err := btf.Sizeof(m.Type)
+			if err != nil {
+				return 0, fmt.Errorf("kernel field %s.%s: %w", f.Struct, f.Member, err)
+			}
+			if uint32(size) != f.Size {
+				return 0, fmt.Errorf("kernel field %s.%s is %d bytes on this kernel, but the Go field is %d bytes", f.Struct, f.Member, size, f.Size)
+			}
+		}
+		return off, nil
+	}
+	return 0, fmt.Errorf("the kernel has no struct or union named %s", f.Struct)
+}
