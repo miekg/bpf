@@ -1,5 +1,5 @@
-// Package rt is the userland side of go2bpf: typed views of the maps and
-// channels that a kernel-side package declares.
+// Package rt (run-time) is the userland side of go2bpf: typed views of the maps and channels that a
+// kernel-side package declares.
 //
 // It is used by the code go2bpf generates and builds on cilium/ebpf.
 package rt
@@ -15,8 +15,8 @@ import (
 	"github.com/cilium/ebpf/ringbuf"
 )
 
-// bytesOf returns the memory of v. Kernel programs compiled by go2bpf use
-// Go's own struct layout, so keys and values are exchanged as raw memory.
+// bytesOf returns the memory of v. Kernel programs compiled by go2bpf use Go's own struct layout, so keys and
+// values are exchanged as raw memory.
 func bytesOf[T any](v *T) []byte {
 	return unsafe.Slice((*byte)(unsafe.Pointer(v)), unsafe.Sizeof(*v))
 }
@@ -26,8 +26,7 @@ type Map[K, V any] struct {
 	m *ebpf.Map
 }
 
-// NewMap wraps m, checking that K and V have the sizes the map was created
-// with.
+// NewMap wraps m, checking that K and V have the sizes the map was created with.
 func NewMap[K, V any](m *ebpf.Map) *Map[K, V] {
 	var k K
 	var v V
@@ -61,8 +60,8 @@ func (m *Map[K, V]) Delete(k K) error {
 	return err
 }
 
-// All iterates over the map, like for k, v := range m. Entries changed by
-// the kernel during the iteration may be seen or missed.
+// All iterates over the map, like for k, v := range m. Entries changed by the kernel during the iteration may
+// be seen or missed.
 func (m *Map[K, V]) All() iter.Seq2[K, V] {
 	return func(yield func(K, V) bool) {
 		var k K
@@ -76,8 +75,7 @@ func (m *Map[K, V]) All() iter.Seq2[K, V] {
 	}
 }
 
-// Chan is the userland end of a kernel-side chan T. Events the kernel
-// program sends arrive on C.
+// Chan is the userland end of a kernel-side chan T. Events the kernel program sends arrive on C.
 type Chan[T any] struct {
 	C <-chan T
 
@@ -86,8 +84,7 @@ type Chan[T any] struct {
 	done chan struct{}
 }
 
-// NewChan starts reading the ring buffer m and delivering its records on C.
-// C is closed after Close.
+// NewChan starts reading the ring buffer m and delivering its records on C. C is closed after Close.
 func NewChan[T any](m *ebpf.Map) (*Chan[T], error) {
 	rd, err := ringbuf.NewReader(m)
 	if err != nil {

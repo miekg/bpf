@@ -1,11 +1,11 @@
 # go2bpf
 
-Write the kernel side of an eBPF program in ordinary Go. `go2bpf` compiles it
-straight to eBPF instructions and generates the userland loader. There is no C,
-no clang and no LLVM: the pipeline is `go/types` → `go/ssa` → `cilium/ebpf/asm`.
+Write the kernel side of an eBPF program in ordinary Go. `go2bpf` compiles it straight to eBPF instructions
+and generates the userland loader. There is no C, no clang and no LLVM: the pipeline is `go/types` → `go/ssa`
+→ `cilium/ebpf/asm`.
 
-This is a prototype. It compiles and runs the examples and tests below on a
-real kernel; see [Limits](#limits) for what it does not do yet.
+This is a prototype. It compiles and runs the examples and tests below on a real kernel; see [Limits](#limits)
+for what it does not do yet.
 
 ## What it looks like
 
@@ -103,7 +103,7 @@ unit-tests an XDP program with no kernel involved.
 | Go                                                                                                                 | BPF                                                                                         |
 | ------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------- |
 | `var m = make(map[K]V, n)` at package level                                                                        | hash map with `n` entries (`//bpf:lru` above it for an LRU map), with BTF for key and value |
-| `//bpf:percpu` above a map | per-CPU hash map: every CPU has its own value, so `m[k]++` never loses a count |
+| `//bpf:percpu` above a map                                                                                         | per-CPU hash map: every CPU has its own value, so `m[k]++` never loses a count              |
 | `v := m[k]`, `v, ok := m[k]`                                                                                       | `bpf_map_lookup_elem`; a missing key gives the zero value, as in Go                         |
 | `m[k] = v`, `m[k]++`, `delete(m, k)`                                                                               | `bpf_map_update_elem`, `bpf_map_delete_elem`                                                |
 | `map[K]*V`: `p := m[k]; if p != nil { p.N++ }`                                                                     | the pointer into the map value; the nil check is the one the verifier demands               |
@@ -113,16 +113,16 @@ unit-tests an XDP program with no kernel involved.
 | `var n uint64`, `var conf struct{...}`, `var hist [8]uint32` at package level                                      | global data: one array map, accessed directly by the program and memory-mapped by userland  |
 | `//bpf:kernel task_struct` on a struct, then `p.Field`                                                             | `bpf_probe_read_kernel` at a field offset resolved from kernel BTF at load time             |
 | structs, arrays, pointers to locals                                                                                | stack memory with Go's own layout                                                           |
-| `a == b`, `a != b` on structs and arrays | field-by-field comparison in memory; padding is ignored, as in Go |
+| `a == b`, `a != b` on structs and arrays                                                                           | field-by-field comparison in memory; padding is ignored, as in Go                           |
 | `pkt := ctx.Packet()`, `pkt[i]`, `pkt[a:b]`, `len(pkt)`                                                            | packet access; Go's bounds check becomes the `data_end` check                               |
 | `binary.BigEndian.Uint16(pkt[12:14])` and friends                                                                  | bounds-checked load plus byte swap                                                          |
 | `atomic.AddUint64(&x, 1)`                                                                                          | atomic add instruction                                                                      |
 | `rand.Uint32()`                                                                                                    | `bpf_get_prandom_u32`                                                                       |
-| calling another function in the package, with several results or structs by value | BPF-to-BPF call; results that do not fit a register are stored in the caller's frame |
+| calling another function in the package, with several results or structs by value                                  | BPF-to-BPF call; results that do not fit a register are stored in the caller's frame        |
 | `if`, `for`, `switch`, `&&`, `                                                                                     |                                                                                             | `   | jumps; loops must be bounded for the verifier |
 | a run-time panic (index out of range, division by zero)                                                            | the program returns 0, which is `XDP_ABORTED` for XDP                                       |
 | `//bpf:xdp`, `//bpf:tracepoint group/name`, `//bpf:raw_tracepoint name`, `//bpf:kprobe sym`, `//bpf:kretprobe sym` | program type and attach point                                                               |
-| `//bpf:fentry func`, `//bpf:fexit func`, `//bpf:tp_btf name` | BTF-typed tracing programs: arguments are typed, kernel struct fields are plain loads |
+| `//bpf:fentry func`, `//bpf:fexit func`, `//bpf:tp_btf name`                                                       | BTF-typed tracing programs: arguments are typed, kernel struct fields are plain loads       |
 
 Integer semantics follow Go, not C: fixed-width wraparound, signed and
 unsigned comparisons, shifts by 64 or more, division by zero.
@@ -334,11 +334,11 @@ The module path `github.com/miekg/bpf` is a placeholder. To rename it, change
 
 ## Layout of this repository
 
-| Path             | Contents                                                                                                                            |
-| ---------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
-| `cmd/go2bpf`     | the command                                                                                                                         |
-| `compiler`       | loading (`compiler.go`), code generation (`gen.go`, `calls.go`), register allocation (`regalloc.go`), the userland file (`emit.go`) |
-| `bpf`            | kernel-side API: context types and helpers, as plain Go stubs                                                                       |
-| `rt`             | userland runtime: `Map[K, V]`, `Chan[T]`, `Var[T]`, kernel field relocation, BTF from Go types                                      |
-| `examples` | `execsnoop` (tracepoint, kernel struct, variables), `xdpcount` (XDP) and `syscount` (tp_btf, per-CPU map, direct kernel struct loads) |
-| `internal/tests` | programs used by the compiler tests                                                                                                 |
+| Path             | Contents                                                                                                                              |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| `cmd/go2bpf`     | the command                                                                                                                           |
+| `compiler`       | loading (`compiler.go`), code generation (`gen.go`, `calls.go`), register allocation (`regalloc.go`), the userland file (`emit.go`)   |
+| `bpf`            | kernel-side API: context types and helpers, as plain Go stubs                                                                         |
+| `rt`             | userland runtime: `Map[K, V]`, `Chan[T]`, `Var[T]`, kernel field relocation, BTF from Go types                                        |
+| `examples`       | `execsnoop` (tracepoint, kernel struct, variables), `xdpcount` (XDP) and `syscount` (tp_btf, per-CPU map, direct kernel struct loads) |
+| `internal/tests` | programs used by the compiler tests                                                                                                   |
