@@ -74,4 +74,4 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86
       - run: sudo chmod 0666 /dev/kvm
       - name: Test on Linux ${{ matrix.kernel }}
-        run: vimto -kernel :${{ matrix.kernel }} -- go test -count 1 -v ./compiler ./rt
+        run: vimto -kernel ghcr.io/cilium/ci-kernels:${{ matrix.kernel }} -- go test -count 1 -v ./compiler ./rt
