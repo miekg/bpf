@@ -289,6 +289,7 @@ go build ./examples/hello     && sudo ./hello
 go build ./examples/execsnoop && sudo ./execsnoop
 go build ./examples/syscount  && sudo ./syscount
 go build ./examples/xdpcount  && sudo ./xdpcount lo
+go build ./examples/mmsgcount && sudo ./mmsgcount
 sudo go test ./compiler ./rt     # loads programs into the running kernel
 ```
 
@@ -306,14 +307,16 @@ constants `BPFPkg` (compiler/compiler.go) and `rtPkg` (compiler/emit.go).
 
 ## Layout of this repository
 
-| Path             | Contents                                                                                                                                                                                             |
-| ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `cmd/go2bpf`     | the command                                                                                                                                                                                          |
-| `compiler`       | loading (`compiler.go`), code generation (`gen.go`, `calls.go`), register allocation (`regalloc.go`), the userland file (`emit.go`)                                                                  |
-| `bpf`            | kernel-side API: context types and helpers, as plain Go stubs                                                                                                                                        |
-| `rt`             | userland runtime: `Map[K, V]`, `Chan[T]`, `Var[T]`, kernel field relocation, BTF from Go types                                                                                                       |
-| `compiler`       | loading (`compiler.go`), code generation (`gen.go`, `calls.go`), register allocation (`regalloc.go`), the userland file (`emit.go`)                                                                  |
-| `bpf`            | kernel-side API: context types and helpers, as plain Go stubs                                                                                                                                        |
-| `rt`             | userland runtime: `Map[K, V]`, `Chan[T]`, `Var[T]`, kernel field relocation, BTF from Go types                                                                                                       |
-| `examples`       | `hello` (the smallest program: a tracepoint and `bpf.Printf`), `execsnoop` (tracepoint, kernel struct, variables), `xdpcount` (XDP) and `syscount` (tp_btf, per-CPU map, direct kernel struct loads) |
-| `internal/tests` | programs used by the compiler tests                                                                                                                                                                  |
+| Path             | Contents                                                                                                                                                                                                                                                                   |
+| ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `cmd/go2bpf`     | the command                                                                                                                                                                                                                                                                |
+| `compiler`       | loading (`compiler.go`), code generation (`gen.go`, `calls.go`), register allocation (`regalloc.go`), the userland file (`emit.go`)                                                                                                                                        |
+| `bpf`            | kernel-side API: context types and helpers, as plain Go stubs                                                                                                                                                                                                              |
+| `rt`             | userland runtime: `Map[K, V]`, `Chan[T]`, `Var[T]`, kernel field relocation, BTF from Go types                                                                                                                                                                             |
+| `compiler`       | loading (`compiler.go`), code generation (`gen.go`, `calls.go`), register allocation (`regalloc.go`), the userland file (`emit.go`)                                                                                                                                        |
+| `bpf`            | kernel-side API: context types and helpers, as plain Go stubs                                                                                                                                                                                                              |
+| `compiler`       | loading (`compiler.go`), code generation (`gen.go`, `calls.go`), register allocation (`regalloc.go`), the userland file (`emit.go`)                                                                                                                                        |
+| `bpf`            | kernel-side API: context types and helpers, as plain Go stubs                                                                                                                                                                                                              |
+| `rt`             | userland runtime: `Map[K, V]`, `Chan[T]`, `Var[T]`, kernel field relocation, BTF from Go types                                                                                                                                                                             |
+| `examples`       | `hello` (the smallest program: a tracepoint and `bpf.Printf`), `execsnoop` (tracepoint, kernel struct, variables), `xdpcount` (XDP), `syscount` (tp_btf, per-CPU map, direct kernel struct loads) and `mmsgcount` (syscall exit tracepoints, a histogram in a per-CPU map) |
+| `internal/tests` | programs used by the compiler tests                                                                                                                                                                                                                                        |
