@@ -469,7 +469,7 @@ func TestUnsupported(t *testing.T) {
 // TestExamples compiles the examples, loads them (which runs the verifier)
 // and checks that the checked-in generated files are current.
 func TestExamples(t *testing.T) {
-	for _, dir := range []string{"../examples/execsnoop", "../examples/xdpcount", "../examples/syscount"} {
+	for _, dir := range []string{"../examples/execsnoop", "../examples/xdpcount", "../examples/syscount", "../examples/hello"} {
 		r, _ := load(t, dir)
 		src, err := r.Generate()
 		if err != nil {
