@@ -32,7 +32,7 @@ func clamp(x, lo, hi int32) int32 {
 
 func sum(p []byte, n int) uint32 {
 	var s uint32
-	for i := 0; i < n; i++ {
+	for i := range n {
 		s += uint32(p[i]) << (uint(i) & 7)
 	}
 	return s
@@ -41,7 +41,7 @@ func sum(p []byte, n int) uint32 {
 func fill(p *pair, x uint8) {
 	p.a = uint16(x) * 300
 	p.b = -int32(x) * 70000
-	for i := 0; i < 4; i++ {
+	for i := range 4 {
 		p.c[i] = x + uint8(i)*77
 	}
 }
@@ -92,7 +92,7 @@ func Run(ctx *bpf.XDP) uint32 {
 
 	// Parallel assignment in a loop: both variables change at once.
 	x, y := uint32(a), uint32(w)
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		x, y = y, x+y
 	}
 	h = mix(h, uint64(x)<<32|uint64(y))

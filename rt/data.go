@@ -96,8 +96,8 @@ func btfOf(t reflect.Type) (btf.Type, bool) {
 		}, true
 	case reflect.Struct:
 		st := &btf.Struct{Name: btfName(t.Name()), Size: size}
-		for i := 0; i < t.NumField(); i++ {
-			f := t.Field(i)
+		for f := range t.Fields() {
+			f := f
 			ft, ok := btfOf(f.Type)
 			if !ok {
 				return nil, false

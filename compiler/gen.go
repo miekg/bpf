@@ -253,8 +253,8 @@ func (g *fgen) slotSize(t types.Type) int {
 	case kTuple:
 		tup := t.Underlying().(*types.Tuple)
 		n := 0
-		for i := 0; i < tup.Len(); i++ {
-			n += g.slotSize(tup.At(i).Type())
+		for v := range tup.Variables() {
+			n += g.slotSize(v.Type())
 		}
 		return n
 	}

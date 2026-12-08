@@ -251,7 +251,6 @@ func (g *fgen) tracePrintk(format string, vals []ssa.Value) {
 	// Addresses need scratch registers to compute, so do those first.
 	load := make([]func(r asm.Register), len(vals))
 	for i, a := range vals {
-		a := a
 		if g.kindOf(a.Type()) != kScalar {
 			g.errorf("%s", why(a.Type()))
 			return

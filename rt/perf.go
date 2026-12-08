@@ -72,7 +72,7 @@ func AttachProfile(prog *ebpf.Program, hz int) (io.Closer, error) {
 	attr.Size = uint32(unsafe.Sizeof(attr))
 
 	p := &profile{}
-	for cpu := 0; cpu < cpus; cpu++ {
+	for cpu := range cpus {
 		// pid -1 with a CPU: everything that runs on that CPU.
 		fd, _, errno := syscall.Syscall6(syscall.SYS_PERF_EVENT_OPEN,
 			uintptr(unsafe.Pointer(&attr)), ^uintptr(0), uintptr(cpu), ^uintptr(0), perfFlagFDCloexec, 0)
