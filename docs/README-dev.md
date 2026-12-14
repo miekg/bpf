@@ -113,6 +113,7 @@ test`. `examples/xdpcount/probe_test.go` unit-tests an XDP program with no kerne
 | `a == b`, `a != b` on structs and arrays                                                                           | field-by-field comparison in memory; padding is ignored, as in Go                           |
 | `pkt := ctx.Packet()`, `pkt[i]`, `pkt[a:b]`, `len(pkt)`                                                            | packet access; Go's bounds check becomes the `data_end` check                               |
 | `binary.BigEndian.Uint16(pkt[12:14])` and friends                                                                  | bounds-checked load plus byte swap                                                          |
+| `binary.BigEndian.PutUint16(pkt[12:], x)` and friends                                                              | byte swap plus bounds-checked store                                                         |
 | `atomic.AddUint64(&x, 1)`                                                                                          | atomic add instruction                                                                      |
 | `rand.Uint32()`                                                                                                    | `bpf_get_prandom_u32`                                                                       |
 | calling another function in the package, with several results or structs by value                                  | BPF-to-BPF call; results that do not fit a register are stored in the caller's frame        |

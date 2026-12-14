@@ -55,6 +55,13 @@ var intrinsics = map[string]intrinsic{
 	"(encoding/binary.littleEndian).Uint16": byteOrder(2, false),
 	"(encoding/binary.littleEndian).Uint32": byteOrder(4, false),
 	"(encoding/binary.littleEndian).Uint64": byteOrder(8, false),
+
+	"(encoding/binary.bigEndian).PutUint16":    putByteOrder(2, true),
+	"(encoding/binary.bigEndian).PutUint32":    putByteOrder(4, true),
+	"(encoding/binary.bigEndian).PutUint64":    putByteOrder(8, true),
+	"(encoding/binary.littleEndian).PutUint16": putByteOrder(2, false),
+	"(encoding/binary.littleEndian).PutUint32": putByteOrder(4, false),
+	"(encoding/binary.littleEndian).PutUint64": putByteOrder(8, false),
 }
 
 func (g *fgen) result(v *ssa.Call) {
@@ -339,6 +346,24 @@ func byteOrder(size int64, big bool) intrinsic {
 			g.emit(asm.HostTo(asm.BE, d, asmSize(size)))
 		}
 		g.set(v, d)
+	}
+}
+
+// putByteOrder compiles binary.BigEndian.PutUint16(pkt[n:], x) and friends
+// to a bounds-checked packet store.
+func putByteOrder(size int64, big bool) intrinsic {
+	return func(g *fgen, v *ssa.Call, args []ssa.Value) {
+		s, x := args[len(args)-2], args[len(args)-1]
+		if g.kindOf(s.Type()) != kSlice {
+			g.errorf("encoding/binary only works on packet slices in BPF")
+			return
+		}
+		g.reg(x, asm.R1)
+		if big {
+			g.emit(asm.HostTo(asm.BE, asm.R1, asmSize(size)))
+		}
+		base, off := g.ea(addr{kind: aPkt, base: s}, size)
+		g.emit(asm.StoreMem(base, off, asm.R1, asmSize(size)))
 	}
 }
 

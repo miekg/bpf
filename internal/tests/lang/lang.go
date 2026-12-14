@@ -3,6 +3,7 @@
 package lang
 
 import (
+	"encoding/binary"
 	"math/bits"
 	"unsafe"
 
@@ -253,6 +254,17 @@ func headers(h uint64, pkt []byte) uint64 {
 	tcp.dport = bits.ReverseBytes16(8080)
 	h = mix(h, uint64(pkt[22])+uint64(pkt[0])<<8+uint64(pkt[14+ihl+3])<<16)
 	h = mix(h, uint64(ttlOf(ip)))
+
+	// Writing numbers into the packet in either byte order, at a constant
+	// and at a run-time offset.
+	n := int(pkt[1] & 7)
+	binary.BigEndian.PutUint16(pkt[40:], uint16(h))
+	binary.BigEndian.PutUint32(pkt[42+n:], uint32(h>>8))
+	binary.LittleEndian.PutUint64(pkt[50:], h)
+	binary.LittleEndian.PutUint16(pkt[58:60], 0xbeef)
+	for i := 40; i < 60; i++ {
+		h = mix(h, uint64(pkt[i]))
+	}
 	return h
 }
 

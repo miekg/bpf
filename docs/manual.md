@@ -390,6 +390,7 @@ port := binary.BigEndian.Uint16(pkt[36:38])   // two bytes, big-endian
 tail := pkt[14:]                              // a sub-slice
 n := len(pkt)
 pkt[22]--                                     // XDP and TC may write
+binary.BigEndian.PutUint16(pkt[36:], 8080)    // write two bytes, big-endian
 ```
 
 An access past the end of the packet is a run-time panic: the program ends and returns 0 (see section 7).
@@ -506,10 +507,11 @@ run-time indexes, pointers that were passed to another function, and `bpf.Kernel
 - `==` and `!=` on structs and arrays.
 - `min`, `max`, `len` of arrays, constants and `iota`.
 - `println` and `bpf.Printf` for debugging.
-- From the standard library: `sync/atomic` (Add, Load, Store, Swap, CompareAndSwap, as functions and as the
-  atomic types, for 32 and 64 bit integers), `encoding/binary` (`BigEndian` and `LittleEndian` `Uint16`,
-  `Uint32`, `Uint64` on the packet), `math/bits.ReverseBytes16/32/64`, `math/rand.Uint32` and
-  `math/rand/v2.Uint32`.
+- From the standard library: `sync/atomic` (Add, Load, Store, Swap,
+  CompareAndSwap, as functions and as the atomic types, for 32 and 64 bit
+  integers), `encoding/binary` (`BigEndian` and `LittleEndian` `Uint16`,
+  `Uint32`, `Uint64` and their `Put` counterparts, on the packet), `math/bits.ReverseBytes16/32/64`,
+  `math/rand.Uint32` and `math/rand/v2.Uint32`.
 
 ### Does not work, and what to do instead
 
