@@ -665,9 +665,10 @@ func TestLineInfo(t *testing.T) {
 	}
 	log := fmt.Sprintf("%+v", ve)
 	t.Logf("\n%s", log)
+	// Older kernels quote the source without the file and line suffix.
 	for _, want := range []string{
-		"; ctx.IngressIfindex++ // the XDP context is read-only @ reject.go:8",
-		"; bump(ctx) @ reject.go:17",
+		"; ctx.IngressIfindex++ // the XDP context is read-only",
+		"; bump(ctx)",
 	} {
 		if !strings.Contains(log, want) {
 			t.Errorf("the verifier log does not quote %q", want)
