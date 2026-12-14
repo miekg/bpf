@@ -71,7 +71,7 @@ jobs:
         with:
           go-version-file: go.mod
       - run: go generate ./examples/...
-      - run: go install lmb.io/vimto@latest
+      - run: go install github.com/go-vimto/vimto@latest
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-x86
       - run: sudo chmod 0666 /dev/kvm
       - name: Test on Linux ${{ matrix.kernel }}
