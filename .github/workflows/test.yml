@@ -50,9 +50,8 @@ jobs:
   # The same tests on older kernels, each booted in a virtual machine by
   # vimto (https://github.com/lmb/vimto), as cilium/ebpf's own CI does.
   #
-  # This job has not been run yet. It is allowed to fail until it has been
-  # seen to work: the tests may need adjusting for what old kernels lack,
-  # and they need the Go toolchain inside the virtual machine.
+  # This job is allowed to fail until it has been seen to work: the tests may
+  # need adjusting for what old kernels lack.
   kernels:
     needs: build
     continue-on-error: true
@@ -74,4 +73,4 @@ jobs:
       - name: Test on Linux ${{ matrix.kernel }}
         env:
           CGO_ENABLED: 0
-        run: vimto -kernel ghcr.io/cilium/ci-kernels:${{ matrix.kernel }} -- go test -count 1 -v ./compiler ./rt
+        run: vimto -sudo -memory size=2G -kernel ghcr.io/cilium/ci-kernels:${{ matrix.kernel }} -- go test -count 1 -v ./compiler ./rt
