@@ -58,7 +58,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        kernel: ["6.12", "6.6", "6.1", "5.15"]
+        kernel: ["6.12", "7.3"]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
