@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	maps0 "maps"
 	"math/rand"
 	"net"
 	"os"
@@ -57,8 +58,7 @@ func load(t *testing.T, dir string) (*Result, *ebpf.Collection) {
 		Programs: ebpf.ProgramOptions{LogLevel: ebpf.LogLevelBranch},
 	})
 	if err != nil {
-		var ve *ebpf.VerifierError
-		if errors.As(err, &ve) {
+		if ve, ok := errors.AsType[*ebpf.VerifierError](err); ok {
 			t.Fatalf("verifier rejected the program:\n%+v", ve)
 		}
 		if errors.Is(err, ebpf.ErrNotSupported) {
@@ -76,7 +76,7 @@ func TestArith(t *testing.T) {
 	_, coll := load(t, "../internal/tests/arith")
 	prog := coll.Programs["Run"]
 	rng := rand.New(rand.NewSource(1))
-	for i := 0; i < 2000; i++ {
+	for i := range 2000 {
 		pkt := make([]byte, 64)
 		rng.Read(pkt)
 		switch i % 5 {
@@ -103,7 +103,7 @@ func TestLang(t *testing.T) {
 	_, coll := load(t, "../internal/tests/lang")
 	prog := coll.Programs["Run"]
 	rng := rand.New(rand.NewSource(3))
-	for i := 0; i < 2000; i++ {
+	for range 2000 {
 		pkt := make([]byte, 64)
 		rng.Read(pkt)
 		got, _, err := prog.Test(pkt)
@@ -124,7 +124,7 @@ func TestResize(t *testing.T) {
 	prog := coll.Programs["Run"]
 	rng := rand.New(rand.NewSource(4))
 	sizes := map[int]bool{}
-	for i := 0; i < 400; i++ {
+	for range 400 {
 		pkt := make([]byte, 64)
 		rng.Read(pkt)
 		got, out, err := prog.Test(pkt)
@@ -216,7 +216,7 @@ func TestStacks(t *testing.T) {
 	r, coll := load(t, "../internal/tests/stacks")
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		if _, err := coll.Programs["Run"].Run(&ebpf.RunOptions{Context: make([]byte, 64)}); err != nil {
 			t.Fatal(err)
 		}
@@ -298,7 +298,7 @@ func TestMaps(t *testing.T) {
 	}
 
 	rng := rand.New(rand.NewSource(2))
-	for i := 0; i < 500; i++ {
+	for i := range 500 {
 		if i == 250 {
 			// Userland changes a variable the kernel reads.
 			maps.Limit = 3
@@ -400,7 +400,7 @@ func TestMaps(t *testing.T) {
 	if n == 0 {
 		t.Fatal("no events were sent")
 	}
-	for i := 0; i < n; i++ {
+	for i := range n {
 		want := <-maps.Events
 		select {
 		case got := <-events.C:
@@ -423,10 +423,7 @@ func same[T comparable](t *testing.T, name string, kernel, want T) {
 
 func equal[K, V comparable](t *testing.T, name string, kernel *rt.Map[K, V], want map[K]V) {
 	t.Helper()
-	got := map[K]V{}
-	for k, v := range kernel.All() {
-		got[k] = v
-	}
+	got := maps0.Collect(kernel.All())
 	if len(got) != len(want) {
 		t.Errorf("%s: kernel has %d entries, Go has %d", name, len(got), len(want))
 	}
@@ -799,8 +796,7 @@ func TestFentry(t *testing.T) {
 		t.Fatal(err)
 	}
 	coll, err := ebpf.NewCollection(spec)
-	var ve *ebpf.VerifierError
-	if errors.As(err, &ve) {
+	if ve, ok := errors.AsType[*ebpf.VerifierError](err); ok {
 		t.Fatalf("verifier rejected the program:\n%+v", ve)
 	}
 	if err != nil {
@@ -840,7 +836,7 @@ func TestSKB(t *testing.T) {
 	_, coll := load(t, "../internal/tests/skb")
 	rng := rand.New(rand.NewSource(5))
 	verdicts := map[uint32]int{}
-	for i := 0; i < 500; i++ {
+	for i := range 500 {
 		pkt := make([]byte, 64)
 		rng.Read(pkt)
 		if i%8 != 0 {
@@ -1013,7 +1009,7 @@ func TestProfile(t *testing.T) {
 	// Keep a CPU busy for a while.
 	x := uint64(1)
 	for end := time.Now().Add(300 * time.Millisecond); time.Now().Before(end); {
-		for i := 0; i < 1000; i++ {
+		for range 1000 {
 			x = x*6364136223846793005 + 1442695040888963407
 		}
 	}

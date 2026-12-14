@@ -35,8 +35,7 @@ func exported(name string) string {
 // userType renders t as it is written in the package's own files, and checks
 // that userland code can see it.
 func (r *Result) userType(t types.Type, what string, errs *[]error) string {
-	// A variable of an atomic type is seen from userland as the integer
-	// it holds.
+	// A variable of an atomic type is seen from userland as the integer it holds.
 	if n, ok := t.(*types.Named); ok && n.Obj().Pkg() != nil && n.Obj().Pkg().Path() == "sync/atomic" {
 		if name, ok := map[string]string{"Uint64": "uint64", "Int64": "int64", "Uint32": "uint32", "Int32": "int32", "Uintptr": "uintptr"}[n.Obj().Name()]; ok {
 			return name
@@ -61,8 +60,8 @@ func (r *Result) userType(t types.Type, what string, errs *[]error) string {
 		case *types.Array:
 			check(t.Elem())
 		case *types.Struct:
-			for i := 0; i < t.NumFields(); i++ {
-				check(t.Field(i).Type())
+			for field := range t.Fields() {
+				check(field.Type())
 			}
 		}
 	}

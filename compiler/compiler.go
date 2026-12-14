@@ -557,8 +557,8 @@ func (c *compiler) plain(t types.Type) bool {
 	case *types.Array:
 		return c.plain(u.Elem())
 	case *types.Struct:
-		for i := 0; i < u.NumFields(); i++ {
-			if !c.plain(u.Field(i).Type()) {
+		for field := range u.Fields() {
+			if !c.plain(field.Type()) {
 				return false
 			}
 		}

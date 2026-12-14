@@ -491,7 +491,6 @@ func (g *fgen) call(v *ssa.Call) {
 		})
 	}
 	for _, a := range com.Args {
-		a := a
 		switch g.kindOf(a.Type()) {
 		case kScalar:
 			if isAddr(a) {
@@ -504,7 +503,7 @@ func (g *fgen) call(v *ssa.Call) {
 			}
 			words = append(words, func(r asm.Register) { g.reg(a, r) })
 		case kSlice:
-			for i := int16(0); i < 2; i++ {
+			for i := range int16(2) {
 				i := i
 				words = append(words, func(r asm.Register) {
 					if _, ok := a.(*ssa.Const); ok {

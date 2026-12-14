@@ -13,6 +13,8 @@ userland side (package `rt`). This loads the bpf program and communicates with t
 > even though I know a few things, writing a compiler and outputting an ELF object that could be loaded by bpf
 > was beyond my ability - at least I got stuck doing so.
 
+See the write up on [my bpf series](https://miek.nl/tags/bpf/).
+
 Examples in `examples/`, for instance, `examples/execsnoop`:
 
 ```sh
