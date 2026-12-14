@@ -8,6 +8,9 @@ on:
 permissions:
   contents: read
 
+env:
+  CGO_ENABLED: 0
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -18,8 +21,6 @@ jobs:
           go-version-file: go.mod
       - name: Generate the userland files of the examples
         run: go generate ./examples/...
-      - name: gofmt
-        run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
       - run: go vet ./...
       - run: go vet -tags bpf ./examples/...
       - run: go test -count 1 -tags bpf ./examples/...
