@@ -28,23 +28,36 @@ type Relo struct {
 	// struct, whose offset field takes the field offset. Otherwise the
 	// instruction adds the field offset as its immediate.
 	Offset bool
+
+	// Kfunc, when set, makes this a different kind of relocation: the
+	// instruction calls the kernel function of that name, which the
+	// kernel wants identified by the number of its type information.
+	Kfunc string
 }
 
-// Relocate resolves the kernel struct field offsets used by a program
-// against the BTF of the running kernel and patches them into insns. This is
-// what lets one compiled program run on kernels with different struct
-// layouts.
+// Relocate resolves the kernel struct field offsets and the kernel
+// functions used by a program against the BTF of the running kernel and
+// patches them into insns. This is what lets one compiled program run on
+// kernels with different struct layouts.
 func Relocate(insns asm.Instructions, relos []Relo) error {
 	if len(relos) == 0 {
 		return nil
 	}
 	spec, err := btf.LoadKernelSpec()
 	if err != nil {
-		return fmt.Errorf("reading kernel structs needs the kernel's type information (CONFIG_DEBUG_INFO_BTF): %w", err)
+		return fmt.Errorf("kernel structs and kernel functions need the kernel's type information (CONFIG_DEBUG_INFO_BTF): %w", err)
 	}
 	for _, r := range relos {
 		if r.Insn < 0 || r.Insn >= len(insns) {
 			return fmt.Errorf("relocation for instruction %d is out of range", r.Insn)
+		}
+		if r.Kfunc != "" {
+			id, err := kfuncID(spec, r.Kfunc)
+			if err != nil {
+				return err
+			}
+			insns[r.Insn].Constant = int64(id)
+			continue
 		}
 		var sum uint32
 		for _, f := range r.Fields {
@@ -66,6 +79,23 @@ func Relocate(insns asm.Instructions, relos []Relo) error {
 		insns[r.Insn].Offset = int16(off)
 	}
 	return nil
+}
+
+// kfuncID finds a kernel function by name. Only functions built into the
+// kernel are looked for, not those of modules.
+func kfuncID(spec *btf.Spec, name string) (btf.TypeID, error) {
+	var fn *btf.Func
+	if err := spec.TypeByName(name, &fn); err != nil {
+		if errors.Is(err, btf.ErrNotFound) {
+			return 0, fmt.Errorf("this kernel has no function %s (a kernel module's functions cannot be called)", name)
+		}
+		return 0, fmt.Errorf("kernel function %s: %w", name, err)
+	}
+	id, err := spec.TypeID(fn)
+	if err != nil {
+		return 0, fmt.Errorf("kernel function %s: %w", name, err)
+	}
+	return id, nil
 }
 
 func members(t btf.Type) []btf.Member {

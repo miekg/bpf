@@ -94,7 +94,7 @@ type kind int
 const (
 	kNone   kind = iota // no storage (empty tuple, zero-size)
 	kScalar             // integer, bool or pointer
-	kSlice              // packet slice
+	kSlice              // slice: of the packet or of an array, see slices.go
 	kAgg                // struct or array
 	kTuple
 	kHandle // map or channel
@@ -122,7 +122,8 @@ type fgen struct {
 	fwd        map[ssa.Instruction]ssa.Instruction
 	printfArgs map[*ssa.Call][]ssa.Value
 	fused      map[ssa.Value]bool // comparisons folded into the branch
-	callees    []*ssa.Function
+	callees    []target
+	si         *sliceInfo // the kind of every slice in the function
 	panics     bool
 	pos        token.Pos // position of the instruction being compiled
 	tooBig     bool
@@ -145,9 +146,17 @@ type fgen struct {
 	pktChecked map[ssa.Value]int64 // packet bytes already bounds-checked in this block
 }
 
-func newFgen(c *compiler, e *emitter, f *ssa.Function, entry bool) *fgen {
+// target is a function to compile, for one combination of the kinds of its
+// slice parameters.
+type target struct {
+	fn *ssa.Function
+	pk string
+}
+
+func newFgen(c *compiler, e *emitter, f *ssa.Function, pk string, entry bool) *fgen {
 	return &fgen{
-		c: c, e: e, f: f, name: funcName(f), entry: entry,
+		c: c, e: e, f: f, name: variantName(f, pk), entry: entry,
+		si:      c.slices(f, pk),
 		locs:    map[ssa.Value]loc{},
 		regions: map[*ssa.Alloc]loc{},
 		phiTmp:  map[*ssa.Phi]loc{},
@@ -199,7 +208,7 @@ func (g *fgen) kindOf(t types.Type) kind {
 	case *types.Pointer:
 		return kScalar
 	case *types.Slice:
-		if b, ok := u.Elem().Underlying().(*types.Basic); ok && b.Kind() == types.Uint8 {
+		if g.c.plain(u.Elem()) && g.c.sizes.Sizeof(u.Elem()) > 0 {
 			return kSlice
 		}
 		return kBad
@@ -232,7 +241,7 @@ func why(t types.Type) string {
 	case *types.Interface:
 		return "interfaces are not supported in BPF"
 	case *types.Slice:
-		return "slices other than the packet are not supported in BPF; use a fixed-size array"
+		return "a slice must be of integers, or arrays or structs of them, and cut from the packet or an array in BPF"
 	case *types.Signature:
 		return "function values are not supported in BPF"
 	case *types.Map, *types.Chan:
@@ -247,7 +256,7 @@ func (g *fgen) slotSize(t types.Type) int {
 	case kScalar:
 		return 8
 	case kSlice:
-		return 16
+		return 8 * sliceWords
 	case kAgg:
 		return int(g.c.sizes.Sizeof(t)+7) &^ 7
 	case kTuple:
@@ -425,6 +434,7 @@ const (
 	aFrame                  // the stack frame
 	aPkt                    // a packet slice (base)
 	aGlobal                 // the package's global data
+	aMem                    // an element of a memory slice (base)
 )
 
 // index is a run-time array index on the way to an address.
@@ -444,6 +454,12 @@ type addr struct {
 	// fields are only known when the program is loaded.
 	kernel bool
 	relo   []rt.FieldRef
+
+	// For aMem: which element of the slice, a value or a constant, and
+	// the size of an element.
+	elem  ssa.Value
+	elemN int64
+	es    int64
 }
 
 func (g *fgen) addrOf(p ssa.Value) addr {
@@ -493,6 +509,15 @@ func (g *fgen) addrOf(p ssa.Value) addr {
 		case *types.Slice:
 			if g.kindOf(t) != kSlice {
 				g.errorf("%s", why(t))
+			}
+			if !g.sk(p.X).packet() {
+				a = addr{kind: aMem, base: p.X, es: g.memSize(t.Elem())}
+				if c, ok := p.Index.(*ssa.Const); ok {
+					a.elemN = g.constVal(c)
+				} else {
+					a.elem = p.Index
+				}
+				return a
 			}
 			a, elem = addr{kind: aPkt, base: p.X}, t.Elem()
 		default:
@@ -601,22 +626,52 @@ func (g *fgen) ea(a addr, size int64) (asm.Register, int16) {
 	case aPkt:
 		// Go's bounds check becomes the packet bounds check the verifier
 		// insists on: if ptr+off+size > data_end, panic.
+		//
+		// A slice with a length of its own (pkt[2:6]) is checked against
+		// that as well, which is Go's check proper.
 		l := g.loc(a.base)
+		cut := g.sk(a.base) != sPkt
 		g.emit(asm.LoadMem(asm.R0, asm.R10, l.off, asm.DWord))
 		if len(a.idx) > 0 {
 			g.addIndexes(a, asm.R0)
+			if cut {
+				// How far into the slice the access ends, as a number.
+				g.emit(asm.Mov.Reg(asm.R4, asm.R0))
+				g.emit(asm.LoadMem(asm.R5, asm.R10, l.off, asm.DWord))
+				g.emit(asm.Sub.Reg(asm.R4, asm.R5))
+				g.emit(asm.Add.Imm(asm.R4, int32(a.off+size)))
+				g.emit(asm.LoadMem(asm.R5, asm.R10, l.off+16, asm.DWord))
+				g.emit(asm.JGT.Reg(asm.R4, asm.R5, g.panicLabel()))
+			}
 		} else if g.pktChecked[a.base] >= a.off+size {
 			// An earlier access in this block already proved these bytes
 			// are inside the packet.
 			return asm.R0, off
 		} else {
 			g.pktChecked[a.base] = a.off + size
+			if cut {
+				g.emit(asm.LoadMem(asm.R5, asm.R10, l.off+16, asm.DWord))
+				g.emit(asm.JLT.Imm(asm.R5, int32(a.off+size), g.panicLabel()))
+			}
 		}
 		g.emit(asm.Mov.Reg(asm.R4, asm.R0))
 		g.emit(asm.Add.Imm(asm.R4, int32(a.off+size)))
 		g.emit(asm.LoadMem(asm.R5, asm.R10, l.off+8, asm.DWord))
 		g.emit(asm.JGT.Reg(asm.R4, asm.R5, g.panicLabel()))
 		return asm.R0, off
+	case aMem:
+		if _, isNil := a.base.(*ssa.Const); isNil {
+			g.emit(asm.Ja.Label(g.panicLabel())) // indexing a nil slice
+			return asm.R10, -8
+		}
+		// An access may cover more than the one element: two bytes of a
+		// []byte read as a number, for example.
+		extra := (a.off+size+a.es-1)/a.es - 1
+		i := asm.R4
+		if a.elem != nil {
+			i = g.use(a.elem, asm.R4)
+		}
+		g.memElem(g.loc(a.base), g.zeroLo(a.base), a.elem != nil, i, a.elemN, max(extra, 0), a.es)
 	case aFrame:
 		if len(a.idx) == 0 {
 			return asm.R10, off
@@ -663,9 +718,6 @@ func (g *fgen) kernelPtr(a addr, r asm.Register) {
 // pointers loaded from fields of such pointers. Anything else, such as a
 // function parameter or an address built from an integer, is not.
 func (g *fgen) typed(v ssa.Value) bool {
-	if !g.c.btfProg {
-		return false
-	}
 	if t, ok := g.typedMemo[v]; ok {
 		return t
 	}
@@ -680,7 +732,14 @@ func (g *fgen) typed(v ssa.Value) bool {
 			}
 			switch origin.RelString(nil) {
 			case BPFPkg + ".Arg", BPFPkg + ".CurrentTask":
-				t = true
+				t = g.c.btfProg
+			}
+			// A kernel function returns a pointer the verifier knows
+			// the type of, in any kind of program.
+			if _, kfunc := g.c.kfuncs[origin]; kfunc {
+				if ptr, ok := v.Type().Underlying().(*types.Pointer); ok {
+					_, t = g.c.kernelStruct(ptr.Elem())
+				}
 			}
 		}
 	case *ssa.UnOp:
@@ -962,7 +1021,7 @@ func (g *fgen) copyTo(dst loc, src ssa.Value) {
 			g.zero(dst)
 			return
 		}
-		g.copyMem(asm.R10, dst.off, asm.R10, g.loc(src).off, 16, 8)
+		g.copyMem(asm.R10, dst.off, asm.R10, g.loc(src).off, 8*sliceWords, 8)
 	case kAgg:
 		base, off := g.mem(src)
 		g.copyMem(asm.R10, dst.off, base, off, g.memSize(src.Type()), g.alignOf(src.Type()))
@@ -992,7 +1051,7 @@ func (g *fgen) run() {
 	g.pos = f.Pos()
 	g.e.funcs = append(g.e.funcs, g.funcInfo())
 	g.e.label(g.name)
-	// Take the parameters. Each is one machine word, or two for a slice;
+	// Take the parameters. Each is one machine word, or three for a slice;
 	// a struct or array arrives as a pointer to the caller's copy and is
 	// copied into this frame, which gives it Go's value semantics. Up to
 	// five words come in R1-R5. When there are more, R1-R4 carry the first
@@ -1015,7 +1074,9 @@ func (g *fgen) run() {
 		case kScalar, kAgg:
 			words = append(words, word{p, k, 0})
 		case kSlice:
-			words = append(words, word{p, k, 0}, word{p, k, 1})
+			for part := range int16(sliceWords) {
+				words = append(words, word{p, k, part})
+			}
 		default:
 			g.c.errorf(p.Pos(), "parameter %s: %s", p.Name(), why(p.Type()))
 		}
@@ -1125,6 +1186,7 @@ func (c *compiler) mayPanic(fn *ssa.Function) bool {
 			switch ins := ins.(type) {
 			case *ssa.Panic, *ssa.Slice:
 				p = true
+
 			case *ssa.IndexAddr:
 				_, isConst := ins.Index.(*ssa.Const)
 				_, isSlice := ins.X.Type().Underlying().(*types.Slice)
@@ -1136,6 +1198,9 @@ func (c *compiler) mayPanic(fn *ssa.Function) bool {
 				_, isConst := ins.Y.(*ssa.Const)
 				p = p || (ins.Op == token.QUO || ins.Op == token.REM) && !isConst
 			case *ssa.Call:
+				if b, ok := ins.Common().Value.(*ssa.Builtin); ok && b.Name() == "copy" {
+					p = true
+				}
 				callee := ins.Common().StaticCallee()
 				if callee == nil {
 					continue
@@ -1188,7 +1253,7 @@ func (g *fgen) resultsViaPtr(sig *types.Signature) bool {
 // result pointer, in the layout the caller uses for the call's value.
 func (g *fgen) returnViaPtr(v *ssa.Return) {
 	off := int16(0)
-	for _, res := range v.Results {
+	for i, res := range v.Results {
 		t := res.Type()
 		switch g.kindOf(t) {
 		case kScalar:
@@ -1202,10 +1267,16 @@ func (g *fgen) returnViaPtr(v *ssa.Return) {
 		case kSlice:
 			g.emit(asm.LoadMem(asm.R2, asm.R10, g.retPtr.off, asm.DWord))
 			if _, isNil := res.(*ssa.Const); isNil {
+				for w := range int16(sliceWords) {
+					g.emit(asm.Instruction{OpCode: asm.StoreImmOp(asm.DWord), Dst: asm.R2, Offset: off + 8*w})
+				}
+			} else if g.si.alias[i] >= 0 && g.si.results[i] == sMem {
+				// The array is the caller's own (see sliceInfo): only
+				// the range goes back.
 				g.emit(asm.Instruction{OpCode: asm.StoreImmOp(asm.DWord), Dst: asm.R2, Offset: off})
-				g.emit(asm.Instruction{OpCode: asm.StoreImmOp(asm.DWord), Dst: asm.R2, Offset: off + 8})
+				g.copyMem(asm.R2, off+8, asm.R10, g.loc(res).off+8, 16, 8)
 			} else {
-				g.copyMem(asm.R2, off, asm.R10, g.loc(res).off, 16, 8)
+				g.copyMem(asm.R2, off, asm.R10, g.loc(res).off, 8*sliceWords, 8)
 			}
 		case kNone:
 		default:
@@ -1229,9 +1300,17 @@ func (g *fgen) funcInfo() rt.Func {
 		case kScalar:
 			fn.Params = append(fn.Params, rt.Param{Name: p.Name(), Pointer: isPointer(p.Type())})
 		case kSlice:
-			fn.Params = append(fn.Params,
-				rt.Param{Name: p.Name(), Pointer: true},
-				rt.Param{Name: p.Name() + "_end", Pointer: true})
+			if g.sk(p).packet() {
+				fn.Params = append(fn.Params,
+					rt.Param{Name: p.Name(), Pointer: true},
+					rt.Param{Name: p.Name() + "_end", Pointer: true},
+					rt.Param{Name: p.Name() + "_len"})
+			} else {
+				fn.Params = append(fn.Params,
+					rt.Param{Name: p.Name(), Pointer: true},
+					rt.Param{Name: p.Name() + "_lo"},
+					rt.Param{Name: p.Name() + "_hi"})
+			}
 		}
 	}
 	if len(fn.Params) > 5 {
@@ -1602,7 +1681,7 @@ func (g *fgen) instr(ins ssa.Instruction) {
 	case *ssa.MakeMap, *ssa.MakeChan:
 		g.errorf("maps and channels must be package-level variables in BPF")
 	case *ssa.MakeSlice:
-		g.errorf("slices other than the packet are not supported in BPF; use a fixed-size array")
+		g.errorf("make needs a constant length for a slice in BPF, or use a fixed-size array")
 	case *ssa.Range, *ssa.Next:
 		g.errorf("ranging over a map or string is not supported in BPF; iterate from userland")
 	case *ssa.TypeAssert, *ssa.ChangeInterface:
@@ -1870,6 +1949,23 @@ func (g *fgen) compare(v *ssa.BinOp, target string, before func(), invert bool) 
 		g.compareMem(v, tok == token.EQL, target, before)
 		return
 	}
+	if g.kindOf(t) == kSlice && (tok == token.EQL || tok == token.NEQ) {
+		// A slice can only be compared with nil: is its pointer zero?
+		s := v.X
+		if _, isNil := s.(*ssa.Const); isNil {
+			s = v.Y
+		}
+		if _, isNil := s.(*ssa.Const); isNil {
+			g.emit(asm.Mov.Imm(asm.R1, 0))
+		} else {
+			g.emit(asm.LoadMem(asm.R1, asm.R10, g.loc(s).off, asm.DWord))
+		}
+		if before != nil {
+			before()
+		}
+		g.emit(op.Imm(asm.R1, 0, target))
+		return
+	}
 	if g.kindOf(t) != kScalar {
 		g.errorf("%s", why(t))
 		return
@@ -2015,38 +2111,22 @@ func (g *fgen) branch(v *ssa.If) {
 	}
 }
 
-// slice handles pkt[lo:hi] on packet slices.
+// slice handles x[lo:hi]: memSlice for an array or a slice of one, and the
+// rest of this function for packet slices.
 func (g *fgen) slice(v *ssa.Slice) {
-	if g.kindOf(v.X.Type()) != kSlice {
-		g.errorf("slices other than the packet are not supported in BPF; use a fixed-size array")
+	if g.kindOf(v.Type()) != kSlice {
+		g.errorf("%s", why(v.Type()))
 		return
 	}
 	if v.Max != nil {
 		g.errorf("three-index slices are not supported in BPF")
 		return
 	}
-	src := g.loc(v.X)
-	g.emit(asm.LoadMem(asm.R2, asm.R10, src.off, asm.DWord))   // ptr
-	g.emit(asm.LoadMem(asm.R3, asm.R10, src.off+8, asm.DWord)) // data_end
-	if v.High != nil {
-		g.emit(asm.Mov.Reg(asm.R0, asm.R2))
-		if n, ok := g.imm(v.High); ok {
-			g.emit(asm.Add.Imm(asm.R0, n))
-		} else {
-			g.emit(asm.Add.Reg(asm.R0, g.use(v.High, asm.R1)))
-		}
-		g.emit(asm.JGT.Reg(asm.R0, asm.R3, g.panicLabel()))
+	if !g.sk(v).packet() {
+		g.memSlice(v)
+		return
 	}
-	if v.Low != nil {
-		if n, ok := g.imm(v.Low); ok {
-			g.emit(asm.Add.Imm(asm.R2, n))
-		} else {
-			g.emit(asm.Add.Reg(asm.R2, g.use(v.Low, asm.R1)))
-		}
-	}
-	dst := g.loc(v)
-	g.emit(asm.StoreMem(asm.R10, dst.off, asm.R2, asm.DWord))
-	g.emit(asm.StoreMem(asm.R10, dst.off+8, asm.R3, asm.DWord))
+	g.pktSlice(v)
 }
 
 // ---- maps and channels ----------------------------------------------------

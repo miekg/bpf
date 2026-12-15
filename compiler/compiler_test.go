@@ -2,8 +2,13 @@ package compiler
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"go/types"
 	maps0 "maps"
 	"math/rand"
 	"net"
@@ -19,6 +24,7 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
+	"github.com/cilium/ebpf/btf"
 	"github.com/cilium/ebpf/link"
 	"github.com/cilium/ebpf/rlimit"
 	"golang.org/x/tools/go/packages"
@@ -31,6 +37,7 @@ import (
 	"github.com/miekg/bpf/internal/tests/panics"
 	"github.com/miekg/bpf/internal/tests/resize"
 	"github.com/miekg/bpf/internal/tests/skb"
+	"github.com/miekg/bpf/internal/tests/slices"
 	"github.com/miekg/bpf/rt"
 )
 
@@ -119,6 +126,77 @@ func TestLang(t *testing.T) {
 
 // TestResize runs a program that pushes, pops, trims and grows the packet,
 // and compares the result and the outgoing packet with plain Go.
+// TestKfuncs calls functions of the kernel from an XDP program.
+func TestKfuncs(t *testing.T) {
+	_, coll := load(t, "../internal/tests/kfunc")
+
+	// The task behind a process id, and a field of it read directly.
+	pkt := make([]byte, 64)
+	binary.LittleEndian.PutUint32(pkt, uint32(os.Getpid()))
+	got, _, err := coll.Programs["Task"].Test(pkt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if int(got) != os.Getpid() {
+		t.Errorf("thread group of this process: kernel says %d, want %d", got, os.Getpid())
+	}
+	binary.LittleEndian.PutUint32(pkt, 0x7ffffff0)
+	if got, _, _ := coll.Programs["Task"].Test(pkt); got != 0 {
+		t.Errorf("a process that does not exist: got %d, want 0", got)
+	}
+
+	// 200,000 rounds of a loop: far more than the verifier would follow
+	// one by one.
+	for _, b := range []byte{0, 1, 7, 200} {
+		pkt[0] = b
+		got, _, err := coll.Programs["Sum"].Test(pkt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := uint64(b) * 1000
+		if want := uint32(n * (n - 1) / 2); b > 0 && got != want || b == 0 && got != 0 {
+			t.Errorf("sum of the numbers below %d: got %d, want %d", n, got, want)
+		}
+	}
+}
+
+// TestSlices compares slices of the packet, of arrays and of map values in
+// the kernel with plain Go, including where Go panics: the kernel program
+// then returns 0.
+func TestSlices(t *testing.T) {
+	_, coll := load(t, "../internal/tests/slices")
+	prog := coll.Programs["Run"]
+	rng := rand.New(rand.NewSource(5))
+	panics, results := 0, map[uint32]bool{}
+	for range 3000 {
+		pkt := make([]byte, 64)
+		rng.Read(pkt)
+		got, out, err := prog.Test(pkt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := bpf.NewXDP(pkt)
+		want := func() (ret uint32) {
+			defer func() {
+				if recover() != nil {
+					ret = 0
+				}
+			}()
+			return slices.Run(ctx)
+		}()
+		if got != want || !bytes.Equal(out, ctx.Packet()) {
+			t.Fatalf("packet %x:\nkernel returned %#x and %x\nGo     returned %#x and %x", pkt, got, out, want, ctx.Packet())
+		}
+		if want == 0 {
+			panics++
+		}
+		results[want] = true
+	}
+	if panics < 100 || panics > 2000 || len(results) < 1000 {
+		t.Errorf("%d panics and %d different results in 3000 runs", panics, len(results))
+	}
+}
+
 func TestResize(t *testing.T) {
 	_, coll := load(t, "../internal/tests/resize")
 	prog := coll.Programs["Run"]
@@ -455,6 +533,8 @@ func TestUnsupported(t *testing.T) {
 		"receiving from a channel",
 		"floating point is not supported",
 		"use a fixed-size array",
+		"a slice that is sometimes the packet and sometimes not",
+		"dangling returns a slice of an array on its own stack",
 		"maps and channels must be package-level variables",
 	} {
 		if !strings.Contains(err.Error(), want) {
@@ -583,6 +663,83 @@ func TestKernelStructs(t *testing.T) {
 	same(t, "parent process id", rt.NewVar[int32](data, offset["ParentTgid"]).Load(), int32(os.Getppid()))
 	same(t, "Comm", rt.NewVar[[16]byte](data, offset["Comm"]).Load(), wantComm)
 	same(t, "Comm[0]", rt.NewVar[uint8](data, offset["Initial"]).Load(), wantComm[0])
+}
+
+// TestKernelGen checks go2bpf -kernel: the declarations it writes for a few
+// fields are the ones checked in and work in a program, and the ones it
+// writes for whole structs are valid Go.
+func TestKernelGen(t *testing.T) {
+	spec, err := btf.LoadKernelSpec()
+	if err != nil {
+		t.Skip("the kernel does not expose its type information:", err)
+	}
+	src, err := KernelStructs(spec, "kernelgen", []string{"task_struct:pid,tgid,comm,real_parent,mm", "mm_struct:start_stack"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	checked, err := os.ReadFile("../internal/tests/kernelgen/kernel.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(src, checked) {
+		t.Errorf("internal/tests/kernelgen/kernel.go differs from what go2bpf -kernel writes on this kernel:\n%s", src)
+	}
+
+	r, coll := load(t, "../internal/tests/kernelgen")
+	data, err := coll.Maps[DataMap].Memory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	offset := map[string]int64{}
+	for _, g := range r.Globals {
+		offset[g.Name] = g.Offset
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if _, err := coll.Programs["Run"].Run(&ebpf.RunOptions{Context: make([]byte, 64)}); err != nil {
+		t.Fatal(err)
+	}
+	same(t, "Runs", rt.NewVar[uint64](data, offset["Runs"]).Load(), 1)
+	same(t, "Pid (thread id)", rt.NewVar[int32](data, offset["Pid"]).Load(), int32(syscall.Gettid()))
+	same(t, "Tgid (process id)", rt.NewVar[int32](data, offset["Tgid"]).Load(), int32(os.Getpid()))
+	same(t, "parent process id", rt.NewVar[int32](data, offset["ParentTgid"]).Load(), int32(os.Getppid()))
+	if stack := rt.NewVar[uint64](data, offset["StartStack"]).Load(); stack == 0 {
+		t.Error("the start of the stack, read through task.mm, is 0")
+	}
+
+	// Whole structs, with every field that has a Go equivalent.
+	whole := []string{"task_struct", "mm_struct", "sk_buff", "sock", "sock_common", "file", "inode", "cred", "net_device", "list_head"}
+	src, err = KernelStructs(spec, "whole", whole)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "whole.go", src, parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkg, err := new(types.Config).Check("whole", fset, []*ast.File{file}, nil)
+	if err != nil {
+		t.Fatalf("the generated declarations do not type-check: %v", err)
+	}
+	task, ok := pkg.Scope().Lookup("TaskStruct").Type().Underlying().(*types.Struct)
+	if !ok || task.NumFields() < 50 {
+		t.Fatalf("TaskStruct: %v", pkg.Scope().Lookup("TaskStruct"))
+	}
+	if n := strings.Count(string(src), "//bpf:kernel "); n != len(whole) {
+		t.Errorf("%d //bpf:kernel structs, want %d", n, len(whole))
+	}
+
+	for _, bad := range []struct{ want, msg string }{
+		{"no_such_struct", "no struct or union named no_such_struct"},
+		{"task_struct:nope", "has no field nope"},
+		{"task_struct:thread", "ask for it too"},
+		{"task_struct:", "no fields after the colon"},
+	} {
+		if _, err := KernelStructs(spec, "p", []string{bad.want}); err == nil || !strings.Contains(err.Error(), bad.msg) {
+			t.Errorf("%s: error %v, want one with %q", bad.want, err, bad.msg)
+		}
+	}
 }
 
 // TestRelocateErrors checks the messages for kernel fields that do not

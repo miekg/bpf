@@ -35,6 +35,8 @@ for each. There is no optimiser. Most of the design is about producing code the 
 | `compiler/compiler.go` | `Compile`: loads the package, reads the `//bpf:` directives, collects maps and kernel types, lays out package-level variables, drives code generation per program. |
 | `compiler/gen.go`      | The code generator: one `fgen` per function. Most of the compiler lives here.                                                                                      |
 | `compiler/regalloc.go` | Decides which values live in registers R6–R9.                                                                                                                      |
+| `compiler/slices.go`   | Slices: working out which kind each one is, and the code for cutting, indexing and copying them. |
+| `compiler/kernel.go`   | `go2bpf -kernel`: Go declarations of kernel structs, from the kernel's BTF. |
 | `compiler/calls.go`    | Calls: builtins, the `intrinsics` table (helpers, `math/bits`, `sync/atomic`, …) and calls to other functions of the package.                                      |
 | `compiler/printf.go`   | `bpf.Printf` and `println`.                                                                                                                                        |
 | `compiler/emit.go`     | `Generate`: writes `zbpf.go`.                                                                                                                                      |
@@ -79,45 +81,47 @@ Count:
                                    t0 = ctx.Packet()
    1: LdXMemW r2, [r9+0]             ctx.data
    2: LdXMemW r3, [r9+4]             ctx.data_end
-   3: StXMemDW [fp-16], r2           a packet slice is two stack words:
-   4: StXMemDW [fp-8], r3            pointer and end
+   3: StXMemDW [fp-24], r2           a packet slice is three stack words:
+   4: StXMemDW [fp-16], r3           pointer, end,
+   5: SubReg r3, r2
+   6: StXMemDW [fp-8], r3            and length
                                    t1 = &t0[23]: emits nothing
                                    t2 = *t1
-   5: LdXMemDW r0, [fp-16]           the address is computed here, at its use
-   6: MovReg r4, r0
-   7: AddImm r4, 24
-   8: LdXMemDW r5, [fp-8]
-   9: JGTReg r4, r5 <Count.panic>    Go's bounds check = the packet check
-  10: LdXMemB r1, [r0+23]
-  11: StXMemDW [fp-24], r1           t2 is a map key, so it lives in memory
+   7: LdXMemDW r0, [fp-24]           the address is computed here, at its use
+   8: MovReg r4, r0
+   9: AddImm r4, 24
+  10: LdXMemDW r5, [fp-16]
+  11: JGTReg r4, r5 <Count.panic>    Go's bounds check = the packet check
+  12: LdXMemB r1, [r0+23]
+  13: StXMemDW [fp-32], r1           t2 is a map key, so it lives in memory
                                    t3 = *counts: emits nothing
                                    t4 = t3[t2]
-  12: MovReg r2, fp
-  13: AddImm r2, -24                 pointer to the key
-  14: LoadMapPtr r1, <counts>
-  16: Call FnMapLookupElem
-  17: MovImm r9, 0                   t4 gets r9: ctx is dead by now
-  18: JEqImm r0, 0 <Count.L1>        a missing key reads as zero, as in Go
-  19: LdXMemDW r9, [r0+0]
+  14: MovReg r2, fp
+  15: AddImm r2, -32                 pointer to the key
+  16: LoadMapPtr r1, <counts>
+  18: Call FnMapLookupElem
+  19: MovImm r9, 0                   t4 gets r9: ctx is dead by now
+  20: JEqImm r0, 0 <Count.L1>        a missing key reads as zero, as in Go
+  21: LdXMemDW r9, [r0+0]
 Count.L1:
                                    t5 = t4 + 1
-  20: MovReg r0, r9
-  21: AddImm r0, 1
-  22: StXMemDW [fp-32], r0           t5 is a map value: memory again
+  22: MovReg r0, r9
+  23: AddImm r0, 1
+  24: StXMemDW [fp-40], r0           t5 is a map value: memory again
                                    t3[t2] = t5
-  23: MovReg r2, fp
-  24: AddImm r2, -24
-  25: MovReg r3, fp
-  26: AddImm r3, -32
-  27: LoadMapPtr r1, <counts>
-  29: MovImm r4, 0
-  30: Call FnMapUpdateElem
+  25: MovReg r2, fp
+  26: AddImm r2, -32
+  27: MovReg r3, fp
+  28: AddImm r3, -40
+  29: LoadMapPtr r1, <counts>
+  31: MovImm r4, 0
+  32: Call FnMapUpdateElem
                                    return 2
-  31: MovImm r0, 2
-  32: Exit
-Count.panic:
-  33: MovImm r0, 0                   where Go would panic: return 0
+  33: MovImm r0, 2
   34: Exit
+Count.panic:
+  35: MovImm r0, 0                   where Go would panic: return 0
+  36: Exit
 ```
 
 Everything below explains why the output looks like this.
@@ -129,7 +133,7 @@ Every SSA value has a _kind_ (`kindOf`), and the kind decides its storage:
 | Kind      | Go types                  | Storage                                                                |
 | --------- | ------------------------- | ---------------------------------------------------------------------- |
 | `kScalar` | integers, bools, pointers | a register R6–R9 if the allocator finds one, else an 8-byte stack slot |
-| `kSlice`  | `[]byte` (the packet)     | two stack words: pointer, `data_end`                                   |
+| `kSlice`  | slices                    | three stack words; see "Slices" below                                  |
 | `kAgg`    | structs, arrays           | the stack, in Go's memory layout                                       |
 | `kTuple`  | multiple results, `v, ok` | the stack, component after component                                   |
 | `kHandle` | maps, channels            | nothing: they are names for kernel objects                             |
@@ -207,6 +211,7 @@ whatever check the kind needs:
 | `aPkt`    | the slice's pointer                                 | `ptr + off + size > data_end` → panic |
 | `aGlobal` | a direct pointer into the data map (`LoadMapValue`) | none                                  |
 | `aPtr`    | the pointer value                                   | none                                  |
+| `aMem`    | the array of a memory slice, plus the element       | index against the slice's range       |
 
 Run-time indexes (`a[i]`) are added by `addIndexes`, which emits Go's bounds check for each. The same check
 gives the verifier the range it needs.
@@ -225,6 +230,37 @@ so a second access to lower offsets needs no new check. Resizing the packet clea
 
 The cost of laziness: when an address _is_ needed as a value (passed to a function, say), `use` computes it on
 the spot.
+
+## Slices
+
+`slices.go` has the details; this is the outline.
+
+A slice is one of two kinds, and the verifier wants them checked differently.
+
+| Kind   | Cut from                                              | Three words            | An access is safe when             |
+| ------ | ----------------------------------------------------- | ---------------------- | ---------------------------------- |
+| packet | `ctx.Packet()`                                        | pointer, data_end, len | its end is at or before `data_end` |
+| memory | an array: on the stack, in a map value, package-level | array address, lo, hi  | `lo + i` is below `hi`             |
+
+For packet memory, a comparison with `data_end` is the only proof the verifier accepts. The length is there for
+Go: `pkt[2:6]` has four bytes whatever follows it in the packet. A packet slice that runs to the end of the
+packet (a _tail_: `ctx.Packet()`, `pkt[n:]`) needs only the `data_end` check; one with its own end (a _cut_) is
+checked against its length as well.
+
+For other memory the verifier wants an offset it can prove to be inside the object. That is why a memory slice
+is not "pointer to the first element, and a length": with `s := arr[n:]` the verifier cannot tell that
+`pointer + i` stays inside `arr` when `n` is not a constant, because it does not relate the bound on `i` to
+`n`. Keeping the array's address and the range, `s[i]` is element `lo + i` of the array, compared with `hi`,
+and `hi` is a number the verifier knows to be at most the array's length from the moment the slice was cut.
+When `lo` is known to be 0 (`arr[:]`, `arr[:n]`), one comparison does.
+
+Both kinds have the same Go type, so the kind of each slice value is worked out from where it comes from
+(`compiler.slices`), per function. A function with slice parameters is compiled once for each combination of
+kinds it is called with; the variants other than "all tails of the packet" get a suffix (`sum$m`, `sum$c`).
+
+One more thing the verifier dictates: a function cannot give its caller a pointer into the stack, in R0 or
+through memory. A function that returns a slice of the array its parameter is a slice of (`return s[n:]`)
+therefore returns only the range, and the caller fills in the array from its own argument (`sliceInfo.alias`).
 
 ## Function Bodies
 
@@ -281,7 +317,7 @@ The calling convention, in machine words:
 | Go                                                                     | Passed as                                                                                                            |
 | ---------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
 | scalar                                                                 | one word                                                                                                             |
-| packet slice                                                           | two words: pointer, end                                                                                              |
+| slice                                                                  | three words; see "Slices"                                                                                            |
 | struct or array                                                        | one word: a pointer to the caller's copy. The callee copies it into its own frame, which gives Go's value semantics. |
 | results that do not fit R0, or any result of a function that may panic | a hidden first word: a pointer into the caller's frame where the callee stores them (`resultPtr`, `returnViaPtr`)    |
 
@@ -332,6 +368,19 @@ between kernels, so they are not known at compile time.
 Reads go through `bpf_probe_read_kernel` by default (`kernelLoad`). In fentry, fexit and tp_btf programs the
 verifier knows the type of some pointers, and those can be read with a plain load instead. `typed` decides
 which pointers qualify: `bpf.Arg`, `bpf.CurrentTask`, and pointers loaded from fields of such pointers.
+
+## Kernel functions
+
+A function marked `//bpf:kfunc` (`compiler.kfuncs`) stands for a function of the kernel; its Go body, if it has
+one, is ignored. A call puts the arguments in R1–R5 like a helper call and emits a call instruction whose
+source register field says "kernel function" and whose immediate is the number of the function's BTF type in
+the running kernel. That number is not known when compiling: the instruction is recorded as an `rt.Relo` with
+the function's name, and `rt.Relocate` looks it up in the kernel's BTF when the program is loaded, as it does
+for struct field offsets. cilium/ebpf passes such an instruction through as it is; its own handling of kernel
+functions is tied to its ELF reader.
+
+A pointer to a `//bpf:kernel` struct that a kernel function returns counts as `typed`, in every kind of
+program.
 
 ## bpf.Printf
 

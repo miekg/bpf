@@ -11,10 +11,20 @@ import (
 
 const mmapable = 1 << 10 // BPF_F_MMAPABLE
 
+// DataVar describes one variable in the data map: where it is, and its type
+// as BTF (see BTFOf), nil if that cannot be described.
+type DataVar struct {
+	Name   string
+	Offset int64
+	Type   btf.Type
+}
+
 // DataMapSpec describes the single-entry array map that holds a package's
-// kernel-side variables. init is their initial memory image.
-func DataMapSpec(name string, init []byte) *ebpf.MapSpec {
-	return &ebpf.MapSpec{
+// kernel-side variables. init is their initial memory image. With vars, the
+// map's value is described to the kernel as a struct with one field per
+// variable, so that tools such as bpftool show the variables by name.
+func DataMapSpec(name string, init []byte, vars ...DataVar) *ebpf.MapSpec {
+	spec := &ebpf.MapSpec{
 		Name:       name,
 		Type:       ebpf.Array,
 		KeySize:    4,
@@ -23,6 +33,23 @@ func DataMapSpec(name string, init []byte) *ebpf.MapSpec {
 		Flags:      mmapable,
 		Contents:   []ebpf.MapKV{{Key: uint32(0), Value: append([]byte(nil), init...)}},
 	}
+	value := &btf.Struct{Name: btfName(name), Size: uint32(len(init))}
+	end := int64(0)
+	for _, v := range vars {
+		if v.Type == nil || v.Offset < end {
+			continue // not describable, or not in order: leave a gap
+		}
+		size, err := btf.Sizeof(v.Type)
+		if err != nil || v.Offset+int64(size) > int64(len(init)) {
+			continue
+		}
+		value.Members = append(value.Members, btf.Member{Name: btfName(v.Name), Type: v.Type, Offset: btf.Bits(8 * v.Offset)})
+		end = v.Offset + int64(size)
+	}
+	if len(value.Members) > 0 {
+		spec.Key, spec.Value = BTFOf[uint32](), value
+	}
+	return spec
 }
 
 // Var is the userland view of a kernel-side package-level variable. Both

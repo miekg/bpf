@@ -1,9 +1,12 @@
 package rt
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/asm"
+	"github.com/cilium/ebpf/btf"
 	"github.com/cilium/ebpf/rlimit"
 )
 
@@ -52,5 +55,64 @@ func TestMapBTF(t *testing.T) {
 	}
 	if BTFOf[struct{ P *int }]() != nil {
 		t.Error("a struct with a pointer should have no BTF")
+	}
+}
+
+// TestDataMapBTF creates the map that holds package-level variables with a
+// description of them, and checks that the kernel takes it.
+func TestDataMapBTF(t *testing.T) {
+	if err := rlimit.RemoveMemlock(); err != nil {
+		t.Skip(err)
+	}
+	init := make([]byte, 64)
+	init[8] = 7
+	spec := DataMapSpec("pkgdata", init,
+		DataVar{Name: "counter", Offset: 0, Type: BTFOf[uint64]()},
+		DataVar{Name: "limit", Offset: 8, Type: BTFOf[uint32]()},
+		DataVar{Name: "skipped", Offset: 12, Type: nil},
+		DataVar{Name: "totals", Offset: 16, Type: BTFOf[stats]()},
+		DataVar{Name: "too far", Offset: 60, Type: BTFOf[uint64]()},
+	)
+	st, ok := spec.Value.(*btf.Struct)
+	if !ok || len(st.Members) != 3 || st.Members[2].Name != "totals" || st.Members[2].Offset.Bytes() != 16 {
+		t.Fatalf("value type %+v", spec.Value)
+	}
+	m, err := ebpf.NewMap(spec)
+	if err != nil {
+		t.Skip("cannot create maps here:", err)
+	}
+	defer m.Close()
+	info, err := m.Info()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id, ok := info.BTFID(); !ok || id == 0 {
+		t.Fatalf("the data map has no BTF attached (id %d, known %v)", id, ok)
+	}
+	var value [64]byte
+	if err := m.Lookup(uint32(0), &value); err != nil || value[8] != 7 {
+		t.Fatalf("initial contents: %v, %v", value[:16], err)
+	}
+	if plain := DataMapSpec("pkgdata", init); plain.Value != nil {
+		t.Error("a data map without variables should have no BTF")
+	}
+}
+
+// TestKfuncRelocation checks that a call to a kernel function gets the
+// function's BTF id, and that a function the kernel lacks is reported.
+func TestKfuncRelocation(t *testing.T) {
+	if _, err := btf.LoadKernelSpec(); err != nil {
+		t.Skip("no kernel BTF:", err)
+	}
+	insns := asm.Instructions{{OpCode: asm.OpCode(asm.JumpClass).SetJumpOp(asm.Call), Src: asm.PseudoKfuncCall}}
+	if err := Relocate(insns, []Relo{{Insn: 0, Kfunc: "bpf_rcu_read_lock"}}); err != nil {
+		t.Skip("this kernel has no bpf_rcu_read_lock:", err)
+	}
+	if insns[0].Constant <= 0 || !insns[0].IsKfuncCall() {
+		t.Errorf("call instruction after relocation: %v", insns[0])
+	}
+	err := Relocate(insns, []Relo{{Insn: 0, Kfunc: "bpf_no_such_function"}})
+	if err == nil || !strings.Contains(err.Error(), "no function bpf_no_such_function") {
+		t.Errorf("a missing kernel function: %v", err)
 	}
 }

@@ -28,7 +28,7 @@ const xdpRoom = 256 // headroom and tailroom of a test packet
 func NewXDP(pkt []byte) *XDP {
 	x := &XDP{buf: make([]byte, xdpRoom+len(pkt)+xdpRoom), head: xdpRoom, tail: xdpRoom + len(pkt)}
 	copy(x.buf[x.head:], pkt)
-	x.pkt = x.buf[x.head:x.tail]
+	x.pkt = x.buf[x.head:x.tail:x.tail]
 	return x
 }
 
@@ -42,7 +42,7 @@ func (x *XDP) AdjustHead(delta int) int {
 		return -1
 	}
 	x.head = head
-	x.pkt = x.buf[x.head:x.tail]
+	x.pkt = x.buf[x.head:x.tail:x.tail]
 	return 0
 }
 
@@ -58,7 +58,7 @@ func (x *XDP) AdjustTail(delta int) int {
 		x.buf[i] = 0
 	}
 	x.tail = tail
-	x.pkt = x.buf[x.head:x.tail]
+	x.pkt = x.buf[x.head:x.tail:x.tail]
 	return 0
 }
 

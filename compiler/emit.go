@@ -8,6 +8,7 @@ import (
 	"go/parser"
 	"go/token"
 	"go/types"
+	"sort"
 	"strconv"
 	"strings"
 	"unicode"
@@ -290,7 +291,14 @@ func (r *Result) Generate() ([]byte, error) {
 			}
 			p("%d", b)
 		}
-		p("}),\n")
+		p("}")
+		// The variables, lowest address first.
+		byOffset := append([]varField(nil), vfs...)
+		sort.Slice(byOffset, func(i, j int) bool { return byOffset[i].g.Offset < byOffset[j].g.Offset })
+		for _, vf := range byOffset {
+			p(",\n\t\t\t\trt.DataVar{Name: %q, Offset: %d, Type: rt.BTFOf[%s]()}", vf.g.Name, vf.g.Offset, vf.t)
+		}
+		p("),\n")
 	}
 	p("\t\t},\n\t\tPrograms: map[string]*ebpf.ProgramSpec{\n")
 	for _, pr := range r.Progs {
@@ -310,8 +318,12 @@ func (r *Result) Generate() ([]byte, error) {
 		if len(pr.Relos) == 0 {
 			continue
 		}
-		p("\n// %sRelos lists the instructions of %s that add the offset of a kernel\n// struct field.\nvar %sRelos = []rt.Relo{\n", pr.Name, pr.Name, pr.Name)
+		p("\n// %sRelos lists the instructions of %s that add the offset of a kernel\n// struct field or call a kernel function.\nvar %sRelos = []rt.Relo{\n", pr.Name, pr.Name, pr.Name)
 		for _, rl := range pr.Relos {
+			if rl.Kfunc != "" {
+				p("\t{Insn: %d, Kfunc: %q},\n", rl.Insn, rl.Kfunc)
+				continue
+			}
 			p("\t{Insn: %d, Fields: []rt.FieldRef{", rl.Insn)
 			for i, f := range rl.Fields {
 				if i > 0 {

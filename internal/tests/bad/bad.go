@@ -29,7 +29,21 @@ func Run(ctx *bpf.XDP) int {
 	names[s]++
 	ev := <-events
 	f := 1.5 * float64(ev.N)
-	buf := make([]byte, 8)
+	buf := make([]byte, ev.N)
 	local := map[int]int{}
-	return int(f) + len(buf) + len(local)
+	return int(f) + len(buf) + len(local) + int(either(ctx, start)) + len(dangling())
+}
+
+func either(ctx *bpf.XDP, n int) byte {
+	var buf [4]byte
+	s := buf[:]
+	if n > 2 {
+		s = ctx.Packet()
+	}
+	return s[0]
+}
+
+func dangling() []byte {
+	var buf [4]byte
+	return buf[1:]
 }
