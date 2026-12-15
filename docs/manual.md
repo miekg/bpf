@@ -132,10 +132,13 @@ Regenerate after every change to the kernel side.
 
 ```
 go2bpf [-o file] [-dump] [dir]
+go2bpf -kernel [-o file] [-pkg name] [-btf file] struct[:field,field...] ...
 ```
 
 `-dump` prints the maps, variables, kernel field relocations and the assembly of every program instead of
 writing the file.
+
+`-kernel` writes Go declarations of kernel structs instead of compiling anything; see section 5.
 
 ## 2. Program types
 
@@ -365,6 +368,9 @@ Userland gets an `*rt.Var[T]` per variable, with `Load()` and `Store(v)`. Becaus
 
 A variable of an atomic type (`atomic.Uint64`) is seen from userland as the integer it holds.
 
+The kernel is told the names and types of the variables, as it is for the keys and values of maps, so
+`bpftool map dump` shows them by name.
+
 ### Stack traces
 
 ```go
@@ -387,7 +393,7 @@ which is the check the verifier insists on; you do not write it yourself.
 pkt := ctx.Packet()
 proto := pkt[23]                              // one byte
 port := binary.BigEndian.Uint16(pkt[36:38])   // two bytes, big-endian
-tail := pkt[14:]                              // a sub-slice
+tail := pkt[14:]                              // a sub-slice, with its own length
 n := len(pkt)
 pkt[22]--                                     // XDP and TC may write
 binary.BigEndian.PutUint16(pkt[36:], 8080)    // write two bytes, big-endian
@@ -429,10 +435,44 @@ A plain `range pkt` is rejected by the verifier.
 
 ### Limits
 
-- `len` works on `ctx.Packet()` and on slices cut from it in the same function, not on a slice received as a
-  parameter.
-- Indexing a sub-slice is checked against the end of the packet, not the end of the sub-slice.
-- Slices of anything other than the packet are not supported.
+- A loop over the packet needs a bound the verifier can see: `range pkt[:64]`, not `range pkt`.
+- An index or offset into the packet that is only known at run time must have a bound too: derived from a
+  byte or masked, for example.
+
+### Slices of arrays
+
+Any array can be sliced: one in a local variable, in a package-level variable, or in a map value reached
+through a pointer. Such slices work as in Go, and can be passed to and returned from functions:
+
+```go
+var buf [64]byte
+n := copy(buf[:], pkt[14:78])          // copy returns the number of elements copied
+key := buf[:16]
+rest := buf[16:n]
+for len(rest) >= 4 {                   // walk a slice by cutting off its front
+	sum += binary.BigEndian.Uint32(rest)
+	rest = rest[4:]
+}
+
+func sum(s []byte) (h uint64) {        // works for slices of arrays and of the packet
+	for _, b := range s {
+		h = h*31 + uint64(b)
+	}
+	return h
+}
+```
+
+- The elements can be integers, or arrays or structs of them.
+- `len`, `cap`, indexing, `range`, slicing, `copy`, comparison with `nil` and `encoding/binary` work on them.
+- `make([]T, n)` with a constant `n` gives a slice of an array on the stack.
+- There is no `append`, and a slice cannot be stored in a struct, an array, a map or a package-level variable.
+- A slice cannot be extended beyond its length: `cap(s) == len(s)`. In Go, `s[:n]` may reach past `len(s)` up
+  to the capacity; here that panics.
+- A function cannot return a slice of an array on its own stack, and a slice cannot be the packet on one
+  path and an array on another. Both are compile errors.
+- A function that takes a slice is compiled once for each kind of slice it is given (packet or array).
+
+Slices cost stack: each is three words, 24 bytes, of the 512 a function has.
 
 ## 5. Kernel structs
 
@@ -469,6 +509,44 @@ By default a field read calls `bpf_probe_read_kernel`. A nil or bad pointer read
 Reading kernel structs needs a kernel built with `CONFIG_DEBUG_INFO_BTF` (`/sys/kernel/btf/vmlinux` exists),
 which distribution kernels have.
 
+### Writing the declarations
+
+`go2bpf -kernel` writes these structs from the kernel's own type information, so the names and types do not
+have to be looked up and typed in:
+
+```
+$ go2bpf -kernel -o kernel.go task_struct:pid,tgid,comm,real_parent,mm mm_struct:start_stack
+```
+
+```go
+//bpf:kernel task_struct
+type TaskStruct struct {
+	Pid        int32
+	Tgid       int32
+	Comm       [16]byte
+	RealParent *TaskStruct
+	Mm         *MmStruct
+}
+
+//bpf:kernel mm_struct
+type MmStruct struct {
+	StartStack uint64
+}
+```
+
+- Each argument is a kernel struct or union, optionally with the fields wanted after a colon. Without a list
+  it gets every field that has a Go equivalent, which for `task_struct` is some 160 of them. That is a
+  convenient way to see what there is; fields that are not used cost nothing and can be deleted.
+- A pointer to another struct on the command line becomes a pointer to its Go type, and a struct held by value
+  becomes that type. Other pointers become `uint64`, with the C type in a comment.
+- Bitfields, structs that were not asked for, and types Go has no equivalent of are left out; asking for such
+  a field by name is an error that says why.
+- A field whose name does not survive the trip to Go and back (`__state`) gets a `bpf:"…"` tag.
+- The file is for the `bpf` build tag and for package `main`; `-pkg` names another package.
+- The declarations are written from the kernel the command runs on, or from a file of type information given
+  with `-btf`. Since only names and types are taken, not offsets, they are good for other kernels that have
+  the same fields.
+
 ### Direct loads
 
 In `fentry`, `fexit` and `tp_btf` programs the kernel knows the type of every argument. Take pointer arguments
@@ -493,6 +571,76 @@ Reading a field through `bpf.Arg`, through `bpf.CurrentTask`, or through a point
 is then a single load instruction, with no helper call. The compiler falls back to the helper for arrays,
 run-time indexes, pointers that were passed to another function, and `bpf.KernelPointer`.
 
+### Kernel functions (kfuncs)
+
+Besides the helpers in package `bpf`, the kernel offers functions of its own to BPF programs, and everything it
+has added in recent years comes this way. Declare the ones you use with `//bpf:kfunc`, and call them:
+
+```go
+//bpf:kernel task_struct
+type task struct{ Pid, Tgid int32 }
+
+//bpf:kfunc bpf_task_from_pid
+func taskFromPid(pid int32) *task { return nil }
+
+//bpf:kfunc bpf_task_release
+func taskRelease(t *task) {}
+
+t := taskFromPid(pid)
+if t == nil {
+	return 0
+}
+tgid := t.Tgid // a direct load
+taskRelease(t)
+```
+
+- The directive names the kernel function; without a name it is the Go function's own name.
+- The body is not used in BPF. It is there so that the package is ordinary Go, and it is what runs when the
+  code is run as plain Go. A declaration without a body works too.
+- Arguments and the result are integers and pointers, five arguments at most. The verifier checks each call
+  against the kernel's declaration of the function, so a wrong signature is an error when the program is
+  loaded, not when it is compiled.
+- A pointer to a `//bpf:kernel` struct returned by a kernel function is one the verifier knows the type of:
+  its fields are read with direct loads, in any kind of program. It can be nil, and the verifier insists on
+  the check.
+- Which functions exist, and which kinds of program may call them, depends on the kernel version. A missing
+  function is an error when the program is loaded. Functions of kernel modules cannot be called.
+
+**References.** Many kernel functions hand out something that must be given back (`bpf_task_from_pid` and
+`bpf_task_release`, iterators and their `destroy`). The verifier rejects a program that can end without doing
+so, and that includes ending in a panic. So between taking and releasing, do nothing that can panic: no
+indexing with a run-time index, no slicing, no packet access, no division by a variable, no call to a function
+that does these. Read what you need into local variables, release, then work with them.
+
+**Loops the verifier follows once.** The kernel's number iterator turns a loop into something the verifier
+checks without stepping through every round, so the number of rounds is not limited by its budget:
+
+```go
+type iterNum struct{ opaque uint64 } // struct bpf_iter_num
+
+//bpf:kfunc
+func bpf_iter_num_new(it *iterNum, start, end int32) int32 { return 0 }
+
+//bpf:kfunc
+func bpf_iter_num_next(it *iterNum) *int32 { return nil }
+
+//bpf:kfunc
+func bpf_iter_num_destroy(it *iterNum) {}
+
+var it iterNum
+bpf_iter_num_new(&it, 0, n)
+for {
+	p := bpf_iter_num_next(&it)
+	if p == nil {
+		break
+	}
+	sum += uint32(*p)
+}
+bpf_iter_num_destroy(&it)
+```
+
+The rule about references applies to the body of such a loop.
+
 ## 6. The Go subset
 
 ### Works
@@ -501,7 +649,10 @@ run-time indexes, pointers that were passed to another function, and `bpf.Kernel
   comparison, shifts by more than the width, division.
 - Structs, arrays, nested as you like; pointers to them; `new`.
 - `if`, `for` (all forms), `switch`, `fallthrough`, `goto`, labeled `break` and `continue`, `&&` and `||`.
-- `range` over an integer, an array, a pointer to an array, a package-level table, and part of the packet.
+- `range` over an integer, an array, a pointer to an array, a package-level table, a slice, and part of the
+  packet.
+- Slices of arrays and of the packet, with `len`, `cap`, `copy` and `make` with a constant length; see
+  section 4.
 - Functions and methods (pointer and value receivers), generics, any number of arguments and results, structs
   and arrays passed and returned by value.
 - `==` and `!=` on structs and arrays.
@@ -510,7 +661,7 @@ run-time indexes, pointers that were passed to another function, and `bpf.Kernel
 - From the standard library: `sync/atomic` (Add, Load, Store, Swap,
   CompareAndSwap, as functions and as the atomic types, for 32 and 64 bit
   integers), `encoding/binary` (`BigEndian` and `LittleEndian` `Uint16`,
-  `Uint32`, `Uint64` and their `Put` counterparts, on the packet), `math/bits.ReverseBytes16/32/64`,
+  `Uint32`, `Uint64` and their `Put` counterparts, on slices of bytes), `math/bits.ReverseBytes16/32/64`,
   `math/rand.Uint32` and `math/rand/v2.Uint32`.
 
 ### Does not work, and what to do instead
@@ -518,7 +669,7 @@ run-time indexes, pointers that were passed to another function, and `bpf.Kernel
 | Go                                                                             | Instead                                        |
 | ------------------------------------------------------------------------------ | ---------------------------------------------- |
 | strings                                                                        | fixed-size byte arrays; compare them with `==` |
-| slices other than the packet, `append`, `copy`, `make([]T)`                    | fixed-size arrays                              |
+| `append`, `make([]T, n)` with a variable `n`, slices stored in structs or maps | a fixed-size array, and slices of it           |
 | local maps and channels                                                        | package-level ones                             |
 | `range` over a map, `len(m)`                                                   | iterate from userland                          |
 | closures that capture variables                                                | a function with parameters                     |
@@ -536,7 +687,8 @@ Each of these is reported at compile time with its source position.
 - **Stack.** A function has 512 bytes of stack, and so does a chain of calls in total. Large structs belong in
   a map or a package-level variable. The compiler reports a function that does not fit.
 - **Loops.** The verifier simulates every iteration, so loops need a bound it can see, and very long loops
-  (hundreds of thousands of instructions in total) are rejected.
+  (hundreds of thousands of instructions in total) are rejected. The kernel's number iterator is the way
+  around that; see "Kernel functions" in section 5.
 - **Code size.** The compiler keeps values in four registers and on the stack; its output is larger than
   clang's.
 
@@ -559,7 +711,8 @@ the kernel a few things behave differently.
 - **LPM maps** match prefixes; the same code run as plain Go matches keys exactly.
 - **Kernel struct reads.** A nil or bad pointer reads as zero. As plain Go, `bpf.CurrentTask` and `bpf.Arg`
   return nil.
-- **Sub-slices of the packet** are bounds-checked against the end of the packet, not their own length.
+- **Slices cannot grow.** `cap(s)` is `len(s)`, so `s[:n]` with `n` over the length panics where Go would
+  allow it up to the capacity.
 - **`println`** prints bools as 1 and 0.
 - **Byte order.** Only little-endian machines are supported.
 
@@ -658,6 +811,8 @@ On a function, as listed in section 2: `xdp`, `tc`, `cgroup_skb`, `cgroup_sock_a
 
 On a package-level map: `lru`, `percpu`, `array`, `lpm`.
 
+On a function that stands for a function of the kernel: `kfunc [name]`.
+
 On a struct type: `kernel name`.
 
 Anywhere in the package: `license X`.
@@ -724,6 +879,7 @@ The compiler targets recent kernels. Features and the first Linux release that h
 | kernel struct access, fentry, fexit, tp_btf                    | 5.5, with BTF |
 | `atomic.Swap`, `CompareAndSwap`, and `Add` used for its result | 5.12          |
 | tcx attach (`//bpf:tc`)                                        | 6.6           |
+| kernel functions (`//bpf:kfunc`)                               | 5.13; most of them are newer, the number iterator is 6.4 |
 
 The tests have been run on Linux 6.18 on amd64. Other kernels and arm64 are covered by the CI workflow but had
 not been run when this was written.

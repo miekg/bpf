@@ -6,6 +6,8 @@ import (
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
 	"golang.org/x/tools/go/ssa"
+
+	"github.com/miekg/bpf/rt"
 )
 
 // An intrinsic replaces a call to a known Go function with BPF code.
@@ -158,6 +160,48 @@ func stackID(g *fgen, v *ssa.Call, args []ssa.Value) {
 	g.result(v)
 }
 
+// kfuncCall compiles a call to a function declared with //bpf:kfunc: a
+// function of the kernel itself. The call instruction names it by the number
+// of its type information in the running kernel, which is filled in when the
+// program is loaded (rt.Relocate). The verifier checks the arguments against
+// the kernel's own declaration of the function.
+func (g *fgen) kfuncCall(v *ssa.Call, name string, args []ssa.Value) {
+	if len(args) > 5 {
+		g.errorf("kernel function %s: at most five arguments can be passed", name)
+		return
+	}
+	var words []func(r asm.Register)
+	for _, a := range args {
+		if g.kindOf(a.Type()) != kScalar {
+			g.errorf("kernel function %s: arguments are integers and pointers, not %s", name, a.Type())
+			return
+		}
+		if isAddr(a) {
+			// Computing an address needs scratch registers that may
+			// already hold arguments, so do it up front.
+			l := g.temp(8)
+			g.emit(asm.StoreMem(asm.R10, l.off, g.use(a, asm.R1), asm.DWord))
+			words = append(words, func(r asm.Register) { g.emit(asm.LoadMem(r, asm.R10, l.off, asm.DWord)) })
+			continue
+		}
+		words = append(words, func(r asm.Register) { g.reg(a, r) })
+	}
+	for i, w := range words {
+		w(asm.R1 + asm.Register(i))
+	}
+	g.e.relos = append(g.e.relos, rt.Relo{Insn: len(g.e.insns), Kfunc: name})
+	g.emit(asm.Instruction{OpCode: asm.OpCode(asm.JumpClass).SetJumpOp(asm.Call), Src: asm.PseudoKfuncCall})
+	switch k := g.kindOf(v.Type()); {
+	case k == kNone:
+	case k == kScalar && isPointer(v.Type()):
+		g.set(v, asm.R0)
+	case k == kScalar:
+		g.result(v)
+	default:
+		g.errorf("kernel function %s: the result is an integer or a pointer, not %s", name, v.Type())
+	}
+}
+
 // identity compiles a conversion that only exists for Go's type system.
 func identity(g *fgen, v *ssa.Call, args []ssa.Value) {
 	g.set(v, g.use(args[0], asm.R1))
@@ -192,6 +236,8 @@ func packet(data, dataEnd int16) intrinsic {
 		g.emit(asm.LoadMem(asm.R3, ctx, dataEnd, asm.Word))
 		g.emit(asm.StoreMem(asm.R10, dst.off, asm.R2, asm.DWord))
 		g.emit(asm.StoreMem(asm.R10, dst.off+8, asm.R3, asm.DWord))
+		g.emit(asm.Sub.Reg(asm.R3, asm.R2))
+		g.emit(asm.StoreMem(asm.R10, dst.off+16, asm.R3, asm.DWord))
 	}
 }
 
@@ -336,10 +382,10 @@ func byteOrder(size int64, big bool) intrinsic {
 	return func(g *fgen, v *ssa.Call, args []ssa.Value) {
 		s := args[len(args)-1]
 		if g.kindOf(s.Type()) != kSlice {
-			g.errorf("encoding/binary only works on packet slices in BPF")
+			g.errorf("encoding/binary works on slices of bytes in BPF")
 			return
 		}
-		base, off := g.ea(addr{kind: aPkt, base: s}, size)
+		base, off := g.ea(g.sliceAddr(s), size)
 		d := g.out(v, asm.R1)
 		g.emit(asm.LoadMem(d, base, off, asmSize(size)))
 		if big {
@@ -355,14 +401,14 @@ func putByteOrder(size int64, big bool) intrinsic {
 	return func(g *fgen, v *ssa.Call, args []ssa.Value) {
 		s, x := args[len(args)-2], args[len(args)-1]
 		if g.kindOf(s.Type()) != kSlice {
-			g.errorf("encoding/binary only works on packet slices in BPF")
+			g.errorf("encoding/binary works on slices of bytes in BPF")
 			return
 		}
 		g.reg(x, asm.R1)
 		if big {
 			g.emit(asm.HostTo(asm.BE, asm.R1, asmSize(size)))
 		}
-		base, off := g.ea(addr{kind: aPkt, base: s}, size)
+		base, off := g.ea(g.sliceAddr(s), size)
 		g.emit(asm.StoreMem(base, off, asm.R1, asmSize(size)))
 	}
 }
@@ -379,40 +425,6 @@ func byteSwap(size int64) intrinsic {
 		g.emit(asm.HostTo(asm.BE, d, asmSize(size)))
 		g.set(v, d)
 	}
-}
-
-// sliceLen computes the length of the packet slice x into R0. A packet slice
-// is stored as a pointer and data_end, so the length of pkt[a:b] is not in
-// memory: it is worked out from how the slice was made, which must be visible
-// in this function. It may clobber R1.
-func (g *fgen) sliceLen(x ssa.Value) bool {
-	switch x := x.(type) {
-	case *ssa.Call:
-		// ctx.Packet(): data_end - data.
-		if !isPacketCall(x.Common().StaticCallee()) {
-			return false
-		}
-		l := g.loc(x)
-		g.emit(asm.LoadMem(asm.R0, asm.R10, l.off+8, asm.DWord))
-		g.emit(asm.LoadMem(asm.R1, asm.R10, l.off, asm.DWord))
-		g.emit(asm.Sub.Reg(asm.R0, asm.R1))
-		return true
-	case *ssa.Slice:
-		if x.High != nil {
-			g.reg(x.High, asm.R0) // s[a:b] has length b-a
-		} else if !g.sliceLen(x.X) {
-			return false
-		}
-		if x.Low != nil {
-			if n, ok := g.imm(x.Low); ok {
-				g.emit(asm.Sub.Imm(asm.R0, n))
-			} else {
-				g.emit(asm.Sub.Reg(asm.R0, g.use(x.Low, asm.R1)))
-			}
-		}
-		return true
-	}
-	return false
 }
 
 func funcName(f *ssa.Function) string {
@@ -471,13 +483,17 @@ func (g *fgen) call(v *ssa.Call) {
 			g.set(v, asm.R0)
 		case "println", "print":
 			g.println(com.Args, b.Name() == "println")
-		case "len":
+		case "len", "cap":
+			// A slice cannot be extended, so its capacity is its length.
 			x := com.Args[0]
-			if g.kindOf(x.Type()) != kSlice || !g.sliceLen(x) {
-				g.errorf("len is only supported on ctx.Packet() and on slices cut from it in the same function in BPF")
+			if g.kindOf(x.Type()) != kSlice {
+				g.errorf("%s is only supported on slices in BPF", b.Name())
 				return
 			}
+			g.lenInto(x)
 			g.set(v, asm.R0)
+		case "copy":
+			g.copySlices(v, com.Args[0], com.Args[1])
 		default:
 			g.errorf("builtin %s is not supported in BPF", b.Name())
 		}
@@ -495,6 +511,10 @@ func (g *fgen) call(v *ssa.Call) {
 	key := origin.RelString(nil)
 	if in, ok := intrinsics[key]; ok {
 		in(g, v, com.Args)
+		return
+	}
+	if name, ok := g.c.kfuncs[origin]; ok {
+		g.kfuncCall(v, name, com.Args)
 		return
 	}
 	if origin.Pkg != g.c.spkg || len(callee.Blocks) == 0 {
@@ -528,7 +548,7 @@ func (g *fgen) call(v *ssa.Call) {
 			}
 			words = append(words, func(r asm.Register) { g.reg(a, r) })
 		case kSlice:
-			for i := range int16(2) {
+			for i := range int16(sliceWords) {
 				i := i
 				words = append(words, func(r asm.Register) {
 					if _, ok := a.(*ssa.Const); ok {
@@ -576,7 +596,8 @@ func (g *fgen) call(v *ssa.Call) {
 	for i, w := range words {
 		w(asm.R1 + asm.Register(i))
 	}
-	g.emit(asm.Call.Label(funcName(callee)))
+	pk := g.calleeVariant(com.Args)
+	g.emit(asm.Call.Label(variantName(callee, pk)))
 	if g.c.mayPanic(callee) {
 		// The callee panicked: so does this function.
 		g.emit(asm.JNE.Imm(asm.R0, 0, g.panicLabel()))
@@ -584,5 +605,19 @@ func (g *fgen) call(v *ssa.Call) {
 	if !viaPtr && g.kindOf(v.Type()) == kScalar {
 		g.set(v, asm.R0)
 	}
-	g.callees = append(g.callees, callee)
+	// A memory slice that comes back as a range of the array of one of
+	// the arguments (see sliceInfo): fill in the array.
+	res := g.c.slices(callee, pk)
+	off := int16(0)
+	results := callee.Signature.Results()
+	for i := range results.Len() {
+		if j := res.alias[i]; j >= 0 && res.results[i] == sMem {
+			if _, isNil := com.Args[j].(*ssa.Const); !isNil {
+				g.emit(asm.LoadMem(asm.R1, asm.R10, g.loc(com.Args[j]).off, asm.DWord))
+				g.emit(asm.StoreMem(asm.R10, g.loc(v).off+off, asm.R1, asm.DWord))
+			}
+		}
+		off += int16(g.slotSize(results.At(i).Type()))
+	}
+	g.callees = append(g.callees, target{callee, pk})
 }

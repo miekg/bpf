@@ -228,8 +228,8 @@ and `for i, b := range pkt[a:b]` all work. The verifier must be able to bound ev
 packet needs a constant limit: `range pkt[:64]`, or `i < len(pkt) && i < 64`. A plain `range pkt` is rejected
 by the verifier.
 
-`len` works on `ctx.Packet()` and on slices cut from it in the same function. A packet slice is stored as a
-pointer plus the end of the packet, so the length of a slice received as a parameter is not known.
+Arrays can be sliced too, wherever they are: `buf[:]`, `buf[a:b]`, `copy`, `len`, and slices as function
+parameters and results all work. See the manual, section 4.
 
 ## Where BPF differs from Go
 
@@ -273,9 +273,8 @@ between the instructions, and the function names show up in `bpftool prog` and i
 
 ## Limits
 
-Not supported yet: strings, floating point, slices other than the packet, interfaces, closures, goroutines,
-`defer`, ranging over maps, and most of the standard library. Per-CPU arrays, arrays as maps, tail calls and
-LSM programs are not implemented. Kernel struct access cannot read bitfields or kernel module types, and there
+Not supported yet: strings, floating point, `append`, interfaces, closures, goroutines,
+`defer`, ranging over maps, and most of the standard library. Tail calls and LSM programs are not implemented. Kernel struct access cannot read bitfields or kernel module types, and there
 is no check for a field's existence other than failing the load.
 
 A function with many live values can exceed BPF's 512-byte stack; the compiler reports that. Targets are

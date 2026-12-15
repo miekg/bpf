@@ -180,15 +180,17 @@ type compiler struct {
 	errs  []error
 	seen  map[string]bool
 
-	btfProg  bool                       // the program being compiled is fentry, fexit or tp_btf
-	panicky  map[*ssa.Function]bool     // see mayPanic
-	strings  map[string]int64           // format strings placed in the data map
-	sources  map[string][]string        // source files, by line
-	kernel   map[*types.TypeName]string // //bpf:kernel structs
-	inits    map[*types.Var]ast.Expr    // initialisers of package-level variables
-	globals  map[*types.Var]*Global
-	globalsL []*Global
-	data     []byte
+	btfProg   bool                       // the program being compiled is fentry, fexit or tp_btf
+	kfuncs    map[*ssa.Function]string   // //bpf:kfunc functions and their kernel names
+	panicky   map[*ssa.Function]bool     // see mayPanic
+	sliceMemo map[sliceKey]*sliceInfo    // see slices
+	strings   map[string]int64           // format strings placed in the data map
+	sources   map[string][]string        // source files, by line
+	kernel    map[*types.TypeName]string // //bpf:kernel structs
+	inits     map[*types.Var]ast.Expr    // initialisers of package-level variables
+	globals   map[*types.Var]*Global
+	globalsL  []*Global
+	data      []byte
 }
 
 func (c *compiler) errorf(pos token.Pos, format string, args ...any) {
@@ -245,12 +247,14 @@ func Compile(dir string) (*Result, error) {
 		maps:  map[*types.Var]*Map{},
 		seen:  map[string]bool{},
 
-		sources: map[string][]string{},
-		panicky: map[*ssa.Function]bool{},
-		strings: map[string]int64{},
-		kernel:  map[*types.TypeName]string{},
-		inits:   map[*types.Var]ast.Expr{},
-		globals: map[*types.Var]*Global{},
+		sources:   map[string][]string{},
+		kfuncs:    map[*ssa.Function]string{},
+		panicky:   map[*ssa.Function]bool{},
+		sliceMemo: map[sliceKey]*sliceInfo{},
+		strings:   map[string]int64{},
+		kernel:    map[*types.TypeName]string{},
+		inits:     map[*types.Var]ast.Expr{},
+		globals:   map[*types.Var]*Global{},
 	}
 	res := &Result{PkgName: pkg.Name, PkgPath: pkg.PkgPath, License: "GPL", pkg: pkg}
 
@@ -283,6 +287,20 @@ func Compile(dir string) (*Result, error) {
 					continue
 				}
 				kind, attach, _ := strings.Cut(dirs[0], " ")
+				if kind == "kfunc" {
+					// A function of the kernel, under its own name unless
+					// the directive gives one.
+					name := strings.TrimSpace(attach)
+					if name == "" {
+						name = d.Name.Name
+					}
+					if obj, ok := pkg.TypesInfo.Defs[d.Name].(*types.Func); ok {
+						if fn := prog.FuncValue(obj); fn != nil {
+							c.kfuncs[fn] = name
+						}
+					}
+					continue
+				}
 				entries = append(entries, entry{d, kind, strings.TrimSpace(attach)})
 			}
 		}
@@ -750,12 +768,14 @@ func (c *compiler) initValue(name string, e ast.Expr, t types.Type, dst []byte) 
 func (c *compiler) compileProgram(entry *ssa.Function, p *Program) {
 	c.btfProg = p.Type == ebpf.Tracing
 	e := &emitter{alias: map[string]string{}}
-	queue := []*ssa.Function{entry}
-	seen := map[*ssa.Function]bool{entry: true}
+	// A function is compiled once for every combination of slice kinds it
+	// is called with; see slices.go.
+	queue := []target{{entry, ""}}
+	seen := map[target]bool{queue[0]: true}
 	for len(queue) > 0 {
 		f := queue[0]
 		queue = queue[1:]
-		g := newFgen(c, e, f, f == entry)
+		g := newFgen(c, e, f.fn, f.pk, f.fn == entry)
 		g.run()
 		for _, callee := range g.callees {
 			if !seen[callee] {

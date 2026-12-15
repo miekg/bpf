@@ -1,14 +1,20 @@
 // Command go2bpf compiles the //go:build bpf files of a Go package to eBPF
-// and writes bpf_gen.go, the userland file that loads them.
+// and writes zbpf.go, the userland file that loads them.
 //
 // Usage:
 //
 //	go2bpf [-o file] [-dump] [dir]
+//	go2bpf -kernel [-o file] [-pkg name] [-btf file] struct[:field,field...] ...
 //
-// It is meant to be run from a go:generate line in a file that is built
-// without the bpf tag:
+// The first form is meant to be run from a go:generate line in a file that
+// is built without the bpf tag:
 //
 //	//go:generate go run github.com/miekg/bpf/cmd/go2bpf
+//
+// The second form writes Go declarations of kernel structs, for use with
+// //bpf:kernel, from the type information of the running kernel:
+//
+//	go2bpf -kernel -o kernel.go task_struct:pid,tgid,comm,real_parent
 package main
 
 import (
@@ -17,17 +23,27 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/cilium/ebpf/btf"
+
 	"github.com/miekg/bpf/compiler"
 )
 
 func main() {
 	out := flag.String("o", "", "output file (default: "+compiler.GenName+" in the package directory)")
 	dump := flag.Bool("dump", false, "print the eBPF assembly instead of writing the file")
+	kernel := flag.Bool("kernel", false, "write Go declarations of the kernel structs named as arguments")
+	pkg := flag.String("pkg", "main", "with -kernel: the package the declarations are for")
+	btfFile := flag.String("btf", "", "with -kernel: read type information from this file instead of the running kernel")
 	flag.Usage = func() {
 		fmt.Fprintln(os.Stderr, "usage: go2bpf [-o file] [-dump] [dir]")
+		fmt.Fprintln(os.Stderr, "       go2bpf -kernel [-o file] [-pkg name] [-btf file] struct[:field,field...] ...")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
+	if *kernel {
+		kernelStructs(*out, *pkg, *btfFile, flag.Args())
+		return
+	}
 	dir := "."
 	if flag.NArg() > 0 {
 		dir = flag.Arg(0)
@@ -47,6 +63,10 @@ func main() {
 		}
 		for _, p := range res.Progs {
 			for _, r := range p.Relos {
+				if r.Kfunc != "" {
+					fmt.Printf("%s: instruction %d calls the kernel function %s\n", p.Name, r.Insn, r.Kfunc)
+					continue
+				}
 				fmt.Printf("%s: instruction %d adds the offset of %v\n", p.Name, r.Insn, r.Fields)
 			}
 		}
@@ -68,4 +88,39 @@ func main() {
 		os.Exit(1)
 	}
 	fmt.Fprintf(os.Stderr, "go2bpf: wrote %s (%d programs, %d maps)\n", *out, len(res.Progs), len(res.Maps))
+}
+
+// kernelStructs writes Go declarations of the kernel structs in want to the
+// file out, or to standard output.
+func kernelStructs(out, pkg, btfFile string, want []string) {
+	if len(want) == 0 {
+		flag.Usage()
+		os.Exit(2)
+	}
+	var (
+		spec *btf.Spec
+		err  error
+	)
+	if btfFile != "" {
+		spec, err = btf.LoadSpec(btfFile)
+	} else if spec, err = btf.LoadKernelSpec(); err != nil {
+		err = fmt.Errorf("the type information of the running kernel (CONFIG_DEBUG_INFO_BTF): %w", err)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "go2bpf:", err)
+		os.Exit(1)
+	}
+	src, err := compiler.KernelStructs(spec, pkg, want)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "go2bpf:", err)
+		os.Exit(1)
+	}
+	if out == "" {
+		os.Stdout.Write(src)
+		return
+	}
+	if err := os.WriteFile(out, src, 0o644); err != nil {
+		fmt.Fprintln(os.Stderr, "go2bpf:", err)
+		os.Exit(1)
+	}
 }
