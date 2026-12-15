@@ -51,6 +51,21 @@ func Task(ctx *bpf.XDP) uint32 {
 	return uint32(tgid)
 }
 
+// Held does the same as Task, and indexes the packet with a byte of the
+// packet while it holds the task. That can panic, and the verifier only
+// accepts it because the deferred release runs then too.
+//
+//bpf:xdp
+func Held(ctx *bpf.XDP) uint32 {
+	pkt := ctx.Packet()
+	t := taskFromPid(int32(binary.LittleEndian.Uint32(pkt)))
+	if t == nil {
+		return 0
+	}
+	defer taskRelease(t)
+	return uint32(t.Tgid) + uint32(pkt[8+int(pkt[4])])
+}
+
 // Sum adds up the numbers from 0 up to the first byte of the packet times
 // 1000, with a loop the verifier does not have to follow round by round.
 //

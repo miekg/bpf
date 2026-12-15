@@ -37,6 +37,7 @@ for each. There is no optimiser. Most of the design is about producing code the 
 | `compiler/regalloc.go` | Decides which values live in registers R6–R9.                                                                                                                      |
 | `compiler/slices.go`   | Slices: working out which kind each one is, and the code for cutting, indexing and copying them. |
 | `compiler/kernel.go`   | `go2bpf -kernel`: Go declarations of kernel structs, from the kernel's BTF. |
+| `compiler/defer.go`    | `defer`: flags and saved arguments per statement, and the exit that runs what is due. |
 | `compiler/calls.go`    | Calls: builtins, the `intrinsics` table (helpers, `math/bits`, `sync/atomic`, …) and calls to other functions of the package.                                      |
 | `compiler/printf.go`   | `bpf.Printf` and `println`.                                                                                                                                        |
 | `compiler/emit.go`     | `Generate`: writes `zbpf.go`.                                                                                                                                      |
@@ -305,6 +306,23 @@ A Go panic (index out of range, division by zero, explicit `panic`) cannot unwin
 
 `mayPanic` decides statically whether a function can panic. For those functions R0 is taken by the status, so
 their real results travel through a hidden pointer (next section).
+
+## defer
+
+There is no list of deferred calls, because there is no heap to keep it on. A `defer` statement that is not in
+a loop runs at most once per call of its function, so each one gets a flag and room for its arguments in the
+frame (`deferSite`). The statement stores the arguments and sets the flag.
+
+A function with `defer` statements has a single exit, `name.exit` (`runDefers`). A return stores what it would
+have left in R0 in a slot and jumps there; so does the panic exit, with the panic status. The exit goes through
+the statements last one first, calls those whose flag is set, clearing the flag first, and then returns the
+saved value. A deferred call that panics jumps to the panic exit, which comes back for the rest.
+
+"Last one first" needs no bookkeeping: without loops, the statements that ran did so in the order of a
+topological sort of the blocks, so the reverse of that order is the reverse of the order they ran in.
+
+The verifier follows the flags exactly, since each is a constant on any one path. That is why a deferred
+release of a kernel reference satisfies it on every path, the panic exit included.
 
 ## Calls
 
