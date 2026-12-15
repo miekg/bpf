@@ -22,7 +22,7 @@ func work() {}
 //bpf:xdp
 func Run(ctx *bpf.XDP) int {
 	go work()
-	defer work()
+	defer func() { _ = ctx }()
 	counter += "x"
 	start++
 	s := fmt.Sprint(ctx.IngressIfindex)
@@ -31,7 +31,7 @@ func Run(ctx *bpf.XDP) int {
 	f := 1.5 * float64(ev.N)
 	buf := make([]byte, ev.N)
 	local := map[int]int{}
-	return int(f) + len(buf) + len(local) + int(either(ctx, start)) + len(dangling())
+	return int(f) + len(buf) + len(local) + int(either(ctx, start)) + len(dangling()) + loops(start)
 }
 
 func either(ctx *bpf.XDP, n int) byte {
@@ -46,4 +46,12 @@ func either(ctx *bpf.XDP, n int) byte {
 func dangling() []byte {
 	var buf [4]byte
 	return buf[1:]
+}
+
+func loops(n int) int {
+	for i := 0; i < n; i++ {
+		defer work()
+	}
+	recover()
+	return n
 }

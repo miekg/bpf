@@ -274,7 +274,7 @@ between the instructions, and the function names show up in `bpftool prog` and i
 ## Limits
 
 Not supported yet: strings, floating point, `append`, interfaces, closures, goroutines,
-`defer`, ranging over maps, and most of the standard library. Tail calls and LSM programs are not implemented. Kernel struct access cannot read bitfields or kernel module types, and there
+`recover`, ranging over maps, and most of the standard library. Tail calls and LSM programs are not implemented. Kernel struct access cannot read bitfields or kernel module types, and there
 is no check for a field's existence other than failing the load.
 
 A function with many live values can exceed BPF's 512-byte stack; the compiler reports that. Targets are

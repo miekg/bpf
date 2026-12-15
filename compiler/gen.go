@@ -124,9 +124,12 @@ type fgen struct {
 	fused      map[ssa.Value]bool // comparisons folded into the branch
 	callees    []target
 	si         *sliceInfo // the kind of every slice in the function
-	panics     bool
-	pos        token.Pos // position of the instruction being compiled
-	tooBig     bool
+
+	defers []*deferSite // the defer statements, in the order they can run
+	retVal loc          // with defers: what the function returns, see runDefers
+	panics bool
+	pos    token.Pos // position of the instruction being compiled
+	tooBig bool
 
 	// Frame space is reused once a value is dead. freeAfter lists the
 	// values whose last use is a given instruction.
@@ -1127,9 +1130,18 @@ func (g *fgen) run() {
 		g.c.errorf(f.Pos(), "closures are not supported in BPF")
 	}
 
+	for _, s := range g.defers {
+		g.emit(storeImm(s.flag.off, 0))
+	}
+
 	for i, b := range f.Blocks {
+		if b == f.Recover {
+			// Where Go continues after recover(), which is not
+			// supported; nothing jumps here.
+			continue
+		}
 		g.next = nil
-		if i+1 < len(f.Blocks) {
+		if i+1 < len(f.Blocks) && f.Blocks[i+1] != f.Recover {
 			g.next = f.Blocks[i+1]
 		}
 		g.pktChecked = map[ssa.Value]int64{}
@@ -1154,20 +1166,28 @@ func (g *fgen) run() {
 			g.release(ins)
 		}
 	}
+	if len(g.defers) > 0 {
+		g.runDefers() // before the panic exit: a deferred call can panic too
+	}
 	if g.panics {
 		// Where Go would panic, the program ends with result 0. A called
 		// function reports the panic to its caller with a non-zero R0, and
-		// the caller passes it on.
-		g.e.label(g.name + ".panic")
-		if g.entry {
-			g.emit(asm.Mov.Imm(asm.R0, 0))
-		} else {
+		// the caller passes it on. Deferred calls run first, as in Go.
+		status := int64(0)
+		if !g.entry {
 			if !g.c.mayPanic(g.f) {
 				g.c.errorf(g.f.Pos(), "internal error: %s can panic but was not expected to", g.name)
 			}
-			g.emit(asm.Mov.Imm(asm.R0, 1))
+			status = 1
 		}
-		g.emit(asm.Return())
+		g.e.label(g.name + ".panic")
+		if len(g.defers) > 0 {
+			g.emit(storeImm(g.retVal.off, status))
+			g.emit(asm.Ja.Label(g.exitLabel()))
+		} else {
+			g.emit(asm.Mov.Imm(asm.R0, int32(status)))
+			g.emit(asm.Return())
+		}
 	}
 }
 
@@ -1197,6 +1217,11 @@ func (c *compiler) mayPanic(fn *ssa.Function) bool {
 			case *ssa.BinOp:
 				_, isConst := ins.Y.(*ssa.Const)
 				p = p || (ins.Op == token.QUO || ins.Op == token.REM) && !isConst
+			case *ssa.Defer:
+				// A deferred call that panics makes this function panic.
+				if callee := ins.Common().StaticCallee(); callee != nil && callee.Pkg == c.spkg && len(callee.Blocks) > 0 {
+					p = p || c.mayPanic(callee)
+				}
 			case *ssa.Call:
 				if b, ok := ins.Common().Value.(*ssa.Builtin); ok && b.Name() == "copy" {
 					p = true
@@ -1324,6 +1349,7 @@ func (g *fgen) funcInfo() rt.Func {
 // which phis need a temporary.
 func (g *fgen) prepare() {
 	g.findPrintfs()
+	g.findDefers()
 	for _, b := range g.f.Blocks {
 		// Phis that read other phis of the same block must be assigned in
 		// parallel, through temporaries.
@@ -1660,6 +1686,11 @@ func (g *fgen) instr(ins ssa.Instruction) {
 		default:
 			g.reg(v.Results[0], asm.R0)
 		}
+		if len(g.defers) > 0 {
+			g.emit(asm.StoreMem(asm.R10, g.retVal.off, asm.R0, asm.DWord))
+			g.emit(asm.Ja.Label(g.exitLabel()))
+			return
+		}
 		g.emit(asm.Return())
 	case *ssa.Panic:
 		g.emit(asm.Ja.Label(g.panicLabel()))
@@ -1674,8 +1705,9 @@ func (g *fgen) instr(ins ssa.Instruction) {
 	case *ssa.Go:
 		g.errorf("goroutines are not supported in BPF")
 	case *ssa.Defer:
-		g.errorf("defer is not supported in BPF")
+		g.deferCall(v)
 	case *ssa.RunDefers:
+		// The return that follows goes through runDefers.
 	case *ssa.MakeClosure:
 		g.errorf("closures are not supported in BPF")
 	case *ssa.MakeMap, *ssa.MakeChan:

@@ -31,6 +31,7 @@ import (
 
 	"github.com/miekg/bpf/bpf"
 	"github.com/miekg/bpf/internal/tests/arith"
+	"github.com/miekg/bpf/internal/tests/deferred"
 	"github.com/miekg/bpf/internal/tests/lang"
 	"github.com/miekg/bpf/internal/tests/maps"
 	"github.com/miekg/bpf/internal/tests/maptypes"
@@ -126,6 +127,50 @@ func TestLang(t *testing.T) {
 
 // TestResize runs a program that pushes, pops, trims and grows the packet,
 // and compares the result and the outgoing packet with plain Go.
+// TestDefer compares deferred calls in the kernel with plain Go: the result,
+// and which calls ran in which order, also when the program panics.
+func TestDefer(t *testing.T) {
+	r, coll := load(t, "../internal/tests/deferred")
+	data, err := coll.Maps[DataMap].Memory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var order *rt.Var[uint64]
+	for _, g := range r.Globals {
+		if g.Name == "Order" {
+			order = rt.NewVar[uint64](data, g.Offset)
+		}
+	}
+	rng := rand.New(rand.NewSource(6))
+	panics, orders := 0, map[uint64]bool{}
+	for range 3000 {
+		pkt := make([]byte, 64)
+		rng.Read(pkt)
+		got, _, err := coll.Programs["Run"].Test(pkt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := func() (ret uint32) {
+			defer func() {
+				if recover() != nil {
+					ret = 0
+				}
+			}()
+			return deferred.Run(bpf.NewXDP(pkt))
+		}()
+		if got != want || order.Load() != deferred.Order {
+			t.Fatalf("packet %x:\nkernel returned %#x after deferred calls %x\nGo     returned %#x after deferred calls %x", pkt, got, order.Load(), want, deferred.Order)
+		}
+		if want == 0 {
+			panics++
+		}
+		orders[deferred.Order] = true
+	}
+	if panics < 300 || panics > 2700 || len(orders) < 100 {
+		t.Errorf("%d panics and %d different orders in 3000 runs", panics, len(orders))
+	}
+}
+
 // TestKfuncs calls functions of the kernel from an XDP program.
 func TestKfuncs(t *testing.T) {
 	_, coll := load(t, "../internal/tests/kfunc")
@@ -144,6 +189,18 @@ func TestKfuncs(t *testing.T) {
 	if got, _, _ := coll.Programs["Task"].Test(pkt); got != 0 {
 		t.Errorf("a process that does not exist: got %d, want 0", got)
 	}
+
+	// The same with the release deferred, and something that can panic
+	// while the task is held.
+	binary.LittleEndian.PutUint32(pkt, uint32(os.Getpid()))
+	if got, _, err := coll.Programs["Held"].Test(pkt); err != nil || int(got) != os.Getpid() {
+		t.Errorf("with a deferred release: got %d (%v), want %d", got, err, os.Getpid())
+	}
+	pkt[4] = 200 // an index past the end of the packet
+	if got, _, err := coll.Programs["Held"].Test(pkt); err != nil || got != 0 {
+		t.Errorf("a panic while holding the task: got %d (%v), want 0", got, err)
+	}
+	pkt[4] = 0
 
 	// 200,000 rounds of a loop: far more than the verifier would follow
 	// one by one.
@@ -525,7 +582,9 @@ func TestUnsupported(t *testing.T) {
 	t.Logf("\n%v", err)
 	for _, want := range []string{
 		"bad.go:24:2: goroutines are not supported",
-		"bad.go:25:2: defer is not supported",
+		"bad.go:25:2: defer of a function literal that uses variables of the surrounding function",
+		"defer in a loop is not supported",
+		"builtin recover is not supported",
 		"package-level variable counter: strings are not supported",
 		"initial value of package-level variable start must be built from constants",
 		"fmt.Sprint is not available in BPF",

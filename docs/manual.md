@@ -608,9 +608,9 @@ taskRelease(t)
 
 **References.** Many kernel functions hand out something that must be given back (`bpf_task_from_pid` and
 `bpf_task_release`, iterators and their `destroy`). The verifier rejects a program that can end without doing
-so, and that includes ending in a panic. So between taking and releasing, do nothing that can panic: no
-indexing with a run-time index, no slicing, no packet access, no division by a variable, no call to a function
-that does these. Read what you need into local variables, release, then work with them.
+so, and that includes ending in a panic. Release with `defer`, right after checking that there is something
+to release: deferred calls run on a panic too. Between taking the reference and the `defer` statement, do
+nothing that can panic.
 
 **Loops the verifier follows once.** The kernel's number iterator turns a loop into something the verifier
 checks without stepping through every round, so the number of rounds is not limited by its budget:
@@ -639,7 +639,8 @@ for {
 bpf_iter_num_destroy(&it)
 ```
 
-The rule about references applies to the body of such a loop.
+An iterator is such a reference: either `defer bpf_iter_num_destroy(&it)` right after creating it, or do
+nothing in the loop that can panic.
 
 ## 6. The Go subset
 
@@ -673,7 +674,7 @@ The rule about references applies to the body of such a loop.
 | local maps and channels                                                        | package-level ones                             |
 | `range` over a map, `len(m)`                                                   | iterate from userland                          |
 | closures that capture variables                                                | a function with parameters                     |
-| `defer`                                                                        | call it before each return                     |
+| `defer` in a loop, `defer` of a closure, `recover`                             | see "defer" below                              |
 | goroutines, receiving from a channel, `select` beyond the send-or-default form | none: a program runs to completion             |
 | interfaces, type switches                                                      | concrete types, generics                       |
 | floating point                                                                 | integers                                       |
@@ -681,6 +682,30 @@ The rule about references applies to the body of such a loop.
 | `time`, `fmt`, `errors`, the rest of the standard library                      | the helpers in package `bpf`                   |
 
 Each of these is reported at compile time with its source position.
+
+### defer
+
+`defer` works for calls of functions and methods of the package, and of kernel functions:
+
+```go
+t := taskFromPid(pid)
+if t == nil {
+	return 0
+}
+defer taskRelease(t)
+n := table[i] // may panic: the task is released all the same
+```
+
+- The arguments are evaluated at the `defer` statement, and the calls run last one first, as in Go.
+- Deferred calls run when the function returns and when it panics. That is what makes it safe to hold a
+  reference from a kernel function across code that can panic (section 5).
+- A deferred call that panics makes the function panic; the calls deferred before it still run.
+- A function literal can be deferred if it uses no variables of the surrounding function:
+  `defer func(k uint64) { … }(x)`, not `defer func() { … x … }()`.
+- Not supported: `defer` in a loop, `defer` of a helper or builtin directly (wrap it in a function), and
+  `recover`. A deferred call cannot change the function's result (section 7).
+
+Each `defer` statement costs a flag and room for its arguments on the stack.
 
 ### Limits that are not about the language
 
@@ -711,6 +736,8 @@ the kernel a few things behave differently.
 - **LPM maps** match prefixes; the same code run as plain Go matches keys exactly.
 - **Kernel struct reads.** A nil or bad pointer reads as zero. As plain Go, `bpf.CurrentTask` and `bpf.Arg`
   return nil.
+- **A deferred call cannot change the result.** In Go, a deferred call that writes to a named result through
+  a pointer changes what the function returns. Here the result is fixed before the deferred calls run.
 - **Slices cannot grow.** `cap(s)` is `len(s)`, so `s[:n]` with `n` over the length panics where Go would
   allow it up to the capacity.
 - **`println`** prints bools as 1 and 0.
