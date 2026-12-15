@@ -978,6 +978,36 @@ func (g *fgen) zero(l loc) {
 	}
 }
 
+// zeroMem stores n zero bytes at base+off. As in copyMem, a store is no wider
+// than the alignment of its address allows; align is what is known about
+// memory that is not this function's frame.
+func (g *fgen) zeroMem(base asm.Register, off int16, n, align int64) {
+	for i := int64(0); i < n; {
+		step := min(align, lowbit(i))
+		if base == asm.R10 {
+			step = lowbit(int64(off) + i)
+		}
+		for step > n-i {
+			step /= 2
+		}
+		g.emit(asm.Instruction{OpCode: asm.StoreImmOp(asmSize(step)), Dst: base, Offset: off + int16(i)})
+		i += step
+	}
+}
+
+// mapValue reports whether the pointer p is the result of a map lookup, and
+// so points into a map value.
+func (g *fgen) mapValue(p ssa.Value) bool {
+	switch p := p.(type) {
+	case *ssa.Lookup:
+		return true
+	case *ssa.Extract:
+		_, ok := p.Tuple.(*ssa.Lookup)
+		return ok
+	}
+	return false
+}
+
 // lowbit returns the largest power of two, at most 8, that divides n.
 func lowbit(n int64) int64 {
 	for _, a := range []int64{8, 4, 2} {
@@ -1805,6 +1835,16 @@ func (g *fgen) store(s *ssa.Store) {
 		base, off := g.ea(a, size)
 		g.emit(asm.StoreMem(base, off, val, asmSize(size)))
 	case kAgg:
+		if _, zero := s.Val.(*ssa.Const); zero {
+			// *p = T{}: store zeros, instead of copying a zeroed T.
+			align := g.alignOf(t)
+			if a.kind == aGlobal || a.kind == aPtr && g.mapValue(a.base) {
+				align = 8 // only the stack insists on aligned stores
+			}
+			base, off := g.ea(a, size)
+			g.zeroMem(base, off, size, align)
+			return
+		}
 		src, srcOff := g.mem(s.Val)
 		if src == asm.R0 {
 			g.emit(asm.Mov.Reg(asm.R1, src)) // the destination may need R0 too
