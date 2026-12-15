@@ -290,6 +290,7 @@ go build ./examples/execsnoop && sudo ./execsnoop
 go build ./examples/syscount  && sudo ./syscount
 go build ./examples/xdpcount  && sudo ./xdpcount lo
 go build ./examples/mmsgcount && sudo ./mmsgcount
+go build ./examples/xdpdns    && (cd examples/xdpdns && sudo ../../xdpdns -i eth0 example.org.zone)
 sudo go test ./compiler ./rt     # loads programs into the running kernel
 ```
 
@@ -318,5 +319,5 @@ constants `BPFPkg` (compiler/compiler.go) and `rtPkg` (compiler/emit.go).
 | `compiler`       | loading (`compiler.go`), code generation (`gen.go`, `calls.go`), register allocation (`regalloc.go`), the userland file (`emit.go`)                                                                                                                                        |
 | `bpf`            | kernel-side API: context types and helpers, as plain Go stubs                                                                                                                                                                                                              |
 | `rt`             | userland runtime: `Map[K, V]`, `Chan[T]`, `Var[T]`, kernel field relocation, BTF from Go types                                                                                                                                                                             |
-| `examples`       | `hello` (the smallest program: a tracepoint and `bpf.Printf`), `execsnoop` (tracepoint, kernel struct, variables), `xdpcount` (XDP), `syscount` (tp_btf, per-CPU map, direct kernel struct loads) and `mmsgcount` (syscall exit tracepoints, a histogram in a per-CPU map) |
+| `examples`       | `hello` (the smallest program: a tracepoint and `bpf.Printf`), `execsnoop` (tracepoint, kernel struct, variables), `xdpcount` (XDP), `syscount` (tp_btf, per-CPU map, direct kernel struct loads), `mmsgcount` (syscall exit tracepoints, a histogram in a per-CPU map) and `xdpdns` (an authoritative DNS server that answers from XDP; see its README) |
 | `internal/tests` | programs used by the compiler tests                                                                                                                                                                                                                                        |

@@ -605,7 +605,7 @@ func TestUnsupported(t *testing.T) {
 // TestExamples compiles the examples, loads them (which runs the verifier)
 // and checks that the checked-in generated files are current.
 func TestExamples(t *testing.T) {
-	for _, dir := range []string{"../examples/execsnoop", "../examples/xdpcount", "../examples/syscount", "../examples/hello", "../examples/mmsgcount"} {
+	for _, dir := range []string{"../examples/execsnoop", "../examples/xdpcount", "../examples/syscount", "../examples/hello", "../examples/mmsgcount", "../examples/xdpdns"} {
 		r, _ := load(t, dir)
 		src, err := r.Generate()
 		if err != nil {
@@ -1290,6 +1290,334 @@ func TestGeneratedCode(t *testing.T) {
 			for _, e := range pkg.Errors {
 				t.Errorf("%s: generated code does not compile: %v", dir, e)
 			}
+		}
+	}
+}
+
+// dnsWire is a domain name as it is in a packet: "a.example.org", or "" for
+// the root.
+func dnsWire(name string) []byte {
+	var w []byte
+	if name != "" {
+		for _, label := range strings.Split(name, ".") {
+			w = append(w, byte(len(label)))
+			w = append(w, label...)
+		}
+	}
+	return append(w, 0)
+}
+
+// dnsQuery builds a DNS query in an Ethernet, IPv4 or IPv6, and UDP frame.
+// extra follows the question and holds additional records.
+func dnsQuery(v6 bool, name []byte, qtype uint16, extra []byte, additional byte) []byte {
+	pkt := []byte{1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 0x08, 0x00}
+	if v6 {
+		pkt[12], pkt[13] = 0x86, 0xdd
+		pkt = append(pkt, 0x60, 0, 0, 0, 0, 0, 17, 9)
+		pkt = append(pkt, []byte{0xfd, 15: 1}...) // fd00::1
+		pkt = append(pkt, []byte{0xfd, 15: 2}...) // fd00::2
+	} else {
+		pkt = append(pkt, 0x45, 0, 0, 0, 0x12, 0x34, 0, 0, 9, 17, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2)
+	}
+	udp := len(pkt)
+	pkt = append(pkt, 0x30, 0x39, 0, 53, 0, 0, 0xff, 0xff)                     // UDP 12345 -> 53
+	pkt = append(pkt, 0xab, 0xcd, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, additional) // DNS: id, RD, one question
+	pkt = append(pkt, name...)
+	pkt = binary.BigEndian.AppendUint16(pkt, qtype)
+	pkt = binary.BigEndian.AppendUint16(pkt, 1)
+	pkt = append(pkt, extra...)
+
+	binary.BigEndian.PutUint16(pkt[udp+4:], uint16(len(pkt)-udp))
+	if v6 {
+		binary.BigEndian.PutUint16(pkt[18:], uint16(len(pkt)-udp))
+	} else {
+		binary.BigEndian.PutUint16(pkt[16:], uint16(len(pkt)-14))
+	}
+	return pkt
+}
+
+// onesSum is the ones' complement sum of b, as used by the IP checksums.
+func onesSum(b []byte, sum uint32) uint16 {
+	for i := 0; i+1 < len(b); i += 2 {
+		sum += uint32(binary.BigEndian.Uint16(b[i:]))
+	}
+	if len(b)%2 == 1 {
+		sum += uint32(b[len(b)-1]) << 8
+	}
+	for sum > 0xffff {
+		sum = sum&0xffff + sum>>16
+	}
+	return uint16(sum)
+}
+
+// TestDNS runs queries through the kernel side of the xdpdns example. That
+// side sends whatever userland stored, so the stored replies are random
+// bytes here; what is checked is that the right one is found, and that the
+// packet around it is right.
+func TestDNS(t *testing.T) {
+	r, coll := load(t, "../examples/xdpdns")
+	prog := coll.Programs["serve"]
+	// run is prog.Test with room for a reply much larger than the query.
+	run := func(pkt []byte) (uint32, []byte, error) {
+		opts := &ebpf.RunOptions{Data: pkt, DataOut: make([]byte, 2048)}
+		ret, err := prog.Run(opts)
+		return ret, opts.DataOut, err
+	}
+
+	rng := rand.New(rand.NewSource(7))
+	random := func(n int) []byte {
+		b := make([]byte, n)
+		rng.Read(b)
+		return b
+	}
+	head := []byte{0x84, 0x03, 0, 1, 0, 2, 0, 3, 0, 4} // flags and counts
+
+	// answers: a main.Answer per question.
+	answer := func(name string, qtype uint16, data []byte, size int) {
+		key := make([]byte, 259)
+		n := copy(key, dnsWire(name))
+		binary.BigEndian.PutUint16(key[n:], qtype)
+		key[n+3] = 1
+		val := make([]byte, 508)
+		copy(val, head)
+		binary.LittleEndian.PutUint16(val[10:], uint16(size))
+		copy(val[12:], data)
+		if err := coll.Maps["answers"].Put(key, val); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// nodes: a main.Node per name, under the name backwards.
+	node := func(name string, wild bool, self, below []byte, selfSize int) {
+		w := dnsWire(name)
+		key := make([]byte, 260)
+		binary.LittleEndian.PutUint32(key, uint32(8*len(w)))
+		for i, c := range w {
+			key[4+len(w)-1-i] = c
+		}
+		val := make([]byte, 516)
+		binary.LittleEndian.PutUint16(val, uint16(len(w)))
+		if wild {
+			val[2] = 1
+		}
+		copy(val[4:], head)
+		binary.LittleEndian.PutUint16(val[14:], uint16(selfSize))
+		copy(val[16:], self)
+		copy(val[260:], head)
+		binary.LittleEndian.PutUint16(val[270:], uint16(len(below)))
+		copy(val[272:], below)
+		if err := coll.Maps["nodes"].Put(key, val); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var (
+		a4, a6, mx = random(16), random(28), random(101)
+		big        = random(495) // with the question, more than 512 bytes
+		star       = random(16)
+		orgSelf    = random(60)
+		orgBelow   = random(61)
+		subSelf    = random(70)
+		subBelow   = random(71)
+		wSelf      = random(40)
+		wBelow     = random(41)
+		bBelow     = random(30)
+		rootSelf   = random(20)
+		rootBelow  = random(21)
+	)
+	answer("example.org", 1, a4, len(a4))
+	answer("example.org", 28, a6, len(a6))
+	answer("example.org", 15, mx, len(mx))
+	answer("example.org", 16, nil, 0xffff) // too large: userland answers
+	answer("big.example.org", 16, big, len(big))
+	answer("*.w.example.org", 1, star, len(star))
+	node("example.org", false, orgSelf, orgBelow, len(orgSelf))
+	node("sub.example.org", false, subSelf, subBelow, len(subSelf))
+	node("w.example.org", true, wSelf, wBelow, len(wSelf))
+	node("b.example.org", false, nil, bBelow, 0xffff)
+	node("big.example.org", false, nil, nil, 0)
+	node("", false, rootSelf, rootBelow, len(rootSelf))
+
+	// EDNS: the root name, type OPT, a UDP size, extended result code,
+	// version, flags and the length of the options.
+	opt := func(size uint16, do bool, options []byte) []byte {
+		o := []byte{0, 0, 41, byte(size >> 8), byte(size), 0, 0, 0, 0, 0, byte(len(options))}
+		if do {
+			o[7] = 0x80
+		}
+		return append(o, options...)
+	}
+	cookie := []byte{0, 10, 0, 8, 1, 2, 3, 4, 5, 6, 7, 8}
+	weird := append([]byte{3, 'x', 1, 'b'}, dnsWire("example.org")...) // one label, x\001b
+
+	type query struct {
+		what  string
+		name  []byte
+		qtype uint16
+		extra []byte
+		want  []byte // the stored reply to expect; nil: passed on
+	}
+	queries := []query{
+		{"a record", dnsWire("example.org"), 1, nil, a4},
+		{"another type", dnsWire("example.org"), 28, nil, a6},
+		{"an odd length", dnsWire("example.org"), 15, nil, mx},
+		{"mixed case", dnsWire("eXample.ORG"), 1, nil, a4},
+		{"with EDNS", dnsWire("example.org"), 1, opt(4096, false, nil), a4},
+		{"with EDNS, DO and a cookie", dnsWire("example.org"), 28, opt(1232, true, cookie), a6},
+		{"a type the name has not", dnsWire("example.org"), 99, nil, orgSelf},
+		{"a type the name has not, EDNS", dnsWire("sub.example.org"), 1, opt(512, false, nil), subSelf},
+		{"a name that does not exist", dnsWire("nope.example.org"), 1, nil, orgBelow},
+		{"one far below", dnsWire("a.b.c.d.e.f.g.nope.example.org"), 1, opt(4096, true, nil), orgBelow},
+		{"below another name", dnsWire("x.Sub.example.org"), 28, nil, subBelow},
+		{"a wildcard", dnsWire("foo.w.example.org"), 1, nil, star},
+		{"a wildcard for several labels", dnsWire("a.b.W.example.org"), 1, opt(4096, false, nil), star},
+		{"a wildcard without that type", dnsWire("foo.w.example.org"), 15, nil, wBelow},
+		{"the name with the wildcard", dnsWire("w.example.org"), 1, nil, wSelf},
+		{"the root", dnsWire(""), 2, nil, rootSelf},
+		{"below the root only", dnsWire("example.com"), 1, nil, rootBelow},
+		{"a large reply with EDNS", dnsWire("big.example.org"), 16, opt(1232, false, nil), big},
+		{"a large reply, small EDNS size", dnsWire("big.example.org"), 16, opt(100, false, nil), nil},
+		{"a large reply without EDNS", dnsWire("big.example.org"), 16, nil, nil},
+		{"a reply left to userland", dnsWire("example.org"), 16, nil, nil},
+		{"a name left to userland", dnsWire("b.example.org"), 1, nil, nil},
+		{"a label that only looks like b.example.org", weird, 1, nil, nil},
+		{"a later version of EDNS", dnsWire("example.org"), 1, []byte{0, 0, 41, 16, 0, 0, 1, 0, 0, 0, 0}, nil},
+		{"an additional record that is not OPT", dnsWire("example.org"), 1, []byte{0, 0, 250, 0, 255, 0, 0, 0, 0, 0, 0}, nil},
+		{"a name longer than a name can be", dnsWire(strings.Repeat("abcdefgh.", 30) + "org"), 1, nil, nil},
+	}
+	var want [4]uint64 // main.Exact, Self, Below and Wild
+	for _, v6 := range []bool{false, true} {
+		udp := 34
+		if v6 {
+			udp = 54
+		}
+		for _, q := range queries {
+			what := fmt.Sprintf("v6=%v, %s", v6, q.what)
+			additional := byte(0)
+			if q.extra != nil {
+				additional = 1
+			}
+			pkt := dnsQuery(v6, q.name, q.qtype, q.extra, additional)
+			ret, out, err := run(pkt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if q.want == nil {
+				if ret != 2 || !bytes.Equal(out, pkt) {
+					t.Errorf("%s: verdict %d, want XDP_PASS with the packet unchanged", what, ret)
+				}
+				continue
+			}
+			if ret != 3 {
+				t.Errorf("%s: verdict %d, want XDP_TX", what, ret)
+				continue
+			}
+			edns := len(q.extra) > 0
+			question := pkt[udp+20 : udp+20+len(q.name)+4]
+
+			// The DNS message: the id of the query, the stored header
+			// with "recursion desired" copied in, the question as it was
+			// asked, the stored data, and an OPT record if there was one.
+			msg := []byte{0xab, 0xcd, head[0] | 1}
+			msg = append(msg, head[1:]...)
+			msg = append(msg, question...)
+			msg = append(msg, q.want...)
+			if edns {
+				msg[11]++ // one more additional record
+				do := q.extra[7] & 0x80
+				msg = append(msg, 0, 0, 41, 0x04, 0xd0, 0, 0, do, 0, 0, 0)
+			}
+			if len(out) != udp+8+len(msg) {
+				t.Errorf("%s: reply of %d bytes, want %d", what, len(out), udp+8+len(msg))
+				continue
+			}
+			if !bytes.Equal(out[udp+8:], msg) {
+				t.Errorf("%s: DNS message\n% x, want\n% x", what, out[udp+8:], msg)
+			}
+
+			// Sent back to where it came from, with the right lengths
+			// and checksums.
+			if !bytes.Equal(out[:12], []byte{2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1}) {
+				t.Errorf("%s: MAC addresses % x", what, out[:12])
+			}
+			var pseudo uint32 // the checksum's share of the IP header
+			if v6 {
+				if !bytes.Equal(out[22:38], pkt[38:54]) || !bytes.Equal(out[38:54], pkt[22:38]) {
+					t.Errorf("%s: IPv6 addresses not swapped", what)
+				}
+				if n := int(binary.BigEndian.Uint16(out[18:])); n != len(out)-udp {
+					t.Errorf("%s: IPv6 payload length %d, want %d", what, n, len(out)-udp)
+				}
+				pseudo = uint32(onesSum(out[22:54], 0))
+			} else {
+				if !bytes.Equal(out[26:34], []byte{10, 0, 0, 2, 10, 0, 0, 1}) {
+					t.Errorf("%s: IPv4 addresses % x", what, out[26:34])
+				}
+				if n := int(binary.BigEndian.Uint16(out[16:])); n != len(out)-14 {
+					t.Errorf("%s: IP length %d, want %d", what, n, len(out)-14)
+				}
+				if onesSum(out[14:34], 0) != 0xffff {
+					t.Errorf("%s: bad IP checksum", what)
+				}
+				pseudo = uint32(onesSum(out[26:34], 0))
+			}
+			if !bytes.Equal(out[udp:udp+4], []byte{0, 53, 0x30, 0x39}) {
+				t.Errorf("%s: ports % x", what, out[udp:udp+4])
+			}
+			if n := int(binary.BigEndian.Uint16(out[udp+4:])); n != len(out)-udp {
+				t.Errorf("%s: UDP length %d, want %d", what, n, len(out)-udp)
+			}
+			if binary.BigEndian.Uint16(out[udp+6:]) == 0 || onesSum(out[udp:], pseudo+17+uint32(len(out)-udp)) != 0xffff {
+				t.Errorf("%s: bad UDP checksum", what)
+			}
+
+			switch {
+			case bytes.Equal(q.want, star):
+				want[3]++
+			case bytes.Equal(q.want, a4), bytes.Equal(q.want, a6), bytes.Equal(q.want, mx), bytes.Equal(q.want, big):
+				want[0]++
+			case bytes.Equal(q.want, orgSelf), bytes.Equal(q.want, subSelf), bytes.Equal(q.want, wSelf), bytes.Equal(q.want, rootSelf):
+				want[1]++
+			default:
+				want[2]++
+			}
+		}
+
+		// What is not a query for us is passed on untouched.
+		for name, change := range map[string]func(p []byte){
+			"another port":   func(p []byte) { p[udp+3] = 54 },
+			"TCP":            func(p []byte) { p[23], p[20] = 6, 6 },
+			"a response":     func(p []byte) { p[udp+10] |= 0x80 },
+			"another opcode": func(p []byte) { p[udp+10] |= 0x10 },
+			"two questions":  func(p []byte) { p[udp+13] = 2 },
+			"an answer":      func(p []byte) { p[udp+15] = 1 },
+			"two additional": func(p []byte) { p[udp+19] = 2 },
+			"class CH":       func(p []byte) { p[len(p)-1] = 3 },
+			"compression":    func(p []byte) { p[udp+20] = 0xc0 },
+			"ARP":            func(p []byte) { p[12], p[13] = 0x08, 0x06 },
+		} {
+			pkt := dnsQuery(v6, dnsWire("example.org"), 1, nil, 0)
+			change(pkt)
+			if ret, out, err := run(pkt); err != nil || ret != 2 || !bytes.Equal(out, pkt) {
+				t.Errorf("v6=%v %s: verdict %d (%v), want XDP_PASS with the packet unchanged", v6, name, ret, err)
+			}
+		}
+		// A query cut short must be passed on too, not dropped.
+		pkt := dnsQuery(v6, dnsWire("example.org"), 1, opt(4096, false, nil), 1)
+		for cut := 1; cut < 30; cut++ {
+			if ret, _, err := run(pkt[:len(pkt)-cut]); err != nil || ret != 2 {
+				t.Errorf("v6=%v, %d bytes short: verdict %d (%v), want XDP_PASS", v6, cut, ret, err)
+			}
+		}
+	}
+
+	// The counters say where each answer came from.
+	data, err := coll.Maps[DataMap].Memory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, g := range r.Globals {
+		if g.Name == "served" {
+			same(t, "counters", rt.NewVar[[4]uint64](data, g.Offset).Load(), want)
 		}
 	}
 }

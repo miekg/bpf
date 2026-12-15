@@ -639,6 +639,8 @@ for {
 bpf_iter_num_destroy(&it)
 ```
 
+`examples/xdpdns` has such loops over a name and over the packet, eight bytes per round.
+
 An iterator is such a reference: either `defer bpf_iter_num_destroy(&it)` right after creating it, or do
 nothing in the loop that can panic.
 
