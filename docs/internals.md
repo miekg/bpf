@@ -1,7 +1,6 @@
 # Internals
 
-How the compiler works, for people who want to read or change it. For how to _use_ it, see
-[manual.md](manual.md).
+How does the compiler work?. For how to _use_ it, see [manual.md](manual.md).
 
 ## The pipeline
 
@@ -21,13 +20,12 @@ asm.Instructions (cilium/ebpf)   one stream per //bpf: program
 zbpf.go (//go:build !bpf)        instruction literals, Load(), Attach methods
 ```
 
-There is no C, clang or LLVM step, and no ELF file. The generated Go file holds the instructions as Go
-literals and hands them to cilium/ebpf, which talks to the kernel.
+There is no C, clang or LLVM step, and no ELF file (could be generated though). The generated Go file holds
+the instructions as Go literals and hands them to cilium/ebpf, which talks to the kernel.
 
 The compiler does very little analysis of its own. Go's SSA package has already turned the source into simple
 instructions (`t5 = t4 + 1`), and the code generator walks them one by one and emits a few BPF instructions
-for each. There is no optimiser. Most of the design is about producing code in the shape the kernel verifier
-accepts.
+for each. There is no optimiser. Most of the design is about producing code the kernel verifier accepts.
 
 ## Where things are
 
@@ -44,7 +42,9 @@ accepts.
 | `rt/`                  | What the generated file imports at run time ("runtime"): typed map and channel wrappers, package-variable access, kernel struct relocation, line info.             |
 | `internal/tests/`      | One small package per feature, compiled and run by `compiler/compiler_test.go`.                                                                                    |
 
-## A worked example
+## Example
+
+This counts packets in the network layer.
 
 ```go
 var counts = make(map[uint8]uint64, 256)
@@ -150,16 +150,13 @@ comes out as 44.
 
 The four functions that move scalars around are used everywhere:
 
-- `use(v, scratch)` returns a register holding `v`: its home if it has one,
-  otherwise it loads `v` into `scratch`.
+- `use(v, scratch)` returns a register holding `v`: its home if it has one, otherwise it loads `v` into `scratch`.
 - `reg(v, r)` forces `v` into register `r`.
 - `out(v, scratch)` returns the register to compute `v` in.
-- `set(v, r)` makes `r` the value of `v`: a move to its home, or a store to
-  its slot.
+- `set(v, r)` makes `r` the value of `v`: a move to its home, or a store to its slot.
 
-For memory, `mem(v)` returns a base register and offset where the in-memory
-form of `v` can be read, and `ptrTo(v, r)` puts that address in `r`. Map keys
-and values go through these.
+For memory, `mem(v)` returns a base register and offset where the in-memory form of `v` can be read, and
+`ptrTo(v, r)` puts that address in `r`. Map keys and values go through these.
 
 ### The register allocator
 
@@ -229,7 +226,7 @@ so a second access to lower offsets needs no new check. Resizing the packet clea
 The cost of laziness: when an address _is_ needed as a value (passed to a function, say), `use` computes it on
 the spot.
 
-## Function bodies
+## Function Bodies
 
 `fgen.run` compiles one function:
 
@@ -302,7 +299,7 @@ how `bpf.KtimeGetNs` becomes a helper call, `bits.ReverseBytes16` a byte-swap in
 
 Anything not in the table and not in the package being compiled is an error: "X is not available in BPF".
 
-## Maps, channels and package-level variables
+## Maps, Channels and Package-level Variables
 
 `collectVars` records every package-level `map` and `chan` as a `Map`. They never exist as values: `mapOf`
 resolves an operand back to its variable, and `mapPtr` emits a `LoadMapPtr` that references the map by name.
@@ -322,7 +319,7 @@ through `rt.Var`.
 
 Format strings of `bpf.Printf` are stored in the data map as well.
 
-## Kernel structs
+## Kernel Structs
 
 A struct marked `//bpf:kernel task_struct` mirrors a few fields of a kernel type. The field offsets differ
 between kernels, so they are not known at compile time.
@@ -343,13 +340,13 @@ Go compiles `bpf.Printf("x=%d", x)` by building a `[]any`, which would need inte
 `skip`, and remembers the original values in `printfArgs`. The call itself translates the format string to the
 kernel's dialect at compile time and emits `bpf_trace_printk`.
 
-## Source information
+## Source Information
 
 `emitter.pos` records the source position of every instruction. From it `compileProgram` builds a line table,
 and `rt.Annotate` attaches it to the instructions as BTF line info when loading. That is why verifier errors
 quote the Go source line. `Funcs` does the same for function names and signatures.
 
-## The generated file
+## The Generated File
 
 `Generate` in `emit.go` writes `zbpf.go`:
 
@@ -375,7 +372,7 @@ real attachment (TC, cgroup, uprobe, perf event), and that the generated file ty
 
 `go test -v` prints the assembly of every program it loads.
 
-## How to add things
+## How to Add Things
 
 **A helper.** Add a stub with a doc comment to `bpf/helpers.go`, and one line to `intrinsics` in `calls.go`.
 For a helper whose arguments are all scalars that line is `helper(asm.FnXxx)`. Add a use to a test package.
@@ -392,7 +389,7 @@ method in `Generate`, a context type in `bpf/` if the kernel passes a new one, a
 **A language construct.** Find which SSA instruction it becomes (dump the SSA for a small function), then add
 or extend the case in `instr`. If it introduces a new kind of value, `kindOf` and `slotSize` come first.
 
-## Debugging the compiler
+## Debugging the Compiler
 
 - `go run ./cmd/go2bpf -dump dir` prints maps, variables, relocations and the assembly without writing a file.
 - To see the SSA, call `WriteTo(os.Stdout)` on the `*ssa.Function`, for example temporarily at the top of
