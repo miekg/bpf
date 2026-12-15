@@ -134,7 +134,7 @@ type fgen struct {
 	// Frame space is reused once a value is dead. freeAfter lists the
 	// values whose last use is a given instruction.
 	freeAfter map[ssa.Instruction][]ssa.Value
-	pool      map[int][]loc
+	free      []loc // frame space that is not in use, see alloc
 	temps     []loc
 
 	typedMemo map[ssa.Value]bool // see typed
@@ -173,7 +173,6 @@ func newFgen(c *compiler, e *emitter, f *ssa.Function, pk string, entry bool) *f
 
 		typedMemo: map[ssa.Value]bool{},
 		freeAfter: map[ssa.Instruction][]ssa.Value{},
-		pool:      map[int][]loc{},
 	}
 }
 
@@ -326,9 +325,22 @@ func (g *fgen) norm(r asm.Register, t types.Type) {
 
 func (g *fgen) alloc(n int) loc {
 	n = (n + 7) &^ 7
-	if free := g.pool[n]; len(free) > 0 {
-		g.pool[n] = free[:len(free)-1]
-		return free[len(free)-1]
+	// The smallest free piece that is large enough; what is left of it
+	// stays free.
+	best := -1
+	for i, f := range g.free {
+		if f.size >= n && (best < 0 || f.size < g.free[best].size) {
+			best = i
+		}
+	}
+	if best >= 0 {
+		f := g.free[best]
+		if f.size == n {
+			g.free = append(g.free[:best], g.free[best+1:]...)
+		} else {
+			g.free[best] = loc{off: f.off + int16(n), size: f.size - n}
+		}
+		return loc{off: f.off, size: n}
 	}
 	g.frame += n
 	if g.frame > maxStack && !g.tooBig {
@@ -339,6 +351,27 @@ func (g *fgen) alloc(n int) loc {
 }
 
 // temp reserves frame space until the end of the current instruction.
+// giveBack returns frame space to alloc, joined with free space next to it.
+func (g *fgen) giveBack(l loc) {
+	for joined := true; joined; {
+		joined = false
+		for i, f := range g.free {
+			switch {
+			case f.off+int16(f.size) == l.off:
+				l = loc{off: f.off, size: f.size + l.size}
+			case l.off+int16(l.size) == f.off:
+				l.size += f.size
+			default:
+				continue
+			}
+			g.free = append(g.free[:i], g.free[i+1:]...)
+			joined = true
+			break
+		}
+	}
+	g.free = append(g.free, l)
+}
+
 func (g *fgen) temp(n int) loc {
 	l := g.alloc(n)
 	g.temps = append(g.temps, l)
@@ -978,6 +1011,36 @@ func (g *fgen) zero(l loc) {
 	}
 }
 
+// zeroMem stores n zero bytes at base+off. As in copyMem, a store is no wider
+// than the alignment of its address allows; align is what is known about
+// memory that is not this function's frame.
+func (g *fgen) zeroMem(base asm.Register, off int16, n, align int64) {
+	for i := int64(0); i < n; {
+		step := min(align, lowbit(i))
+		if base == asm.R10 {
+			step = lowbit(int64(off) + i)
+		}
+		for step > n-i {
+			step /= 2
+		}
+		g.emit(asm.Instruction{OpCode: asm.StoreImmOp(asmSize(step)), Dst: base, Offset: off + int16(i)})
+		i += step
+	}
+}
+
+// mapValue reports whether the pointer p is the result of a map lookup, and
+// so points into a map value.
+func (g *fgen) mapValue(p ssa.Value) bool {
+	switch p := p.(type) {
+	case *ssa.Lookup:
+		return true
+	case *ssa.Extract:
+		_, ok := p.Tuple.(*ssa.Lookup)
+		return ok
+	}
+	return false
+}
+
 // lowbit returns the largest power of two, at most 8, that divides n.
 func lowbit(n int64) int64 {
 	for _, a := range []int64{8, 4, 2} {
@@ -1473,14 +1536,87 @@ func (g *fgen) useSites(v ssa.Value, out *[]ssa.Instruction) {
 	}
 }
 
-// planReuse finds stack values that are defined and last used within one
-// block, so their frame space can be handed to later values.
+// planReuse works out where each stack value is needed for the last time, so
+// that its frame space can be handed to later values.
 func (g *fgen) planReuse() {
+	// The instructions in the order they are laid out, as in allocRegs.
+	pos := map[ssa.Instruction]int{}
+	bstart := map[*ssa.BasicBlock]int{}
+	bend := map[*ssa.BasicBlock]int{}
+	var at []ssa.Instruction
 	for _, b := range g.f.Blocks {
-		index := map[ssa.Instruction]int{}
-		for i, ins := range b.Instrs {
-			index[ins] = i
+		bstart[b] = len(at)
+		for _, ins := range b.Instrs {
+			pos[ins] = len(at)
+			at = append(at, ins)
 		}
+		bend[b] = len(at) - 1
+	}
+	// lastLive returns the last instruction at which v, defined at
+	// instruction def of block defBlock (-1: a parameter), may still be
+	// needed: its last use, or the end of the last block of a loop that
+	// it lives through.
+	lastLive := func(v ssa.Value, defBlock *ssa.BasicBlock, def int, sites []ssa.Instruction) int {
+		end := max(def, 0)
+		seen := map[*ssa.BasicBlock]bool{}
+		var liveOut func(b *ssa.BasicBlock)
+		liveOut = func(b *ssa.BasicBlock) {
+			if seen[b] {
+				return
+			}
+			seen[b] = true
+			end = max(end, bend[b])
+			if b == defBlock {
+				return
+			}
+			for _, p := range b.Preds {
+				liveOut(p)
+			}
+		}
+		useAt := func(b *ssa.BasicBlock, p int) {
+			end = max(end, p)
+			if b == defBlock && p >= def {
+				return
+			}
+			for _, pr := range b.Preds {
+				liveOut(pr)
+			}
+		}
+		if phi, ok := v.(*ssa.Phi); ok {
+			// A phi is written at the end of every predecessor.
+			for _, pr := range phi.Block().Preds {
+				end = max(end, bend[pr])
+			}
+		}
+		for _, s := range sites {
+			if phi, ok := s.(*ssa.Phi); ok {
+				for i, e := range phi.Edges {
+					if derives(e, v) {
+						pr := phi.Block().Preds[i]
+						useAt(pr, bend[pr])
+					}
+				}
+				continue
+			}
+			useAt(s.Block(), pos[s])
+		}
+		return end
+	}
+	free := func(v ssa.Value, after int) {
+		if after >= 0 && after < len(at) {
+			g.freeAfter[at[after]] = append(g.freeAfter[at[after]], v)
+		}
+	}
+
+	for _, p := range g.f.Params {
+		if _, inReg := g.homes[p]; inReg || len(g.f.Blocks) == 0 {
+			continue
+		}
+		var sites []ssa.Instruction
+		g.useSites(p, &sites)
+		free(p, lastLive(p, g.f.Blocks[0], -1, sites))
+	}
+	for _, b := range g.f.Blocks {
 		for i, ins := range b.Instrs {
 			v, ok := ins.(ssa.Value)
 			if !ok || g.elide[v] || g.fused[v] {
@@ -1490,31 +1626,25 @@ func (g *fgen) planReuse() {
 				continue
 			}
 			switch ins.(type) {
-			case *ssa.FieldAddr, *ssa.IndexAddr, *ssa.Extract, *ssa.Phi:
+			case *ssa.FieldAddr, *ssa.IndexAddr, *ssa.Extract:
 				continue
 			}
 			if _, ok := ptrCast(v); ok {
 				continue
 			}
-			_, isAlloc := ins.(*ssa.Alloc)
 			var sites []ssa.Instruction
 			g.useSites(v, &sites)
-			last, ok := i, true
-			for _, s := range sites {
-				j, same := index[s]
-				if !same || j <= i {
-					ok = false
-					break
+			if _, isAlloc := ins.(*ssa.Alloc); isAlloc {
+				// Memory whose address is kept somewhere stays.
+				kept := false
+				for _, s := range sites {
+					kept = kept || !g.keepsNoPointer(s)
 				}
-				if isAlloc && !g.keepsNoPointer(s) {
-					ok = false
-					break
+				if kept {
+					continue
 				}
-				last = max(last, j)
 			}
-			if ok {
-				g.freeAfter[b.Instrs[last]] = append(g.freeAfter[b.Instrs[last]], v)
-			}
+			free(v, lastLive(v, b, bstart[b]+i, sites))
 		}
 	}
 }
@@ -1544,16 +1674,16 @@ func (g *fgen) release(ins ssa.Instruction) {
 	for _, v := range g.freeAfter[ins] {
 		if a, ok := v.(*ssa.Alloc); ok {
 			if l, ok := g.regions[a]; ok {
-				g.pool[l.size] = append(g.pool[l.size], l)
+				g.giveBack(l)
 			}
 			continue
 		}
 		if l, ok := g.locs[v]; ok && l.size > 0 {
-			g.pool[l.size] = append(g.pool[l.size], l)
+			g.giveBack(l)
 		}
 	}
 	for _, l := range g.temps {
-		g.pool[l.size] = append(g.pool[l.size], l)
+		g.giveBack(l)
 	}
 	g.temps = nil
 }
@@ -1805,6 +1935,16 @@ func (g *fgen) store(s *ssa.Store) {
 		base, off := g.ea(a, size)
 		g.emit(asm.StoreMem(base, off, val, asmSize(size)))
 	case kAgg:
+		if _, zero := s.Val.(*ssa.Const); zero {
+			// *p = T{}: store zeros, instead of copying a zeroed T.
+			align := g.alignOf(t)
+			if a.kind == aGlobal || a.kind == aPtr && g.mapValue(a.base) {
+				align = 8 // only the stack insists on aligned stores
+			}
+			base, off := g.ea(a, size)
+			g.zeroMem(base, off, size, align)
+			return
+		}
 		src, srcOff := g.mem(s.Val)
 		if src == asm.R0 {
 			g.emit(asm.Mov.Reg(asm.R1, src)) // the destination may need R0 too

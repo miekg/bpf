@@ -65,6 +65,14 @@ func span(s []uint32) (lo, hi uint32) {
 	return lo, hi
 }
 
+// wipe zeroes memory of its caller through a pointer.
+func wipe(p *[4]point, a int) {
+	p[a&3] = point{1, 2}
+	if a&4 != 0 {
+		*p = [4]point{}
+	}
+}
+
 func total(s []uint64) (t uint64) {
 	for i := 0; i < len(s); i++ {
 		t += s[i] * uint64(i+1)
@@ -187,6 +195,9 @@ func copies(h uint64, pkt, buf []byte, a, c int) uint64 {
 			return h
 		}
 	}
+	if c&15 == 9 {
+		*r = record{} // start again
+	}
 	r.n++
 	copy(r.last[:], pkt[50:62])
 	h = mix(h, sum(r.last[2:])+uint64(r.n))
@@ -208,6 +219,7 @@ func others(h uint64, buf []byte, a, c int) uint64 {
 
 	// Slices of structs.
 	var pts [4]point
+	wipe(&pts, a)
 	ps := pts[:]
 	ps[a&3].x = int32(c)
 	ps[1].y--

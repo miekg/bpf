@@ -180,9 +180,13 @@ results a callee writes through a pointer.
 BPF allows 512 bytes of stack per function. `alloc` hands out frame space and reports an error when the
 function goes over. Two things keep usage down:
 
-- `planReuse` finds values that are defined and last used within one basic
-  block. `release` returns their space to a pool after the last use.
+- `planReuse` works out the last instruction at which each value on the stack can still be needed: its last
+  use, or the end of a loop it lives through. `release` gives its space back after that instruction, and
+  `alloc` hands it to a later value, splitting and joining free space as needed. Code is generated in the
+  order the blocks are laid out, so "later" is simply later in that order. Memory whose address is kept
+  somewhere (passed to a function, sliced) is never reused.
 - `temp` reserves space until the end of the current instruction only.
+- `*p = T{}` stores zeros in place; it does not build a zeroed `T` on the stack to copy.
 
 ## Addresses are lazy
 
