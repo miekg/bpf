@@ -40,7 +40,7 @@ except KeyboardInterrupt:                       |
 ```
 
 And note that in the Python version you are forced to write C (see above). And the loader is also Go (not
-shown), to you don't need to depend on `bcc` either.
+shown), so you don't need to depend on `bcc` either.
 
 And see the write up on [my bpf series](https://miek.nl/tags/bpf/).
 
