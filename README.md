@@ -13,11 +13,40 @@ userland side (package `rt`). This loads the bpf program and communicates with t
 > even though I know a few things, writing a compiler and outputting an ELF object that could be loaded by bpf
 > was beyond my ability - at least I got stuck doing so.
 
-See the write up on [my bpf series](https://miek.nl/tags/bpf/).
+Difference between the Python/C way of doing things, here is `hello.py` and `hello.go` side by side:
+
+```
+Python                                                |  Go
+----------------------------------------------------------
+#!/usr/bin/env python3                                | //go:build bpf
+from bcc import BPF                                   |
+import sys                                            | package main
+                                                      |
+program = r"""                                        | import "github.com/miekg/bpf/bpf"
+int hello(void *ctx) {                                |
+    bpf_trace_printk("Hello World!");                 | // Hello runs every time a process calls clone(2).
+    return 0;                                         | //
+}                                                     | //bpf:tracepoint syscalls/sys_enter_clone
+"""                                                   | func Hello(ctx *bpf.SyscallEnter) int {
+                                                      |    bpf.Printf("Hello, World!")
+b = BPF(text=program)                                 |    return 0
+syscall = b.get_syscall_fnname("execve")              | }
+b.attach_kprobe(event=syscall, fn_name="hello")       |
+                                                      |
+try:                                                  |
+    b.trace_print()                                   |
+except KeyboardInterrupt:                             |
+    sys.exit(0)                                       |
+```
+
+And note that in the Python version you are forced to write C (see above). And the loader is also Go (not
+shown), to you don't need to depend on `bcc` either.
+
+And see the write up on [my bpf series](https://miek.nl/tags/bpf/).
 
 Examples in `examples/`, for instance, `examples/execsnoop`:
 
-The kernel side (actual, eventual eBPF) is:
+The kernel side is:
 
 ```go
 /go:build bpf
