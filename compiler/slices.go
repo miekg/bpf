@@ -1,6 +1,7 @@
 package compiler
 
 import (
+	"go/constant"
 	"go/token"
 	"go/types"
 
@@ -102,9 +103,47 @@ type sliceKey struct {
 	pk string
 }
 
+// isSlice reports whether t is a slice or a string: a string is compiled as
+// a slice of bytes that cannot be written to.
 func isSlice(t types.Type) bool {
-	_, ok := t.Underlying().(*types.Slice)
-	return ok
+	switch u := t.Underlying().(type) {
+	case *types.Slice:
+		return true
+	case *types.Basic:
+		return u.Info()&types.IsString != 0
+	}
+	return false
+}
+
+func isString(t types.Type) bool {
+	u, ok := t.Underlying().(*types.Basic)
+	return ok && u.Info()&types.IsString != 0
+}
+
+// elemOf is the type of the elements of the slice or string type t.
+func elemOf(t types.Type) types.Type {
+	if s, ok := t.Underlying().(*types.Slice); ok {
+		return s.Elem()
+	}
+	return types.Typ[types.Byte]
+}
+
+// nilSlice reports whether v is the constant nil slice or the empty string,
+// which need no memory.
+func nilSlice(v ssa.Value) bool {
+	c, ok := v.(*ssa.Const)
+	return ok && (c.Value == nil || c.Value.Kind() != constant.String || constant.StringVal(c.Value) == "")
+}
+
+// strConst returns the bytes of v if it is a string constant that is not
+// empty.
+func strConst(v ssa.Value) (string, bool) {
+	c, ok := v.(*ssa.Const)
+	if !ok || c.Value == nil || c.Value.Kind() != constant.String || !isString(c.Type()) {
+		return "", false
+	}
+	s := constant.StringVal(c.Value)
+	return s, s != ""
 }
 
 // variant describes the kinds of the slice arguments of a call as a string,
@@ -180,8 +219,16 @@ func (c *compiler) slices(fn *ssa.Function, pk string) *sliceInfo {
 			}
 		}
 	}
-	kindOf := func(v ssa.Value) skind { return si.kinds[v] } // constants are nil
+	kindOf := func(v ssa.Value) skind {
+		if _, ok := strConst(v); ok {
+			return sMem // in the data map
+		}
+		return si.kinds[v] // other constants are nil
+	}
 	rootOf := func(v ssa.Value) int {
+		if _, ok := strConst(v); ok {
+			return rootOwn
+		}
 		if r, ok := si.roots[v]; ok {
 			return r
 		}
@@ -198,6 +245,15 @@ func (c *compiler) slices(fn *ssa.Function, pk string) *sliceInfo {
 		}
 		if isPacketCall(callee) {
 			return sPkt, rootOwn
+		}
+		if callee.RelString(nil) == BPFPkg+".CString" {
+			// The start of its argument.
+			a := cv.Common().Args[0]
+			if k := kindOf(a); k.packet() {
+				return sCut, rootOf(a)
+			} else {
+				return k, rootOf(a)
+			}
 		}
 		if callee.Pkg != c.spkg || len(callee.Blocks) == 0 {
 			return sNil, rootUnknown
@@ -242,6 +298,11 @@ func (c *compiler) slices(fn *ssa.Function, pk string) *sliceInfo {
 			return k, root
 		case *ssa.ChangeType:
 			return kindOf(v.X), rootOf(v.X)
+		case *ssa.Convert:
+			// string(b) is b itself.
+			if isSlice(v.X.Type()) {
+				return kindOf(v.X), rootOf(v.X)
+			}
 		case *ssa.Call:
 			return callResult(v, 0)
 		case *ssa.Extract:
@@ -319,7 +380,12 @@ func (c *compiler) posOf(fn *ssa.Function, pos token.Pos) token.Pos {
 }
 
 // sk returns the kind of the slice v in the function being compiled.
-func (g *fgen) sk(v ssa.Value) skind { return g.si.kinds[v] }
+func (g *fgen) sk(v ssa.Value) skind {
+	if _, ok := strConst(v); ok {
+		return sMem
+	}
+	return g.si.kinds[v]
+}
 
 // calleeVariant returns the variant of a callee that a call with these
 // arguments needs.
@@ -347,14 +413,33 @@ func (g *fgen) zeroLo(v ssa.Value) bool {
 		return !isSlice(v.X.Type()) || g.zeroLo(v.X)
 	case *ssa.ChangeType:
 		return g.zeroLo(v.X)
+	case *ssa.Convert:
+		return isSlice(v.X.Type()) && g.zeroLo(v.X)
+	case *ssa.Const:
+		return true
 	}
 	return false
+}
+
+// third loads the third word of the slice at l, its length or the end of its
+// range, into r.
+//
+// The verifier remembers that a register and the stack slot it was loaded
+// from hold the same number, so whatever a comparison then says about the
+// register it also knows about the slot, and about every copy of the slice,
+// in the callers too. After a loop over a slice it would know the length
+// exactly, a different one for each number of rounds, and check the rest of
+// the program once for each. The shift by nothing makes the register a
+// number of its own, with the same bounds.
+func (g *fgen) third(r asm.Register, l loc) {
+	g.emit(asm.LoadMem(r, asm.R10, l.off+16, asm.DWord))
+	g.emit(asm.LSh.Imm(r, 0))
 }
 
 // memSlice compiles arr[lo:hi] and s[lo:hi] for memory slices.
 func (g *fgen) memSlice(v *ssa.Slice) {
 	dst := g.loc(v)
-	if _, isNil := v.X.(*ssa.Const); isNil {
+	if nilSlice(v.X) {
 		g.zero(dst)
 		return
 	}
@@ -409,8 +494,8 @@ func (g *fgen) memSlice(v *ssa.Slice) {
 
 	// A slice of a slice: the same array, a narrower range.
 	src := g.loc(v.X)
-	g.emit(asm.LoadMem(asm.R2, asm.R10, src.off+8, asm.DWord))  // lo
-	g.emit(asm.LoadMem(asm.R3, asm.R10, src.off+16, asm.DWord)) // hi
+	g.emit(asm.LoadMem(asm.R2, asm.R10, src.off+8, asm.DWord)) // lo
+	g.third(asm.R3, src)                                       // hi
 	if v.High != nil {
 		g.emit(asm.Mov.Reg(asm.R0, asm.R3))
 		g.emit(asm.Sub.Reg(asm.R0, asm.R2)) // len
@@ -440,7 +525,7 @@ func (g *fgen) memSlice(v *ssa.Slice) {
 // elements after it that are accessed as well. It clobbers R4 and R5.
 func (g *fgen) memElem(l loc, zeroLo bool, dyn bool, i asm.Register, index, extra, es int64) {
 	hi := func(r asm.Register) {
-		g.emit(asm.LoadMem(r, asm.R10, l.off+16, asm.DWord))
+		g.third(r, l)
 		if extra > 0 {
 			g.emit(asm.Sub.Imm(r, int32(extra)))
 		}
@@ -454,7 +539,7 @@ func (g *fgen) memElem(l loc, zeroLo bool, dyn bool, i asm.Register, index, extr
 	}
 	if zeroLo {
 		// lo is 0: the index into the slice is the index into the array.
-		g.emit(asm.LoadMem(asm.R5, asm.R10, l.off+16, asm.DWord))
+		g.third(asm.R5, l)
 		if extra > 0 {
 			g.emit(asm.JLE.Imm(asm.R5, int32(extra), g.panicLabel()))
 			g.emit(asm.Sub.Imm(asm.R5, int32(extra)))
@@ -472,9 +557,9 @@ func (g *fgen) memElem(l loc, zeroLo bool, dyn bool, i asm.Register, index, extr
 		return
 	}
 	// Go's check, against the length...
-	g.emit(asm.LoadMem(asm.R5, asm.R10, l.off+8, asm.DWord))  // lo
-	g.emit(asm.LoadMem(asm.R0, asm.R10, l.off+16, asm.DWord)) // hi
-	g.emit(asm.Sub.Reg(asm.R0, asm.R5))                       // len
+	g.emit(asm.LoadMem(asm.R5, asm.R10, l.off+8, asm.DWord)) // lo
+	g.third(asm.R0, l)                                       // hi
+	g.emit(asm.Sub.Reg(asm.R0, asm.R5))                      // len
 	if extra > 0 {
 		g.emit(asm.JLE.Imm(asm.R0, int32(extra), g.panicLabel()))
 		g.emit(asm.Sub.Imm(asm.R0, int32(extra)))
@@ -502,21 +587,21 @@ func (g *fgen) sliceAddr(s ssa.Value) addr {
 	if g.sk(s).packet() {
 		return addr{kind: aPkt, base: s}
 	}
-	return addr{kind: aMem, base: s, es: g.memSize(s.Type().Underlying().(*types.Slice).Elem())}
+	return addr{kind: aMem, base: s, es: g.memSize(elemOf(s.Type()))}
 }
 
 // lenInto computes len(x) into R0. It may clobber R1.
 func (g *fgen) lenInto(x ssa.Value) {
-	if _, isNil := x.(*ssa.Const); isNil {
+	if nilSlice(x) {
 		g.emit(asm.Mov.Imm(asm.R0, 0))
 		return
 	}
 	l := g.loc(x)
 	if g.sk(x).packet() {
-		g.emit(asm.LoadMem(asm.R0, asm.R10, l.off+16, asm.DWord))
+		g.third(asm.R0, l)
 		return
 	}
-	g.emit(asm.LoadMem(asm.R0, asm.R10, l.off+16, asm.DWord))
+	g.third(asm.R0, l)
 	g.emit(asm.LoadMem(asm.R1, asm.R10, l.off+8, asm.DWord))
 	g.emit(asm.Sub.Reg(asm.R0, asm.R1))
 }
@@ -527,10 +612,9 @@ func (g *fgen) elemPtr(s ssa.Value, es int64) {
 	l := g.loc(s)
 	if g.sk(s).packet() {
 		if g.sk(s) == sCut {
-			g.emit(asm.Mov.Reg(asm.R0, asm.R4))
-			g.emit(asm.Add.Imm(asm.R0, int32(es)))
-			g.emit(asm.LoadMem(asm.R5, asm.R10, l.off+16, asm.DWord))
-			g.emit(asm.JGT.Reg(asm.R0, asm.R5, g.panicLabel()))
+			// Packet slices are of bytes: the index is the offset.
+			g.third(asm.R5, l)
+			g.emit(asm.JGE.Reg(asm.R4, asm.R5, g.panicLabel()))
 		}
 		g.emit(asm.LoadMem(asm.R0, asm.R10, l.off, asm.DWord))
 		g.emit(asm.Add.Reg(asm.R0, asm.R4))
@@ -547,13 +631,13 @@ func (g *fgen) elemPtr(s ssa.Value, es int64) {
 // verifier follows every round, so the shorter of the two needs a length it
 // can bound.
 func (g *fgen) copySlices(v *ssa.Call, dst, src ssa.Value) {
-	elem := dst.Type().Underlying().(*types.Slice).Elem()
+	elem := elemOf(dst.Type())
 	es := g.memSize(elem)
 	if !isSlice(src.Type()) || g.kindOf(elem) != kScalar {
 		g.errorf("copy is supported between slices of integers in BPF")
 		return
 	}
-	if _, isNil := dst.(*ssa.Const); isNil {
+	if nilSlice(dst) || nilSlice(src) {
 		g.emit(asm.Mov.Imm(asm.R0, 0))
 		g.set(v, asm.R0)
 		return
@@ -572,8 +656,7 @@ func (g *fgen) copySlices(v *ssa.Call, dst, src ssa.Value) {
 	// As in Go, the slices may overlap. When the destination starts after
 	// the source in the same memory, copy from the last element down.
 	g.emit(storeImm(back.off, 0))
-	_, srcNil := src.(*ssa.Const)
-	if dk, sk := g.sk(dst), g.sk(src); !srcNil && dk.packet() == sk.packet() {
+	if dk, sk := g.sk(dst), g.sk(src); dk.packet() == sk.packet() {
 		d, s := g.loc(dst), g.loc(src)
 		forward := g.e.newLabel(g.name)
 		g.emit(asm.LoadMem(asm.R1, asm.R10, d.off, asm.DWord))
@@ -607,12 +690,8 @@ func (g *fgen) copySlices(v *ssa.Call, dst, src ssa.Value) {
 	g.emit(asm.LoadMem(asm.R4, asm.R10, i.off, asm.DWord))
 	g.emit(asm.LoadMem(asm.R1, asm.R10, n.off, asm.DWord))
 	g.emit(asm.JGE.Reg(asm.R4, asm.R1, done))
-	if srcNil {
-		g.emit(asm.Ja.Label(g.panicLabel()))
-	} else {
-		index()
-		g.elemPtr(src, es)
-	}
+	index()
+	g.elemPtr(src, es)
 	g.emit(asm.LoadMem(asm.R1, asm.R0, 0, asmSize(es)))
 	index()
 	g.elemPtr(dst, es)
@@ -631,8 +710,8 @@ func (g *fgen) copySlices(v *ssa.Call, dst, src ssa.Value) {
 // checked against the end of the packet when they are accessed.
 func (g *fgen) pktSlice(v *ssa.Slice) {
 	src, dst := g.loc(v.X), g.loc(v)
-	g.emit(asm.LoadMem(asm.R2, asm.R10, src.off, asm.DWord))    // ptr
-	g.emit(asm.LoadMem(asm.R3, asm.R10, src.off+16, asm.DWord)) // len
+	g.emit(asm.LoadMem(asm.R2, asm.R10, src.off, asm.DWord)) // ptr
+	g.third(asm.R3, src)                                     // len
 	over := func(x ssa.Value) {
 		// x > len, with a negative x counting as huge.
 		if n, ok := g.imm(x); ok {
@@ -654,10 +733,108 @@ func (g *fgen) pktSlice(v *ssa.Slice) {
 			x := g.use(v.Low, asm.R1)
 			g.emit(asm.Add.Reg(asm.R2, x))
 			g.emit(asm.Sub.Reg(asm.R3, x))
+			// Never taken: it is how the verifier learns that the
+			// new length is no larger than the old one.
+			g.third(asm.R5, src)
+			g.emit(asm.JGT.Reg(asm.R3, asm.R5, g.panicLabel()))
 		}
 	}
 	g.emit(asm.LoadMem(asm.R1, asm.R10, src.off+8, asm.DWord)) // data_end
 	g.emit(asm.StoreMem(asm.R10, dst.off, asm.R2, asm.DWord))
 	g.emit(asm.StoreMem(asm.R10, dst.off+8, asm.R1, asm.DWord))
 	g.emit(asm.StoreMem(asm.R10, dst.off+16, asm.R3, asm.DWord))
+	if v.High != nil {
+		if n, ok := g.imm(v.High); ok {
+			g.pktKnown(v.X, int64(n))
+		}
+	}
+}
+
+// The verifier knows how much of the packet is there from comparisons of
+// pointers with data_end, not from what the program knows about lengths.
+// Left alone it learns it one access at a time, and a loop that reads a byte
+// per round then looks different after every round: everything after the
+// loop is checked once for each number of rounds. So where the program has
+// established that a packet slice has at least n bytes, the verifier is told
+// right away, with a comparison that never fails.
+
+// pktKnown tells the verifier that the packet slice s has at least n bytes.
+func (g *fgen) pktKnown(s ssa.Value, n int64) {
+	if n <= 0 || n > 0xffff || nilSlice(s) || !(g.entry || g.c.mayPanic(g.f)) {
+		return
+	}
+	l := g.loc(s)
+	g.emit(asm.LoadMem(asm.R4, asm.R10, l.off, asm.DWord))
+	g.emit(asm.Add.Imm(asm.R4, int32(n)))
+	g.emit(asm.LoadMem(asm.R5, asm.R10, l.off+8, asm.DWord))
+	g.emit(asm.JGT.Reg(asm.R4, asm.R5, g.panicLabel()))
+	if g.pktChecked[s] < n {
+		g.pktChecked[s] = n
+	}
+}
+
+// longEnough looks for "if len(s) < n" on packet slices, and notes for the
+// block where s is at least n bytes long that it is.
+func (g *fgen) longEnough() {
+	g.pktLen = map[*ssa.BasicBlock][]pktLen{}
+	for _, b := range g.f.Blocks {
+		if len(b.Instrs) == 0 {
+			continue
+		}
+		br, ok := b.Instrs[len(b.Instrs)-1].(*ssa.If)
+		if !ok {
+			continue
+		}
+		cmp, ok := br.Cond.(*ssa.BinOp)
+		if !ok {
+			continue
+		}
+		x, y, op := cmp.X, cmp.Y, cmp.Op
+		if _, ok := x.(*ssa.Const); ok {
+			// n > len(s) is len(s) < n
+			x, y = y, x
+			op = map[token.Token]token.Token{token.LSS: token.GTR, token.GTR: token.LSS, token.LEQ: token.GEQ, token.GEQ: token.LEQ}[op]
+		}
+		call, ok := x.(*ssa.Call)
+		if !ok {
+			continue
+		}
+		if bi, ok := call.Common().Value.(*ssa.Builtin); !ok || bi.Name() != "len" {
+			continue
+		}
+		s := call.Common().Args[0]
+		c, ok := y.(*ssa.Const)
+		if !ok || !isSlice(s.Type()) || !g.sk(s).packet() || c.Value == nil {
+			continue
+		}
+		n := c.Int64()
+		var where *ssa.BasicBlock
+		switch op {
+		case token.LSS: // false: len >= n
+			where = b.Succs[1]
+		case token.GEQ:
+			where = b.Succs[0]
+		case token.LEQ: // false: len > n
+			where, n = b.Succs[1], n+1
+		case token.GTR:
+			where, n = b.Succs[0], n+1
+		default:
+			continue
+		}
+		if len(where.Preds) == 1 {
+			g.pktLen[where] = append(g.pktLen[where], pktLen{s, n})
+		}
+	}
+}
+
+type pktLen struct {
+	s ssa.Value
+	n int64
+}
+
+// pktLong is called at the start of block b.
+func (g *fgen) pktLong(b *ssa.BasicBlock) {
+	for _, f := range g.pktLen[b] {
+		g.pktKnown(f.s, f.n)
+	}
 }

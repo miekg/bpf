@@ -328,6 +328,71 @@ hop, ok := routes[Prefix{Bits: 32, Addr: addr}] // finds e.g. 10.1.0.0/16
 
 Userland stores prefixes with `objs.Routes.Put(Prefix{Bits: 16, …}, hop)`.
 
+### Maps keyed by a kernel object
+
+A map whose key is a pointer to a `//bpf:kernel` struct keeps its values with the kernel objects themselves:
+the kernel stores a value with each task (or socket, cgroup, inode) that was given one, and frees it when the
+object goes. There is no size to pick, no entry to clean up when a process exits, and no pid that can be
+reused under you.
+
+```go
+//bpf:kernel task_struct
+type task struct {
+	Leader *task `bpf:"group_leader"`
+}
+
+var (
+	entered = map[*task]uint64{}       // when each thread entered the kernel
+	usage   = map[*task]*Usage{}       // per process
+)
+
+//bpf:tp_btf sys_exit
+func exit(ctx *bpf.Tracing) int {
+	t := bpf.CurrentTask[task]()
+	start := entered[t]
+	…
+	u := usage[t.Leader]
+	if u == nil {
+		usage[t.Leader] = &Usage{}     // gives the task a value
+		if u = usage[t.Leader]; u == nil {
+			return 0                   // the kernel had no memory for it
+		}
+	}
+	atomic.AddUint64(&u.Calls, 1)
+}
+```
+
+| Key points to | The value is kept with | Userland names the object by | Linux |
+| ------------- | ---------------------- | ---------------------------- | ----- |
+| `task_struct` | a task: a thread       | a pidfd                      | 5.11  |
+| `sock`        | a socket               | the socket                   | 5.2   |
+| `cgroup`      | a cgroup               | its directory, opened        | 6.2   |
+| `inode`       | an inode               | an open file                 | 5.10  |
+
+- Lookups, `m[k] = v`, `m[k]++`, `v, ok := m[k]` and `delete` work as for other maps. The map takes no
+  directive, and a size given with `make` is ignored.
+- The key must be a pointer the verifier knows the type of: `bpf.CurrentTask` or `bpf.Arg` in a fentry, fexit
+  or tp_btf program, a pointer field of one of those (`t.Leader`), or the result of a kernel function. A
+  pointer made with `bpf.KernelPointer` is a compile error.
+- To the kernel every thread is a task. For data per process, key by the thread that started it:
+  `group_leader`.
+- Which programs may use which kind is up to the kernel; the verifier says `unknown func` or
+  `program of this type cannot use helper` otherwise. Tasks and cgroups work in tracing programs. Sockets
+  work in fentry and fexit programs on functions that take a `struct sock *`. Inodes are for LSM programs,
+  which `go2bpf` does not compile yet.
+
+Userland gets an `*rt.Storage[V]`. It has no pointers into the kernel, so it names an object by a file
+descriptor that refers to it:
+
+```go
+u, ok := objs.Usage.Process(pid)       // opens a pidfd for pid and closes it again
+n, ok := objs.PerGroup.File(dir)       // dir is the opened cgroup directory, an *os.File
+err := objs.Usage.Put(fd, Usage{})     // Get, Put and Delete take the descriptor itself
+```
+
+The kernel has no list of the objects that have a value, so there is no `All`: `examples/systime` walks
+`/proc` and asks for each process.
+
 ### Channels
 
 ```go
@@ -473,6 +538,51 @@ func sum(s []byte) (h uint64) {        // works for slices of arrays and of the 
 - A function that takes a slice is compiled once for each kind of slice it is given (packet or array).
 
 Slices cost stack: each is three words, 24 bytes, of the 512 a function has.
+
+### Strings
+
+A string is a slice of bytes that cannot be written to, and it is compiled as one. String constants work, and
+so do strings made from bytes with `string(b)`, where `b` is a slice of the packet or of an array:
+
+```go
+var comm [16]byte
+bpf.GetCurrentComm(&comm)
+name := bpf.CString(comm[:])           // the bytes before the first 0
+if name == "sshd" || strings.HasPrefix(name, "systemd-") {
+	…
+}
+
+switch method := string(pkt[:n]); method {
+case "GET", "HEAD":
+	…
+}
+
+func ext(path string) string {         // strings are passed and returned like slices
+	if i := strings.IndexByte(path, '.'); i >= 0 {
+		return path[i:]
+	}
+	return ""
+}
+```
+
+- `==` and `!=`, `switch`, `len`, indexing (`s[i]` is a byte), slicing, `copy(dst, s)`, and named string types
+  work.
+- From the standard library: `strings.HasPrefix`, `strings.HasSuffix`, `strings.IndexByte`, and `bytes.Equal`,
+  `bytes.HasPrefix`, `bytes.HasSuffix`, `bytes.IndexByte` for slices of bytes.
+- `bpf.CString(b)` is `b` up to its first zero byte: the kernel keeps names in fixed-size arrays padded with
+  zeros.
+- **`string(b)` does not copy.** The string is `b`'s memory under another type; if `b` changes later, so does
+  the string. Go copies.
+- A string cannot be made longer: there is no `+`, and no `[]byte(s)`. To change text, `copy` it into an array.
+- `<` and the other ordered comparisons, and `range` over a string (which decodes UTF-8), are not supported.
+- Like a slice, a string cannot be stored in a struct, an array, a map or a package-level variable, and a
+  map cannot have string keys. Store a fixed-size byte array, and make a string of it where you need one.
+- Like a slice, a string cannot be a constant on one path and the packet on another, and a function cannot
+  return its parameter in one place and a constant in another.
+
+Comparing with a constant costs two instructions per byte and no loop. Comparing two strings that are both
+only known at run time is a loop, which the verifier follows for every length, so keep such strings short:
+cut them from arrays, or from the packet with a constant bound (`pkt[40:56]`).
 
 ## 5. Kernel structs
 
@@ -654,6 +764,8 @@ nothing in the loop that can panic.
   packet.
 - Slices of arrays and of the packet, with `len`, `cap`, `copy` and `make` with a constant length; see
   section 4.
+- Strings: constants and strings made of bytes, compared with `==` and `!=`, indexed and sliced; see section
+  4.
 - Functions and methods (pointer and value receivers), generics, any number of arguments and results, structs
   and arrays passed and returned by value.
 - `==` and `!=` on structs and arrays.
@@ -663,13 +775,14 @@ nothing in the loop that can panic.
   CompareAndSwap, as functions and as the atomic types, for 32 and 64 bit
   integers), `encoding/binary` (`BigEndian` and `LittleEndian` `Uint16`,
   `Uint32`, `Uint64` and their `Put` counterparts, on slices of bytes), `math/bits.ReverseBytes16/32/64`,
-  `math/rand.Uint32` and `math/rand/v2.Uint32`.
+  `math/rand.Uint32` and `math/rand/v2.Uint32`, `strings.HasPrefix`, `HasSuffix` and `IndexByte`, and
+  `bytes.Equal`, `HasPrefix`, `HasSuffix` and `IndexByte`.
 
 ### Does not work, and what to do instead
 
 | Go                                                                             | Instead                                        |
 | ------------------------------------------------------------------------------ | ---------------------------------------------- |
-| strings                                                                        | fixed-size byte arrays; compare them with `==` |
+| strings in structs, maps and variables; `+` on strings; `[]byte(s)`            | a fixed-size byte array, and strings of it     |
 | `append`, `make([]T, n)` with a variable `n`, slices stored in structs or maps | a fixed-size array, and slices of it           |
 | local maps and channels                                                        | package-level ones                             |
 | `range` over a map, `len(m)`                                                   | iterate from userland                          |
@@ -738,6 +851,7 @@ the kernel a few things behave differently.
   return nil.
 - **A deferred call cannot change the result.** In Go, a deferred call that writes to a named result through
   a pointer changes what the function returns. Here the result is fixed before the deferred calls run.
+- **`string(b)` does not copy.** The string is the bytes of `b`, and changes with them.
 - **Slices cannot grow.** `cap(s)` is `len(s)`, so `s[:n]` with `n` over the length panics where Go would
   allow it up to the capacity.
 - **`println`** prints bools as 1 and 0.
@@ -751,7 +865,7 @@ Errors carry the source position and say what to use instead:
 
 ```
 probe.go:23:2: goroutines are not supported in BPF
-probe.go:31:9: strings are not supported in BPF; use a fixed-size byte array
+probe.go:31:9: a string cannot be stored in BPF; use a fixed-size byte array
 ```
 
 ### When the verifier rejects the program
@@ -853,6 +967,7 @@ Anywhere in the package: `license X`.
 | `GetCurrentPidTgid()`                                            | `tgid<<32 \| pid` (process id in the high half)            |
 | `GetCurrentUidGid()`                                             | `gid<<32 \| uid`                                           |
 | `GetCurrentComm(&buf)`                                           | fills a `[16]byte` with the task's name                    |
+| `CString(b)`                                                     | the bytes of `b` before its first zero, as a string        |
 | `GetCurrentCgroupID()`, `GetCurrentAncestorCgroupID(level)`      | cgroup v2 ids                                              |
 | `GetSmpProcessorID()`, `GetNumaNodeID()`                         | where the program runs                                     |
 | `CurrentTask[T]()`                                               | the current `task_struct` as a `//bpf:kernel` struct       |
@@ -889,6 +1004,8 @@ helpers (pid, comm, task, probe reads, stacks) are for tracing programs; `Redire
 | `PerCPUMap[K, V]`         | the same with one value per CPU; `CPUs`      |
 | `Sum(values)`             | adds up per-CPU counters                     |
 | `Var[T]`                  | `Load`, `Store`                              |
+| `Storage[V]`              | a map keyed by a kernel object: `Get(fd)`, `Put`, `Delete`, `Process(pid)`, `File(f)` |
+| `PidFD(pid)`              | a descriptor that names a process in a `Storage` of tasks |
 | `StackMap`                | `Lookup(id)`, `Delete(id)`                   |
 | `Trace()`                 | opens the trace pipe                         |
 | `AttachProfile(prog, hz)` | attaches a perf event program to a CPU clock |
@@ -906,6 +1023,7 @@ The compiler targets recent kernels. Features and the first Linux release that h
 | kernel struct access, fentry, fexit, tp_btf                    | 5.5, with BTF |
 | `atomic.Swap`, `CompareAndSwap`, and `Add` used for its result | 5.12          |
 | tcx attach (`//bpf:tc`)                                        | 6.6           |
+| maps keyed by a kernel object                                  | 5.11 for tasks, 6.2 for cgroups; see section 3 |
 | kernel functions (`//bpf:kfunc`)                               | 5.13; most of them are newer, the number iterator is 6.4 |
 
 The tests have been run on Linux 6.18 on amd64. Other kernels and arm64 are covered by the CI workflow but had

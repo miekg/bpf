@@ -39,6 +39,7 @@ import (
 	"github.com/miekg/bpf/internal/tests/resize"
 	"github.com/miekg/bpf/internal/tests/skb"
 	"github.com/miekg/bpf/internal/tests/slices"
+	"github.com/miekg/bpf/internal/tests/strs"
 	"github.com/miekg/bpf/rt"
 )
 
@@ -585,7 +586,7 @@ func TestUnsupported(t *testing.T) {
 		"bad.go:25:2: defer of a function literal that uses variables of the surrounding function",
 		"defer in a loop is not supported",
 		"builtin recover is not supported",
-		"package-level variable counter: strings are not supported",
+		"package-level variable counter: a string cannot be stored",
 		"initial value of package-level variable start must be built from constants",
 		"fmt.Sprint is not available in BPF",
 		"key type string",
@@ -595,6 +596,15 @@ func TestUnsupported(t *testing.T) {
 		"a slice that is sometimes the packet and sometimes not",
 		"dangling returns a slice of an array on its own stack",
 		"maps and channels must be package-level variables",
+		"map perTask: the key must be a task_struct the kernel handed to the program",
+		"map perMM: the kernel cannot keep data with a mm_struct",
+		"map perEvent: a pointer as key must point to a //bpf:kernel struct",
+		"strings can only be compared with == and !=",
+		"a string cannot be converted to a slice",
+		"ranging over a string is not supported",
+		"strings cannot be joined",
+		"bad.go:94:4: a string cannot be stored",
+		"only a slice of bytes can be converted to a string",
 	} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("missing error %q", want)
@@ -1291,5 +1301,168 @@ func TestGeneratedCode(t *testing.T) {
 				t.Errorf("%s: generated code does not compile: %v", dir, e)
 			}
 		}
+	}
+}
+
+// TestStrings runs the same program in the kernel and as plain Go, on
+// packets that hold words from a small vocabulary.
+func TestStrings(t *testing.T) {
+	_, coll := load(t, "../internal/tests/strs")
+	prog := coll.Programs["Run"]
+	rng := rand.New(rand.NewSource(9))
+	words := []string{"GET", "PUT", "POST", "HEAD", "bash", "ba", "sshd", "sh", ".conf", "a.conf", "x y", "", "hello", "GETX"}
+	panics, results := 0, map[uint32]bool{}
+	for range 3000 {
+		pkt := make([]byte, 64)
+		rng.Read(pkt[:8])
+		for _, at := range []int{8, 24, 40} {
+			if rng.Intn(8) == 0 {
+				rng.Read(pkt[at : at+16]) // no word, and maybe no zero
+			} else {
+				copy(pkt[at:], words[rng.Intn(len(words))])
+			}
+		}
+		if rng.Intn(4) == 0 {
+			copy(pkt[24:40], pkt[8:24])
+		}
+		got, _, err := prog.Test(pkt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := func() (ret uint32) {
+			defer func() {
+				if recover() != nil {
+					ret = 0
+				}
+			}()
+			return strs.Run(bpf.NewXDP(bytes.Clone(pkt)))
+		}()
+		if got != want {
+			t.Fatalf("packet %x (%q): kernel returned %#x, Go %#x", pkt, pkt[8:], got, want)
+		}
+		if want == 0 {
+			panics++
+		}
+		results[want] = true
+	}
+	if panics < 100 || panics > 2500 || len(results) < 300 {
+		t.Errorf("%d panics and %d different results in 3000 runs", panics, len(results))
+	}
+}
+
+// TestStorage keeps state with tasks, in maps keyed by a kernel object, and
+// reads it from userland through a pidfd.
+func TestStorage(t *testing.T) {
+	if _, err := os.Stat("/sys/kernel/btf/vmlinux"); err != nil {
+		t.Skip("the kernel does not expose its type information")
+	}
+	r, coll := load(t, "../internal/tests/storage")
+	for _, m := range r.Maps {
+		want, obj := ebpf.TaskStorage, "task_struct"
+		if m.Name == "groups" {
+			want, obj = ebpf.CgroupStorage, "cgroup"
+		}
+		if m.Type != want || m.Object != obj {
+			t.Errorf("map %s has type %v and object %q", m.Name, m.Type, m.Object)
+		}
+	}
+	type state struct {
+		Calls uint64
+		First int64
+		Name  [16]byte
+	}
+	states := rt.NewStorage[state](coll.Maps["states"])
+	counts := rt.NewStorage[uint64](coll.Maps["counts"])
+	seen := rt.NewStorage[bool](coll.Maps["seen"])
+
+	pid := os.Getpid()
+	if _, ok := states.Process(pid); ok {
+		t.Fatal("there is a value before the program ran")
+	}
+	v := newVars(t, r, coll)
+	rt.NewVar[uint32](v.data, v.offset["Target"]).Store(uint32(pid))
+	l, err := link.AttachTracing(link.TracingOptions{Program: coll.Programs["Enter"]})
+	if err != nil {
+		t.Fatalf("attach: %v", err)
+	}
+	for range 10 {
+		syscall.Getppid()
+	}
+	s, ok := states.Process(pid)
+	if !ok {
+		t.Fatal("no value for this process")
+	}
+	comm, _ := os.ReadFile(fmt.Sprintf("/proc/%d/comm", pid))
+	var name [16]byte
+	copy(name[:], strings.TrimSpace(string(comm)))
+	same(t, "Name", s.Name, name)
+	if s.Calls < 10 || s.Calls > 100000 {
+		t.Errorf("%d calls counted, want at least the 10 made here", s.Calls)
+	}
+	named := get[uint64](v, "Named")
+	if strings.HasPrefix(string(comm), "compiler") != (named > 0) {
+		t.Errorf("%d calls by a task named compiler*, and this one is called %s", named, comm)
+	}
+	if n, ok := counts.Process(pid); !ok || n < 20 || n%2 != 0 {
+		t.Errorf("counts: %d, %v", n, ok)
+	}
+	if b, ok := seen.Process(pid); !ok || !b {
+		t.Errorf("seen: %v, %v", b, ok)
+	}
+	same(t, "calls by a task whose parent is watched", get[uint64](v, "Parents"), 0)
+
+	// Deleting in the kernel, and that the first value stays when a
+	// second one is stored for the same task.
+	rt.NewVar[uint32](v.data, v.offset["Forget"]).Store(1)
+	syscall.Getppid()
+	l.Close()
+	if n, ok := counts.Process(pid); ok {
+		t.Errorf("counts has %d after delete", n)
+	}
+	if _, ok := seen.Process(pid); ok {
+		t.Errorf("seen has a value after delete")
+	}
+	again, _ := states.Process(pid)
+	same(t, "First", again.First, s.First)
+
+	// And from userland.
+	fd, err := rt.PidFD(pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Close(fd)
+	if err := states.Put(fd, state{Calls: 7}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := states.Get(fd); got.Calls != 7 {
+		t.Errorf("after Put: %+v", got)
+	}
+	if err := states.Delete(fd); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := states.Get(fd); ok {
+		t.Error("a value after Delete")
+	}
+	if err := states.Delete(fd); err != nil {
+		t.Errorf("deleting what is not there: %v", err)
+	}
+	// The cgroup of this process in the v2 hierarchy, which userland
+	// names by its directory. Last, as the test stops here when there is
+	// no such hierarchy.
+	self, _ := os.ReadFile("/proc/self/cgroup")
+	path := ""
+	for _, line := range strings.Split(string(self), "\n") {
+		if rest, ok := strings.CutPrefix(line, "0::"); ok {
+			path = rest
+		}
+	}
+	f, err := os.Open(filepath.Join(cgroup2(t), path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	groups := rt.NewStorage[uint64](coll.Maps["groups"])
+	if n, ok := groups.File(f); !ok || n < 10 {
+		t.Errorf("groups: %d, %v for %s", n, ok, f.Name())
 	}
 }

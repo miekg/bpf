@@ -457,6 +457,10 @@ func (g *fgen) call(v *ssa.Call) {
 				g.errorf("map %s: the slots of a //bpf:array map cannot be deleted; store the zero value instead", m.Name)
 				return
 			}
+			if m.Object != "" {
+				g.storageDelete(m, com.Args[1])
+				return
+			}
 			g.ptrTo(com.Args[1], asm.R2)
 			g.mapPtr(m, asm.R1)
 			g.emit(asm.FnMapDeleteElem.Call())
@@ -551,7 +555,7 @@ func (g *fgen) call(v *ssa.Call) {
 			for i := range int16(sliceWords) {
 				i := i
 				words = append(words, func(r asm.Register) {
-					if _, ok := a.(*ssa.Const); ok {
+					if nilSlice(a) {
 						g.emit(asm.Mov.Imm(r, 0))
 						return
 					}
@@ -612,7 +616,7 @@ func (g *fgen) call(v *ssa.Call) {
 	results := callee.Signature.Results()
 	for i := range results.Len() {
 		if j := res.alias[i]; j >= 0 && res.results[i] == sMem {
-			if _, isNil := com.Args[j].(*ssa.Const); !isNil {
+			if !nilSlice(com.Args[j]) {
 				g.emit(asm.LoadMem(asm.R1, asm.R10, g.loc(com.Args[j]).off, asm.DWord))
 				g.emit(asm.StoreMem(asm.R10, g.loc(v).off+off, asm.R1, asm.DWord))
 			}

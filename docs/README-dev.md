@@ -101,6 +101,7 @@ test`. `examples/xdpcount/probe_test.go` unit-tests an XDP program with no kerne
 | ------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------- |
 | `var m = make(map[K]V, n)` at package level                                                                        | hash map with `n` entries (`//bpf:lru` above it for an LRU map), with BTF for key and value |
 | `//bpf:percpu` above a map                                                                                         | per-CPU hash map: every CPU has its own value, so `m[k]++` never loses a count              |
+| `var m = map[*task]*V{}` with `task` a `//bpf:kernel task_struct` (or `sock`, `cgroup`, `inode`) | task (socket, cgroup, inode) storage: the kernel keeps the value with the object and frees it with it |
 | `v := m[k]`, `v, ok := m[k]`                                                                                       | `bpf_map_lookup_elem`; a missing key gives the zero value, as in Go                         |
 | `m[k] = v`, `m[k]++`, `delete(m, k)`                                                                               | `bpf_map_update_elem`, `bpf_map_delete_elem`                                                |
 | `map[K]*V`: `p := m[k]; if p != nil { p.N++ }`                                                                     | the pointer into the map value; the nil check is the one the verifier demands               |
@@ -231,6 +232,9 @@ by the verifier.
 Arrays can be sliced too, wherever they are: `buf[:]`, `buf[a:b]`, `copy`, `len`, and slices as function
 parameters and results all work. See the manual, section 4.
 
+Strings are slices of bytes that cannot be written to: constants, `string(b)` of a slice of the packet or of
+an array, `==`, `switch`, indexing, slicing and `strings.HasPrefix` work. Building strings does not.
+
 ## Where BPF differs from Go
 
 - `ch <- v` never blocks: when the ring buffer is full the event is dropped. Use the `select` form to notice.
@@ -273,7 +277,7 @@ between the instructions, and the function names show up in `bpftool prog` and i
 
 ## Limits
 
-Not supported yet: strings, floating point, `append`, interfaces, closures, goroutines,
+Not supported yet: strings that are built or stored (comparing, slicing and searching them works), floating point, `append`, interfaces, closures, goroutines,
 `recover`, ranging over maps, and most of the standard library. Tail calls and LSM programs are not implemented. Kernel struct access cannot read bitfields or kernel module types, and there
 is no check for a field's existence other than failing the load.
 
@@ -288,6 +292,7 @@ go generate ./examples/...
 go build ./examples/hello     && sudo ./hello
 go build ./examples/execsnoop && sudo ./execsnoop
 go build ./examples/syscount  && sudo ./syscount
+go build ./examples/systime   && sudo ./systime
 go build ./examples/xdpcount  && sudo ./xdpcount lo
 go build ./examples/mmsgcount && sudo ./mmsgcount
 sudo go test ./compiler ./rt     # loads programs into the running kernel
@@ -318,5 +323,5 @@ constants `BPFPkg` (compiler/compiler.go) and `rtPkg` (compiler/emit.go).
 | `compiler`       | loading (`compiler.go`), code generation (`gen.go`, `calls.go`), register allocation (`regalloc.go`), the userland file (`emit.go`)                                                                                                                                        |
 | `bpf`            | kernel-side API: context types and helpers, as plain Go stubs                                                                                                                                                                                                              |
 | `rt`             | userland runtime: `Map[K, V]`, `Chan[T]`, `Var[T]`, kernel field relocation, BTF from Go types                                                                                                                                                                             |
-| `examples`       | `hello` (the smallest program: a tracepoint and `bpf.Printf`), `execsnoop` (tracepoint, kernel struct, variables), `xdpcount` (XDP), `syscount` (tp_btf, per-CPU map, direct kernel struct loads) and `mmsgcount` (syscall exit tracepoints, a histogram in a per-CPU map) |
+| `examples`       | `hello` (the smallest program: a tracepoint and `bpf.Printf`), `execsnoop` (tracepoint, kernel struct, variables), `xdpcount` (XDP), `syscount` (tp_btf, per-CPU map, direct kernel struct loads), `systime` (maps keyed by a task) and `mmsgcount` (syscall exit tracepoints, a histogram in a per-CPU map) |
 | `internal/tests` | programs used by the compiler tests                                                                                                                                                                                                                                        |

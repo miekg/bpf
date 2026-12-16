@@ -106,6 +106,19 @@ func GetSmpProcessorID() uint32 { return 0 }
 // normally a *[16]byte.
 func GetCurrentComm[T any](dst *T) int { return 0 }
 
+// CString returns b up to its first zero byte, or all of b if it has none:
+// the text of a name the kernel keeps in a fixed-size array, such as a
+// command name. In BPF the result is b's memory, as with string(b), not a
+// copy.
+func CString(b []byte) string {
+	for i, c := range b {
+		if c == 0 {
+			return string(b[:i])
+		}
+	}
+	return string(b)
+}
+
 // ProbeReadUser fills dst from user-space memory at addr.
 func ProbeReadUser[T any](dst *T, addr uint64) int { return 0 }
 

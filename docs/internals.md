@@ -36,7 +36,9 @@ for each. There is no optimiser. Most of the design is about producing code the 
 | `compiler/gen.go`      | The code generator: one `fgen` per function. Most of the compiler lives here.                                                                                      |
 | `compiler/regalloc.go` | Decides which values live in registers R6–R9.                                                                                                                      |
 | `compiler/slices.go`   | Slices: working out which kind each one is, and the code for cutting, indexing and copying them. |
+| `compiler/strings.go`  | Strings: constants, comparison, searching. The rest of a string is a slice. |
 | `compiler/kernel.go`   | `go2bpf -kernel`: Go declarations of kernel structs, from the kernel's BTF. |
+| `compiler/storage.go`  | Maps keyed by a kernel object: the storage helpers, and BTF from `go/types`. |
 | `compiler/defer.go`    | `defer`: flags and saved arguments per statement, and the exit that runs what is due. |
 | `compiler/calls.go`    | Calls: builtins, the `intrinsics` table (helpers, `math/bits`, `sync/atomic`, …) and calls to other functions of the package.                                      |
 | `compiler/printf.go`   | `bpf.Printf` and `println`.                                                                                                                                        |
@@ -267,6 +269,46 @@ One more thing the verifier dictates: a function cannot give its caller a pointe
 through memory. A function that returns a slice of the array its parameter is a slice of (`return s[n:]`)
 therefore returns only the range, and the caller fills in the array from its own argument (`sliceInfo.alias`).
 
+### Strings
+
+A string is a slice of bytes with another type (`strings.go`): the same three words, the same two kinds, the
+same code for `len`, indexing, slicing and passing around. `isSlice` is true for both. What is different:
+
+- A string constant is a memory slice of the data map, where its bytes are stored like a `bpf.Printf` format.
+  Constants do not belong to a block, so their slices are made in the frame once, on entry
+  (`stringConsts`), for those that are used as values. A constant that is only compared with does not need
+  one.
+- `string(b)` is an `ssa.Convert` that copies the three words.
+- `==` goes to `bytesEqual`, as do `strings.HasPrefix` and friends. Against a constant it is a length check,
+  one bounds check for all the bytes, and a load and a compare with an immediate per byte. Otherwise it is a
+  loop.
+
+The bounds checks inside these cannot fail, since the lengths were compared first, but the verifier wants to
+see them. `quietly` compiles them with `failTo` set, so that they jump to "not equal" instead of to the panic
+exit, and comparing strings does not make a function one that can panic.
+
+### Keeping the verifier's work down
+
+The verifier follows a loop round by round, and after it continues once for every way the loop can end,
+unless two of those states are the same to it. Three things the generated code does are only there to make
+them the same; none changes what the program computes.
+
+- **Lengths are compared in a copy** (`third`). The verifier knows that a register loaded from a stack slot
+  holds the same number as the slot, and applies what a comparison says about the register to the slot and to
+  every copy of it, in all frames. After `for i := 0; i < len(s); i++` it would know the length of `s`
+  exactly, and of the slice in the caller that `s` was passed from. A shift by 0 after the load gives the
+  register a number of its own, with the same bounds.
+- **A packet slice with a known length is checked against `data_end` at once** (`pktKnown`): when it is cut
+  with a constant end, `pkt[8:24]`, and after `if len(pkt) < n` (`longEnough`). Otherwise the verifier learns
+  how much of the packet is there one access at a time, and that knowledge, which is kept with every pointer
+  into the packet, differs after every round of a loop.
+- **The index found by a search is forgotten** (`indexByte`): it is written to the stack as half a word and
+  read back, which leaves the verifier with a number between 0 and 2^32 instead of "5 on this path, 6 on that
+  one". `bpf.CString` then bounds it by the length of its argument again.
+
+Where a program still takes the verifier long, the usual reason is the same: a number that is a different
+constant on each path, and that is still needed later.
+
 ## Function Bodies
 
 `fgen.run` compiles one function:
@@ -369,6 +411,20 @@ cilium/ebpf fills in the file descriptor when loading.
 - `map[K]*V` → the lookup result is used directly as a pointer into the map
   value. No copy, and writes through it update the map in place.
 - `ch <- v` → `bpf_ringbuf_output`.
+
+A map with a pointer to a `//bpf:kernel` struct as its key is a per-object map (`storage.go`): task, socket,
+cgroup or inode storage, by the kernel name of the struct. It has no key in the usual sense. The helper takes
+the object, and the verifier wants a pointer it knows the type of, which `typed` decides at compile time so
+that the error has a Go position.
+
+- `m[obj]` → `bpf_task_storage_get(map, obj, NULL, 0)` and its siblings.
+- `m[obj] = v` → the same with `BPF_LOCAL_STORAGE_GET_F_CREATE` and `v` as the initial value. The helper
+  ignores that value for an object that already has one, so `v` is copied into the result as well.
+- `delete(m, obj)` → `bpf_task_storage_delete`.
+
+The kernel refuses to make such a map without type information, so `Result.CollectionSpec` builds BTF for the
+value from `go/types` (`btfOf`), where the generated code uses reflection (`rt.BTFOf`). The key's BTF is a
+32-bit integer: the file descriptor userland names an object by.
 
 Other package-level variables live in one array map with a single entry, the _data map_ (`pkgdata`). `global`
 assigns each variable an offset in it on first use and writes its initial value into `Result.DataInit`. Kernel

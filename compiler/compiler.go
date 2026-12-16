@@ -20,6 +20,7 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
+	"github.com/cilium/ebpf/btf"
 	"golang.org/x/tools/go/packages"
 	"golang.org/x/tools/go/ssa"
 	"golang.org/x/tools/go/ssa/ssautil"
@@ -41,6 +42,7 @@ type Map struct {
 	Value      types.Type   // element type (pointer removed for map[K]*V)
 	ValuePtr   bool         // declared as map[K]*V
 	PerCPU     bool         // //bpf:percpu: one value per CPU
+	Object     string       // the kernel struct a per-object map is keyed by, or ""
 	Flags      uint32       // map creation flags
 	KeySize    uint32
 	ValueSize  uint32
@@ -146,6 +148,14 @@ func (r *Result) CollectionSpec() (*ebpf.CollectionSpec, error) {
 		}
 		if m.Type == ebpf.RingBuf {
 			ms.ValueSize = 0 // records are sized per send
+		}
+		if m.Object != "" {
+			// The kernel wants the types of a per-object map. Its key
+			// is the file descriptor that userland names the object by.
+			ms.Key = &btf.Int{Name: "int32", Size: 4, Encoding: btf.Signed}
+			if ms.Value, _ = btfOf(r.pkg.TypesSizes, m.Value); ms.Value == nil {
+				return nil, fmt.Errorf("map %s: the value type %s cannot be described to the kernel", m.Name, m.Value)
+			}
 		}
 		spec.Maps[m.Name] = ms
 	}
@@ -264,6 +274,15 @@ func Compile(dir string) (*Result, error) {
 	}
 	var entries []entry
 
+	// The types first: a map declaration can refer to a //bpf:kernel struct
+	// that is declared after it.
+	for _, file := range pkg.Syntax {
+		for _, decl := range file.Decls {
+			if d, ok := decl.(*ast.GenDecl); ok && d.Tok == token.TYPE {
+				c.collectKernelTypes(d)
+			}
+		}
+	}
 	for _, file := range pkg.Syntax {
 		for _, cg := range file.Comments {
 			for _, cm := range cg.List {
@@ -275,11 +294,8 @@ func Compile(dir string) (*Result, error) {
 		for _, decl := range file.Decls {
 			switch d := decl.(type) {
 			case *ast.GenDecl:
-				switch d.Tok {
-				case token.VAR:
+				if d.Tok == token.VAR {
 					c.collectVars(d, res)
-				case token.TYPE:
-					c.collectKernelTypes(d)
 				}
 			case *ast.FuncDecl:
 				dirs := directives(d.Doc)
@@ -493,7 +509,9 @@ func (c *compiler) collectVars(d *ast.GenDecl, res *Result) {
 				if p, ok := t.Elem().Underlying().(*types.Pointer); ok {
 					m.Value, m.ValuePtr = p.Elem(), true
 				}
-				if !c.plain(m.Key) {
+				if p, ok := t.Key().Underlying().(*types.Pointer); ok {
+					c.storageMap(m, p.Elem(), len(dirs) > 0)
+				} else if !c.plain(m.Key) {
 					c.errorf(name.Pos(), "map %s: key type %s must be made of integers, bools, arrays and structs only", m.Name, m.Key)
 				}
 				if !c.plain(m.Value) {
@@ -503,6 +521,12 @@ func (c *compiler) collectVars(d *ast.GenDecl, res *Result) {
 				m.ValueSize = uint32(c.sizes.Sizeof(m.Value))
 				if capacity > 0 {
 					m.MaxEntries = uint32(capacity)
+				}
+				if m.Object != "" {
+					// From userland the key is a file descriptor. There
+					// is no limit on the number of entries: a size given
+					// with make is for running as plain Go.
+					m.KeySize, m.MaxEntries = 4, 0
 				}
 				c.maps[obj] = m
 				res.Maps = append(res.Maps, m)
@@ -541,6 +565,36 @@ func (c *compiler) collectVars(d *ast.GenDecl, res *Result) {
 			}
 		}
 	}
+}
+
+// storageTypes are the kernel objects that can carry data of a BPF program,
+// and the map type that does it for each.
+var storageTypes = map[string]ebpf.MapType{
+	"task_struct": ebpf.TaskStorage,
+	"inode":       ebpf.InodeStorage,
+	"sock":        ebpf.SkStorage,
+	"cgroup":      ebpf.CgroupStorage,
+}
+
+// storageMap makes m, a map with pointers to elem as its keys, a per-object
+// map: its values are kept by the kernel with the objects themselves, and
+// go when the object goes.
+func (c *compiler) storageMap(m *Map, elem types.Type, directives bool) {
+	name, ok := c.kernelStruct(elem)
+	if !ok {
+		c.errorf(m.Pos, "map %s: a pointer as key must point to a //bpf:kernel struct of an object that can carry data: task_struct, inode, sock or cgroup", m.Name)
+		return
+	}
+	t, ok := storageTypes[name]
+	if !ok {
+		c.errorf(m.Pos, "map %s: the kernel cannot keep data with a %s, only with a task_struct, an inode, a sock or a cgroup", m.Name, name)
+		return
+	}
+	if directives {
+		c.errorf(m.Pos, "map %s: a map keyed by a kernel object has a kind of its own; remove the //bpf: directive", m.Name)
+	}
+	m.Type, m.Object = t, name
+	m.Flags = 1 // BPF_F_NO_PREALLOC, which the kernel requires here
 }
 
 // makeCap returns n for an initialiser of the form make(T, n), or -1.

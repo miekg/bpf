@@ -31,7 +31,7 @@ func Run(ctx *bpf.XDP) int {
 	f := 1.5 * float64(ev.N)
 	buf := make([]byte, ev.N)
 	local := map[int]int{}
-	return int(f) + len(buf) + len(local) + int(either(ctx, start)) + len(dangling()) + loops(start)
+	return int(f) + len(buf) + len(local) + int(either(ctx, start)) + len(dangling()) + loops(start) + text("x", start) + objects()
 }
 
 func either(ctx *bpf.XDP, n int) byte {
@@ -54,4 +54,43 @@ func loops(n int) int {
 	}
 	recover()
 	return n
+}
+
+//bpf:kernel task_struct
+type ktask struct {
+	Pid int32
+}
+
+//bpf:kernel mm_struct
+type kmm struct {
+	Users int32
+}
+
+var (
+	perTask  = map[*ktask]int{}
+	perMM    = map[*kmm]int{}
+	perEvent = map[*Event]int{}
+)
+
+func objects() int {
+	perTask[bpf.KernelPointer[ktask](0)]++
+	return perMM[nil] + perEvent[nil]
+}
+
+type named struct {
+	name string
+}
+
+func text(s string, n int) int {
+	if s < "m" {
+		n++
+	}
+	b := []byte(s)
+	for _, r := range s {
+		n += int(r)
+	}
+	t := s + "!"
+	var v named
+	v.name = t
+	return n + len(b) + len(v.name) + len(string(rune(n)))
 }

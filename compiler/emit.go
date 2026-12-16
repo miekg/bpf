@@ -85,6 +85,11 @@ var mapTypeNames = map[ebpf.MapType]string{
 	ebpf.StackTrace:  "ebpf.StackTrace",
 	ebpf.LRUCPUHash:  "ebpf.LRUCPUHash",
 	ebpf.RingBuf:     "ebpf.RingBuf",
+
+	ebpf.TaskStorage:   "ebpf.TaskStorage",
+	ebpf.InodeStorage:  "ebpf.InodeStorage",
+	ebpf.SkStorage:     "ebpf.SkStorage",
+	ebpf.CgroupStorage: "ebpf.CgroupStorage",
 }
 
 var progTypeNames = map[ebpf.ProgramType]string{
@@ -143,6 +148,8 @@ func (r *Result) Generate() ([]byte, error) {
 		mf.v = r.userType(m.Value, m.Name, &errs)
 		if m.Type == ebpf.RingBuf {
 			p("\t// %s receives what the kernel sends on %s.\n\t%s <-chan %s\n\n", mf.name, m.Name, mf.name, mf.v)
+		} else if m.Object != "" {
+			p("\t// %s is the kernel-side map %s, which keeps a value with each %s.\n\t%s *rt.Storage[%s]\n\n", mf.name, m.Name, m.Object, mf.name, mf.v)
 		} else {
 			mf.k = r.userType(m.Key, m.Name, &errs)
 			if m.PerCPU {
@@ -192,6 +199,10 @@ func (r *Result) Generate() ([]byte, error) {
 			}
 			if mf.m.Type == ebpf.StackTrace {
 				p("\to.%s = rt.NewStackMap(coll.Maps[%q])\n", mf.name, mf.m.Name)
+				continue
+			}
+			if mf.m.Object != "" {
+				p("\to.%s = rt.NewStorage[%s](coll.Maps[%q])\n", mf.name, mf.v, mf.m.Name)
 				continue
 			}
 			p("\to.%s = rt.%s[%s, %s](coll.Maps[%q])\n", mf.name, ctor, mf.k, mf.v, mf.m.Name)
@@ -277,6 +288,13 @@ func (r *Result) Generate() ([]byte, error) {
 			// These map types take no type information for their keys.
 			p("\t\t\t%q: {Name: %q, Type: %s, KeySize: %d, ValueSize: %d, MaxEntries: %d, Flags: %d},\n",
 				m.Name, m.Name, mapTypeNames[m.Type], m.KeySize, m.ValueSize, m.MaxEntries, m.Flags)
+			continue
+		}
+		if m.Object != "" {
+			// The key is the file descriptor userland names the object by.
+			p("\t\t\t%q: {\n\t\t\t\tName: %q, Type: %s, KeySize: 4, ValueSize: %d, Flags: %d,\n",
+				m.Name, m.Name, mapTypeNames[m.Type], m.ValueSize, m.Flags)
+			p("\t\t\t\tKey: rt.BTFOf[int32](), Value: rt.BTFOf[%s](),\n\t\t\t},\n", mf.v)
 			continue
 		}
 		p("\t\t\t%q: {\n\t\t\t\tName: %q, Type: %s, KeySize: %d, ValueSize: %d, MaxEntries: %d,\n",

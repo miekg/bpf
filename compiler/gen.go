@@ -128,6 +128,7 @@ type fgen struct {
 	defers []*deferSite // the defer statements, in the order they can run
 	retVal loc          // with defers: what the function returns, see runDefers
 	panics bool
+	failTo string    // where a failed bounds check goes instead of panicking
 	pos    token.Pos // position of the instruction being compiled
 	tooBig bool
 
@@ -147,6 +148,7 @@ type fgen struct {
 
 	next       *ssa.BasicBlock     // the block laid out after the current one
 	pktChecked map[ssa.Value]int64 // packet bytes already bounds-checked in this block
+	pktLen     map[*ssa.BasicBlock][]pktLen
 }
 
 // target is a function to compile, for one combination of the kinds of its
@@ -191,6 +193,9 @@ func (g *fgen) errorf(format string, args ...any) {
 
 func (g *fgen) blockLabel(b *ssa.BasicBlock) string { return fmt.Sprintf("%s.b%d", g.name, b.Index) }
 func (g *fgen) panicLabel() string {
+	if g.failTo != "" {
+		return g.failTo
+	}
 	g.panics = true
 	return g.name + ".panic"
 }
@@ -202,6 +207,9 @@ func (g *fgen) kindOf(t types.Type) kind {
 	case *types.Basic:
 		if u.Info()&(types.IsInteger|types.IsBoolean) != 0 || u.Kind() == types.UnsafePointer {
 			return kScalar
+		}
+		if u.Info()&types.IsString != 0 {
+			return kSlice
 		}
 		if u.Kind() == types.UntypedNil {
 			return kScalar
@@ -238,7 +246,7 @@ func why(t types.Type) string {
 		case u.Info()&types.IsFloat != 0, u.Info()&types.IsComplex != 0:
 			return "floating point is not supported in BPF"
 		case u.Info()&types.IsString != 0:
-			return "strings are not supported in BPF; use a fixed-size byte array"
+			return "a string cannot be stored in BPF; use a fixed-size byte array"
 		}
 	case *types.Interface:
 		return "interfaces are not supported in BPF"
@@ -676,7 +684,7 @@ func (g *fgen) ea(a addr, size int64) (asm.Register, int16) {
 				g.emit(asm.LoadMem(asm.R5, asm.R10, l.off, asm.DWord))
 				g.emit(asm.Sub.Reg(asm.R4, asm.R5))
 				g.emit(asm.Add.Imm(asm.R4, int32(a.off+size)))
-				g.emit(asm.LoadMem(asm.R5, asm.R10, l.off+16, asm.DWord))
+				g.third(asm.R5, l)
 				g.emit(asm.JGT.Reg(asm.R4, asm.R5, g.panicLabel()))
 			}
 		} else if g.pktChecked[a.base] >= a.off+size {
@@ -686,7 +694,7 @@ func (g *fgen) ea(a addr, size int64) (asm.Register, int16) {
 		} else {
 			g.pktChecked[a.base] = a.off + size
 			if cut {
-				g.emit(asm.LoadMem(asm.R5, asm.R10, l.off+16, asm.DWord))
+				g.third(asm.R5, l)
 				g.emit(asm.JLT.Imm(asm.R5, int32(a.off+size), g.panicLabel()))
 			}
 		}
@@ -696,7 +704,7 @@ func (g *fgen) ea(a addr, size int64) (asm.Register, int16) {
 		g.emit(asm.JGT.Reg(asm.R4, asm.R5, g.panicLabel()))
 		return asm.R0, off
 	case aMem:
-		if _, isNil := a.base.(*ssa.Const); isNil {
+		if nilSlice(a.base) {
 			g.emit(asm.Ja.Label(g.panicLabel())) // indexing a nil slice
 			return asm.R10, -8
 		}
@@ -1083,7 +1091,7 @@ func (g *fgen) copyTo(dst loc, src ssa.Value) {
 		}
 		g.emit(asm.StoreMem(asm.R10, dst.off, g.use(src, asm.R1), asm.DWord))
 	case kSlice:
-		if _, ok := src.(*ssa.Const); ok { // nil slice
+		if nilSlice(src) {
 			g.zero(dst)
 			return
 		}
@@ -1196,6 +1204,7 @@ func (g *fgen) run() {
 	for _, s := range g.defers {
 		g.emit(storeImm(s.flag.off, 0))
 	}
+	g.stringConsts()
 
 	for i, b := range f.Blocks {
 		if b == f.Recover {
@@ -1209,6 +1218,7 @@ func (g *fgen) run() {
 		}
 		g.pktChecked = map[ssa.Value]int64{}
 		g.e.label(g.blockLabel(b))
+		g.pktLong(b)
 		for _, ins := range b.Instrs {
 			if p, ok := ins.(*ssa.Phi); ok {
 				if tmp, ok := g.phiTmp[p]; ok {
@@ -1272,11 +1282,10 @@ func (c *compiler) mayPanic(fn *ssa.Function) bool {
 
 			case *ssa.IndexAddr:
 				_, isConst := ins.Index.(*ssa.Const)
-				_, isSlice := ins.X.Type().Underlying().(*types.Slice)
-				p = p || isSlice || !isConst
+				p = p || isSlice(ins.X.Type()) || !isConst
 			case *ssa.Index:
 				_, isConst := ins.Index.(*ssa.Const)
-				p = p || !isConst
+				p = p || !isConst || isString(ins.X.Type())
 			case *ssa.BinOp:
 				_, isConst := ins.Y.(*ssa.Const)
 				p = p || (ins.Op == token.QUO || ins.Op == token.REM) && !isConst
@@ -1354,7 +1363,7 @@ func (g *fgen) returnViaPtr(v *ssa.Return) {
 			g.copyMem(asm.R2, off, base, boff, g.memSize(t), g.alignOf(t))
 		case kSlice:
 			g.emit(asm.LoadMem(asm.R2, asm.R10, g.retPtr.off, asm.DWord))
-			if _, isNil := res.(*ssa.Const); isNil {
+			if nilSlice(res) {
 				for w := range int16(sliceWords) {
 					g.emit(asm.Instruction{OpCode: asm.StoreImmOp(asm.DWord), Dst: asm.R2, Offset: off + 8*w})
 				}
@@ -1413,6 +1422,7 @@ func (g *fgen) funcInfo() rt.Func {
 func (g *fgen) prepare() {
 	g.findPrintfs()
 	g.findDefers()
+	g.longEnough()
 	for _, b := range g.f.Blocks {
 		// Phis that read other phis of the same block must be assigned in
 		// parallel, through temporaries.
@@ -1748,6 +1758,18 @@ func (g *fgen) instr(ins ssa.Instruction) {
 		if _, ok := ptrCast(v); ok {
 			return // computed where used
 		}
+		if from, to := v.X.Type(), v.Type(); isSlice(from) || isSlice(to) {
+			switch {
+			case isString(to) && isSlice(from) && g.memSize(elemOf(from)) == 1:
+				// string(b) is b: the bytes are not copied.
+				g.assign(v, v.X)
+			case isString(from):
+				g.errorf("a string cannot be converted to a slice in BPF: copy it into an array")
+			default:
+				g.errorf("only a slice of bytes can be converted to a string in BPF")
+			}
+			return
+		}
 		if g.kindOf(v.X.Type()) != kScalar {
 			g.errorf("%s", why(v.X.Type()))
 			return
@@ -1769,6 +1791,22 @@ func (g *fgen) instr(ins ssa.Instruction) {
 		base, off := g.mem(v.X)
 		g.load(v, base, off+int16(g.fieldOffset(st, v.Field)))
 	case *ssa.Index:
+		if isString(v.X.Type()) {
+			a := g.sliceAddr(v.X)
+			if c, ok := v.Index.(*ssa.Const); ok {
+				a.elemN, a.off = g.constVal(c), g.constVal(c)
+			} else if a.kind == aMem {
+				a.elem = v.Index
+			} else {
+				a.idx = []index{{v.Index, 1, -1}}
+			}
+			if a.kind == aMem {
+				a.off = 0
+			}
+			base, off := g.ea(a, 1)
+			g.load(v, base, off)
+			return
+		}
 		arr, ok := v.X.Type().Underlying().(*types.Array)
 		if !ok {
 			g.errorf("%s", why(v.X.Type()))
@@ -1844,8 +1882,13 @@ func (g *fgen) instr(ins ssa.Instruction) {
 		g.errorf("maps and channels must be package-level variables in BPF")
 	case *ssa.MakeSlice:
 		g.errorf("make needs a constant length for a slice in BPF, or use a fixed-size array")
-	case *ssa.Range, *ssa.Next:
-		g.errorf("ranging over a map or string is not supported in BPF; iterate from userland")
+	case *ssa.Range:
+		if isString(v.X.Type()) {
+			g.errorf("ranging over a string is not supported in BPF, as that decodes UTF-8; index its bytes")
+		} else {
+			g.errorf("ranging over a map is not supported in BPF; iterate from userland")
+		}
+	case *ssa.Next:
 	case *ssa.TypeAssert, *ssa.ChangeInterface:
 		g.errorf("interfaces are not supported in BPF")
 	default:
@@ -1968,7 +2011,15 @@ func (g *fgen) binop(v *ssa.BinOp) {
 		return
 	}
 	t := v.X.Type()
-	if k := g.kindOf(t); k != kScalar && !(k == kAgg && isCompare(v.Op)) {
+	if isString(t) && v.Op != token.EQL && v.Op != token.NEQ {
+		if v.Op == token.ADD {
+			g.errorf("strings cannot be joined in BPF: there is nowhere to put the result")
+		} else {
+			g.errorf("strings can only be compared with == and != in BPF")
+		}
+		return
+	}
+	if k := g.kindOf(t); k != kScalar && !((k == kAgg || k == kSlice) && isCompare(v.Op)) {
 		g.errorf("%s", why(t))
 		return
 	}
@@ -2121,6 +2172,18 @@ func (g *fgen) compare(v *ssa.BinOp, target string, before func(), invert bool) 
 		g.compareMem(v, tok == token.EQL, target, before)
 		return
 	}
+	if isString(t) && (tok == token.EQL || tok == token.NEQ) {
+		g.bytesEqual(v.X, v.Y, eqAll)
+		if before != nil {
+			before()
+		}
+		if tok == token.EQL {
+			g.emit(asm.JNE.Imm(asm.R0, 0, target))
+		} else {
+			g.emit(asm.JEq.Imm(asm.R0, 0, target))
+		}
+		return
+	}
 	if g.kindOf(t) == kSlice && (tok == token.EQL || tok == token.NEQ) {
 		// A slice can only be compared with nil: is its pointer zero?
 		s := v.X
@@ -2136,6 +2199,10 @@ func (g *fgen) compare(v *ssa.BinOp, target string, before func(), invert bool) 
 			before()
 		}
 		g.emit(op.Imm(asm.R1, 0, target))
+		return
+	}
+	if isString(t) {
+		g.errorf("strings can only be compared with == and != in BPF")
 		return
 	}
 	if g.kindOf(t) != kScalar {
@@ -2332,9 +2399,13 @@ func (g *fgen) lookup(v *ssa.Lookup) {
 	if m == nil {
 		return
 	}
-	g.ptrTo(v.Index, asm.R2)
-	g.mapPtr(m, asm.R1)
-	g.emit(asm.FnMapLookupElem.Call())
+	if m.Object != "" {
+		g.storageGet(m, v.Index, nil)
+	} else {
+		g.ptrTo(v.Index, asm.R2)
+		g.mapPtr(m, asm.R1)
+		g.emit(asm.FnMapLookupElem.Call())
+	}
 
 	if m.ValuePtr {
 		// map[K]*V: the lookup result is the pointer, nil when missing.
@@ -2397,6 +2468,10 @@ func (g *fgen) lookup(v *ssa.Lookup) {
 func (g *fgen) mapUpdate(v *ssa.MapUpdate) {
 	m := g.mapOf(v.Map)
 	if m == nil {
+		return
+	}
+	if m.Object != "" {
+		g.storageGet(m, v.Key, v.Value)
 		return
 	}
 	g.ptrTo(v.Key, asm.R2)
