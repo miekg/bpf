@@ -28,7 +28,7 @@ func (g *fgen) objectKey(m *Map, key ssa.Value) bool {
 	if g.typed(key) {
 		return true
 	}
-	g.errorf("map %s: the key must be a %s the kernel handed to the program: bpf.Arg or bpf.CurrentTask in a fentry, fexit or tp_btf program, a pointer field of one of those, or the result of a kernel function", m.Name, m.Object)
+	g.errorf("map %s: the key must be a %s the kernel handed to the program: bpf.Arg or bpf.CurrentTask in a fentry, fexit, tp_btf or lsm program, a pointer field of one of those, or the result of a kernel function", m.Name, m.Object)
 	return false
 }
 

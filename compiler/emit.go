@@ -97,6 +97,7 @@ var progTypeNames = map[ebpf.ProgramType]string{
 	ebpf.TracePoint:     "ebpf.TracePoint",
 	ebpf.RawTracepoint:  "ebpf.RawTracepoint",
 	ebpf.Tracing:        "ebpf.Tracing",
+	ebpf.LSM:            "ebpf.LSM",
 	ebpf.SchedCLS:       "ebpf.SchedCLS",
 	ebpf.CGroupSKB:      "ebpf.CGroupSKB",
 	ebpf.CGroupSockAddr: "ebpf.CGroupSockAddr",
@@ -234,6 +235,9 @@ func (r *Result) Generate() ([]byte, error) {
 			}[pr.Kind]
 			p("// Attach%s attaches %s to %s %s.\n", f, pr.Name, what, pr.Attach)
 			p("func (o *Objects) Attach%s() (link.Link, error) {\n\treturn link.AttachTracing(link.TracingOptions{Program: o.%s})\n}\n\n", f, f)
+		case "lsm":
+			p("// Attach%s attaches %s to the security hook %s. From then on its result decides\n// whether the operation is allowed.\n", f, pr.Name, pr.Attach)
+			p("func (o *Objects) Attach%s() (link.Link, error) {\n\treturn link.AttachLSM(link.LSMOptions{Program: o.%s})\n}\n\n", f, f)
 		case "raw_tracepoint":
 			p("// Attach%s attaches %s to the raw tracepoint %s.\n", f, pr.Name, pr.Attach)
 			p("func (o *Objects) Attach%s() (link.Link, error) {\n\treturn link.AttachRawTracepoint(link.RawTracepointOptions{Name: %q, Program: o.%s})\n}\n\n", f, pr.Attach, f)
@@ -324,7 +328,7 @@ func (r *Result) Generate() ([]byte, error) {
 		if pr.AttachType != 0 {
 			attach = fmt.Sprintf("AttachType: ebpf.Attach%s, ", pr.AttachType)
 		}
-		if pr.Type == ebpf.Tracing {
+		if pr.Type == ebpf.Tracing || pr.Type == ebpf.LSM {
 			attach += fmt.Sprintf("AttachTo: %q, ", pr.Attach)
 		}
 		p("\t\t\t%q: {Name: %q, Type: %s, %sLicense: %q, Instructions: %s},\n",

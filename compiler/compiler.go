@@ -70,7 +70,7 @@ var sockAddrHooks = map[string]ebpf.AttachType{
 // attachTo is the kernel function or tracepoint a BTF-typed program is
 // checked against when it is loaded.
 func (p *Program) attachTo() string {
-	if p.Type == ebpf.Tracing {
+	if p.Type == ebpf.Tracing || p.Type == ebpf.LSM {
 		return p.Attach
 	}
 	return ""
@@ -98,7 +98,7 @@ type Program struct {
 	Type   ebpf.ProgramType
 
 	// AttachType is the kernel attach type, for the program types that
-	// have one. fentry, fexit and tp_btf programs are also type-checked
+	// have one. fentry, fexit, tp_btf and lsm programs are also type-checked
 	// against the function or tracepoint in Attach when they are loaded.
 	AttachType ebpf.AttachType
 	Insns      asm.Instructions
@@ -190,17 +190,18 @@ type compiler struct {
 	errs  []error
 	seen  map[string]bool
 
-	btfProg   bool                       // the program being compiled is fentry, fexit or tp_btf
-	kfuncs    map[*ssa.Function]string   // //bpf:kfunc functions and their kernel names
-	panicky   map[*ssa.Function]bool     // see mayPanic
-	sliceMemo map[sliceKey]*sliceInfo    // see slices
-	strings   map[string]int64           // format strings placed in the data map
-	sources   map[string][]string        // source files, by line
-	kernel    map[*types.TypeName]string // //bpf:kernel structs
-	inits     map[*types.Var]ast.Expr    // initialisers of package-level variables
-	globals   map[*types.Var]*Global
-	globalsL  []*Global
-	data      []byte
+	btfProg     bool                       // the program being compiled is fentry, fexit, tp_btf or lsm
+	panicResult int64                      // what its entry function returns on a panic
+	kfuncs      map[*ssa.Function]string   // //bpf:kfunc functions and their kernel names
+	panicky     map[*ssa.Function]bool     // see mayPanic
+	sliceMemo   map[sliceKey]*sliceInfo    // see slices
+	strings     map[string]int64           // format strings placed in the data map
+	sources     map[string][]string        // source files, by line
+	kernel      map[*types.TypeName]string // //bpf:kernel structs
+	inits       map[*types.Var]ast.Expr    // initialisers of package-level variables
+	globals     map[*types.Var]*Global
+	globalsL    []*Global
+	data        []byte
 }
 
 func (c *compiler) errorf(pos token.Pos, format string, args ...any) {
@@ -352,6 +353,15 @@ func Compile(dir string) (*Result, error) {
 			if e.attach == "" {
 				c.errorf(e.decl.Pos(), "//bpf:%s needs the name of a kernel function or tracepoint, for example //bpf:fentry do_sys_openat2", e.kind)
 			}
+		case "lsm":
+			// A hook of the kernel's security framework. The program's
+			// result is the hook's: 0 to allow, a negative errno to deny.
+			p.Type = ebpf.LSM
+			p.AttachType = ebpf.AttachLSMMac
+			p.Attach = strings.TrimPrefix(p.Attach, "bpf_lsm_")
+			if e.attach == "" {
+				c.errorf(e.decl.Pos(), "//bpf:lsm needs the name of a security hook, for example //bpf:lsm file_open")
+			}
 		case "uprobe", "uretprobe":
 			// //bpf:uprobe [path:]symbol
 			p.Type = ebpf.Kprobe
@@ -388,7 +398,7 @@ func Compile(dir string) (*Result, error) {
 			}
 			p.AttachType = at
 		default:
-			c.errorf(e.decl.Pos(), "unknown directive //bpf:%s (want xdp, tc, cgroup_skb, cgroup_sock_addr, tracepoint, raw_tracepoint, tp_btf, kprobe, kretprobe, uprobe, uretprobe, fentry, fexit or perf_event)", e.kind)
+			c.errorf(e.decl.Pos(), "unknown directive //bpf:%s (want xdp, tc, cgroup_skb, cgroup_sock_addr, tracepoint, raw_tracepoint, tp_btf, kprobe, kretprobe, uprobe, uretprobe, fentry, fexit, lsm or perf_event)", e.kind)
 			continue
 		}
 		if e.decl.Recv != nil {
@@ -820,7 +830,13 @@ func (c *compiler) initValue(name string, e ast.Expr, t types.Type, dst []byte) 
 // compileProgram compiles entry and every function it calls into one
 // instruction stream.
 func (c *compiler) compileProgram(entry *ssa.Function, p *Program) {
-	c.btfProg = p.Type == ebpf.Tracing
+	c.btfProg = p.Type == ebpf.Tracing || p.Type == ebpf.LSM
+	// What the program returns where Go would panic. A security hook that
+	// cannot finish its check must not let the operation through.
+	c.panicResult = 0
+	if p.Type == ebpf.LSM {
+		c.panicResult = -1 // -EPERM
+	}
 	e := &emitter{alias: map[string]string{}}
 	// A function is compiled once for every combination of slice kinds it
 	// is called with; see slices.go.

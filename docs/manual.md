@@ -156,6 +156,7 @@ context, and returns an integer.
 | `//bpf:tp_btf name`                               | `*bpf.Tracing`                                              | `AttachX()`                  |
 | `//bpf:kprobe func`, `//bpf:kretprobe func`       | `*bpf.Regs`                                                 | `AttachX()`                  |
 | `//bpf:fentry func`, `//bpf:fexit func`           | `*bpf.Tracing`                                              | `AttachX()`                  |
+| `//bpf:lsm hook`                                  | `*bpf.LSM`                                                  | `AttachX()`                  |
 | `//bpf:uprobe [path:]symbol`, `//bpf:uretprobe …` | `*bpf.Regs`                                                 | `AttachX(path string)`       |
 | `//bpf:perf_event`                                | `*bpf.PerfEvent`                                            | `AttachX(hz int)`            |
 
@@ -224,6 +225,64 @@ when attaching, or in the directive as `/path/to/binary:symbol`, which `AttachX(
 `//bpf:fentry func` and `//bpf:fexit func` attach to a kernel function with less overhead than a kprobe, and
 with typed arguments: see [Direct loads](#direct-loads). An fexit program finds the function's result after
 its arguments, in `ctx.Args[n]`.
+
+### LSM
+
+`//bpf:lsm hook` attaches to a hook of the kernel's security framework, the places where SELinux and AppArmor
+are asked whether an operation may go ahead. The program is asked too, and **its result is the answer**: 0
+allows the operation, a negative errno refuses it with that error.
+
+```go
+//bpf:kernel file
+type file struct {
+	Inode *inode `bpf:"f_inode"`
+}
+
+//bpf:kernel inode
+type inode struct {
+	Ino uint64 `bpf:"i_ino"`
+}
+
+var sealed uint64 // an inode number that may not be opened; set by userland
+
+// int file_open(struct file *file)
+//
+//bpf:lsm file_open
+func open(ctx *bpf.LSM) int {
+	if bpf.Arg[file](ctx, 0).Inode.Ino == sealed {
+		return bpf.EACCES
+	}
+	return 0
+}
+```
+
+- The hooks and their arguments are in the kernel's `include/linux/lsm_hook_defs.h`: `LSM_HOOK(int, 0,
+  file_open, struct file *file)` is the hook `file_open` with one argument. Arguments are read as in fentry
+  programs: `bpf.Arg[T](ctx, i)` for pointers to kernel structs, `ctx.Args[i]` for integers. Kernel struct
+  fields are direct loads.
+- `bpf.EPERM` and `bpf.EACCES` are the usual refusals. Any errno works, as a negative number: recent kernels
+  want a result between -4095 and 0, and reject a program whose result the verifier cannot bound. A few hooks return
+  something other than an error (a boolean, or nothing at all); the verifier tells.
+- **A panic refuses the operation**, with `EPERM`: a check that could not be finished does not let the
+  operation through. In other program types a panic returns 0. Mind what that means for a hook such as
+  `file_open` that every process on the machine goes through: test with the program limited to one process,
+  as below.
+- A program cannot allow what another security module refuses. It can only refuse more.
+- Maps keyed by an inode work here; see [Maps keyed by a kernel object](#maps-keyed-by-a-kernel-object).
+- The kernel must be built with `CONFIG_BPF_LSM` and have `bpf` in its list of security modules: check
+  `/sys/kernel/security/lsm`, and add `lsm=…,bpf` to the kernel command line if it is missing. Without it the
+  program loads and attaches, and never runs.
+
+An LSM program that refuses too much can lock you out of the machine. While developing, have it look at one
+process only, and detach it (close the link, or end the loader) to undo everything:
+
+```go
+if uint32(bpf.CurrentTask[task]().Tgid) != target {
+	return 0
+}
+```
+
+Sleepable hooks (`lsm.s` in C), which may read user memory that is paged out, are not supported yet.
 
 ### Perf events
 
@@ -371,15 +430,14 @@ func exit(ctx *bpf.Tracing) int {
 
 - Lookups, `m[k] = v`, `m[k]++`, `v, ok := m[k]` and `delete` work as for other maps. The map takes no
   directive, and a size given with `make` is ignored.
-- The key must be a pointer the verifier knows the type of: `bpf.CurrentTask` or `bpf.Arg` in a fentry, fexit
-  or tp_btf program, a pointer field of one of those (`t.Leader`), or the result of a kernel function. A
+- The key must be a pointer the verifier knows the type of: `bpf.CurrentTask` or `bpf.Arg` in a fentry, fexit,
+  tp_btf or lsm program, a pointer field of one of those (`t.Leader`), or the result of a kernel function. A
   pointer made with `bpf.KernelPointer` is a compile error.
 - To the kernel every thread is a task. For data per process, key by the thread that started it:
   `group_leader`.
 - Which programs may use which kind is up to the kernel; the verifier says `unknown func` or
   `program of this type cannot use helper` otherwise. Tasks and cgroups work in tracing programs. Sockets
-  work in fentry and fexit programs on functions that take a `struct sock *`. Inodes are for LSM programs,
-  which `go2bpf` does not compile yet.
+  work in fentry and fexit programs on functions that take a `struct sock *`. Inodes are for LSM programs.
 
 Userland gets an `*rt.Storage[V]`. It has no pointers into the kernel, so it names an object by a file
 descriptor that refers to it:
@@ -837,7 +895,8 @@ the kernel a few things behave differently.
 
 - **Panics.** Where Go would panic (an index out of range, a division by zero, reading past the end of the
   packet, an explicit `panic`), the program stops and returns 0, wherever in the call chain that happens. For
-  XDP, 0 is `XDPAborted`. Nothing is printed.
+  XDP, 0 is `XDPAborted`. An lsm program returns `-EPERM` instead, which refuses the operation. Nothing is
+  printed.
 - **Channel sends never block.** When the ring buffer is full the element is dropped. Use `select` with
   `default` to notice.
 - **Map updates can fail silently**, for example when the map is full.
@@ -948,7 +1007,8 @@ gopls, `go vet` and other tools work on the kernel side when given `-tags bpf`.
 ### Directives
 
 On a function, as listed in section 2: `xdp`, `tc`, `cgroup_skb`, `cgroup_sock_addr`, `tracepoint`,
-`raw_tracepoint`, `tp_btf`, `kprobe`, `kretprobe`, `fentry`, `fexit`, `uprobe`, `uretprobe`, `perf_event`.
+`raw_tracepoint`, `tp_btf`, `kprobe`, `kretprobe`, `fentry`, `fexit`, `lsm`, `uprobe`, `uretprobe`,
+`perf_event`.
 
 On a package-level map: `lru`, `percpu`, `array`, `lpm`.
 
@@ -971,7 +1031,8 @@ Anywhere in the package: `license X`.
 | `GetCurrentCgroupID()`, `GetCurrentAncestorCgroupID(level)`      | cgroup v2 ids                                              |
 | `GetSmpProcessorID()`, `GetNumaNodeID()`                         | where the program runs                                     |
 | `CurrentTask[T]()`                                               | the current `task_struct` as a `//bpf:kernel` struct       |
-| `Arg[T](ctx, i)`                                                 | a typed pointer argument (fentry, fexit, tp_btf)           |
+| `Arg[T](ctx, i)`                                                 | a typed pointer argument (fentry, fexit, tp_btf, lsm)      |
+| `EPERM`, `EACCES`                                                | what an lsm program returns to refuse                      |
 | `KernelPointer[T](addr)`                                         | an address as a pointer to a `//bpf:kernel` struct         |
 | `ProbeReadKernel(&dst, addr)`, `ProbeReadUser(&dst, addr)`       | copies memory into `dst`                                   |
 | `ProbeReadKernelStr(&dst, addr)`, `ProbeReadUserStr(&dst, addr)` | copies a NUL-terminated string                             |
@@ -993,6 +1054,7 @@ helpers (pid, comm, task, probe reads, stacks) are for tracing programs; `Redire
 | `SyscallEnter`             | `ID`, `Args`                                                                                    |
 | `SyscallExit`              | `ID`, `Ret`                                                                                     |
 | `RawTracepoint`, `Tracing` | `Args`                                                                                          |
+| `LSM`                      | the same type as `Tracing`: `Args`                                                              |
 | `Regs`                     | the registers of the architecture                                                               |
 | `PerfEvent`                | `Regs`, `SamplePeriod`, `Addr`                                                                  |
 
@@ -1023,6 +1085,7 @@ The compiler targets recent kernels. Features and the first Linux release that h
 | kernel struct access, fentry, fexit, tp_btf                    | 5.5, with BTF |
 | `atomic.Swap`, `CompareAndSwap`, and `Add` used for its result | 5.12          |
 | tcx attach (`//bpf:tc`)                                        | 6.6           |
+| `//bpf:lsm`                                                    | 5.7, with `CONFIG_BPF_LSM` and `bpf` in `lsm=` |
 | maps keyed by a kernel object                                  | 5.11 for tasks, 6.2 for cgroups; see section 3 |
 | kernel functions (`//bpf:kfunc`)                               | 5.13; most of them are newer, the number iterator is 6.4 |
 

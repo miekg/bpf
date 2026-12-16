@@ -1243,10 +1243,11 @@ func (g *fgen) run() {
 		g.runDefers() // before the panic exit: a deferred call can panic too
 	}
 	if g.panics {
-		// Where Go would panic, the program ends with result 0. A called
+		// Where Go would panic, the program ends with result 0, or with
+		// -EPERM if it is a security hook. A called
 		// function reports the panic to its caller with a non-zero R0, and
 		// the caller passes it on. Deferred calls run first, as in Go.
-		status := int64(0)
+		status := g.c.panicResult
 		if !g.entry {
 			if !g.c.mayPanic(g.f) {
 				g.c.errorf(g.f.Pos(), "internal error: %s can panic but was not expected to", g.name)

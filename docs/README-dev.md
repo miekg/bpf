@@ -122,6 +122,7 @@ test`. `examples/xdpcount/probe_test.go` unit-tests an XDP program with no kerne
 | a run-time panic (index out of range, division by zero)                                                            | the program returns 0, which is `XDP_ABORTED` for XDP                                       |
 | `//bpf:xdp`, `//bpf:tracepoint group/name`, `//bpf:raw_tracepoint name`, `//bpf:kprobe sym`, `//bpf:kretprobe sym` | program type and attach point                                                               |
 | `//bpf:fentry func`, `//bpf:fexit func`, `//bpf:tp_btf name`                                                       | BTF-typed tracing programs: arguments are typed, kernel struct fields are plain loads       |
+| `//bpf:lsm hook` | a security hook: the program returns 0 to allow the operation or a negative errno (`bpf.EPERM`) to refuse it; a panic refuses |
 
 Integer semantics follow Go, not C: fixed-width wraparound, signed and unsigned comparisons, shifts by 64 or
 more, division by zero.
@@ -278,7 +279,7 @@ between the instructions, and the function names show up in `bpftool prog` and i
 ## Limits
 
 Not supported yet: strings that are built or stored (comparing, slicing and searching them works), floating point, `append`, interfaces, closures, goroutines,
-`recover`, ranging over maps, and most of the standard library. Tail calls and LSM programs are not implemented. Kernel struct access cannot read bitfields or kernel module types, and there
+`recover`, ranging over maps, and most of the standard library. Tail calls and sleepable programs are not implemented. Kernel struct access cannot read bitfields or kernel module types, and there
 is no check for a field's existence other than failing the load.
 
 A function with many live values can exceed BPF's 512-byte stack; the compiler reports that. Targets are

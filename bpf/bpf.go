@@ -176,6 +176,17 @@ type Tracing struct {
 	Args [12]uint64
 }
 
+// LSM is the context of a //bpf:lsm program: the arguments of the security
+// hook, read like those of a traced function.
+type LSM = Tracing
+
+// What a //bpf:lsm program returns to refuse the operation; 0 allows it. Any
+// other negative errno value will do as well.
+const (
+	EPERM  = -1  // operation not permitted
+	EACCES = -13 // permission denied
+)
+
 // Arg returns argument i of the traced function or tracepoint as a pointer
 // to the kernel struct T, which must be marked //bpf:kernel:
 //

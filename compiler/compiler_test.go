@@ -1466,3 +1466,95 @@ func TestStorage(t *testing.T) {
 		t.Errorf("groups: %d, %v for %s", n, ok, f.Name())
 	}
 }
+
+// TestLSM attaches a program to the file_open security hook and has it
+// refuse to open a file, by its result and by panicking.
+func TestLSM(t *testing.T) {
+	if _, err := os.Stat("/sys/kernel/btf/vmlinux"); err != nil {
+		t.Skip("the kernel does not expose its type information")
+	}
+	r, err := Compile("../internal/tests/lsm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := r.Progs[0]
+	if p.Type != ebpf.LSM || p.AttachType != ebpf.AttachLSMMac || p.attachTo() != "file_open" {
+		t.Errorf("program %s: type %v, attach type %v, to %q", p.Name, p.Type, p.AttachType, p.attachTo())
+	}
+	if m := r.Maps[0]; m.Type != ebpf.InodeStorage {
+		t.Errorf("map %s has type %v", m.Name, m.Type)
+	}
+	// On a panic the hook says no: the last exit returns -EPERM.
+	if n := len(p.Insns); n < 2 || p.Insns[n-2].Constant != -1 {
+		t.Errorf("the panic exit is %v, want R0 = -1", p.Insns[max(0, n-2):])
+	}
+	spec, err := r.CollectionSpec()
+	if err != nil {
+		t.Fatal(err)
+	}
+	coll, err := ebpf.NewCollection(spec)
+	if ve, ok := asType[*ebpf.VerifierError](err); ok {
+		t.Fatalf("verifier rejected the program:\n%+v", ve)
+	}
+	if err != nil {
+		t.Skip("this kernel does not load lsm programs:", err)
+	}
+	defer coll.Close()
+
+	v := newVars(t, r, coll)
+	set := func(name string, x uint64) { rt.NewVar[uint64](v.data, v.offset[name]).Store(x) }
+	rt.NewVar[uint32](v.data, v.offset["Target"]).Store(uint32(os.Getpid()))
+	l, err := link.AttachLSM(link.LSMOptions{Program: coll.Programs["Open"]})
+	if err != nil {
+		t.Skip("this kernel cannot attach lsm programs (is bpf in the lsm= list?):", err)
+	}
+	defer l.Close()
+
+	name := filepath.Join(t.TempDir(), "f")
+	if err := os.WriteFile(name, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var st syscall.Stat_t
+	if err := syscall.Stat(name, &st); err != nil {
+		t.Fatal(err)
+	}
+	open := func() error {
+		fd, err := syscall.Open(name, syscall.O_RDONLY, 0)
+		if err == nil {
+			syscall.Close(fd)
+		}
+		return err
+	}
+
+	if err := open(); err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if get[uint64](v, "Opens") == 0 {
+		t.Fatal("the program never ran; is bpf in the kernel's lsm= list?")
+	}
+	same(t, "inode", get[uint64](v, "Ino"), st.Ino)
+
+	set("Deny", st.Ino)
+	if err := open(); err != syscall.EACCES {
+		t.Errorf("open of the denied inode: %v, want EACCES", err)
+	}
+	same(t, "Denied", get[uint64](v, "Denied"), 1)
+	set("Deny", 0)
+
+	// The count is kept with the inode: two opens so far that got that
+	// far, and this is the third.
+	set("Limit", 2)
+	if err := open(); err != syscall.EPERM {
+		t.Errorf("third open with a limit of 2: %v, want EPERM", err)
+	}
+	set("Limit", 0)
+
+	rt.NewVar[uint32](v.data, v.offset["Slot"]).Store(9)
+	if err := open(); err != syscall.EPERM {
+		t.Errorf("open while the program panics: %v, want EPERM", err)
+	}
+	rt.NewVar[uint32](v.data, v.offset["Slot"]).Store(0)
+	if err := open(); err != nil {
+		t.Errorf("open afterwards: %v", err)
+	}
+}

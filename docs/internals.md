@@ -346,7 +346,8 @@ resolves the references to offsets.
 A Go panic (index out of range, division by zero, explicit `panic`) cannot unwind anything in BPF. Instead:
 
 - Each function that can panic has one `name.panic` label at its end.
-- In the entry function it returns 0 from the program.
+- In the entry function it returns 0 from the program, or -1 (`-EPERM`) if the program is a security hook
+  (`compiler.panicResult`): there 0 would mean "allowed".
 - In a called function it returns 1 in R0. The caller checks R0 after the call and jumps to its own panic
   label, so the panic propagates up.
 

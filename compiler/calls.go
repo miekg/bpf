@@ -116,7 +116,7 @@ func tracingArg(g *fgen, v *ssa.Call, args []ssa.Value) {
 		return
 	}
 	if !g.c.btfProg {
-		g.errorf("bpf.Arg needs a //bpf:fentry, //bpf:fexit or //bpf:tp_btf program")
+		g.errorf("bpf.Arg needs a //bpf:fentry, //bpf:fexit, //bpf:tp_btf or //bpf:lsm program")
 		return
 	}
 	i, ok := args[1].(*ssa.Const)
