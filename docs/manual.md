@@ -929,7 +929,9 @@ probe.go:31:9: a string cannot be stored in BPF; use a fixed-size byte array
 
 ### When the verifier rejects the program
 
-`Load` returns the verifier's error. Print it with `%+v` to get the whole log, which quotes your Go source
+`Load` returns the verifier's error. Print it with `%+v` to get the last 60 lines of the log, which is where
+the reason is (for all of it, `errors.As` the error to an `*ebpf.VerifierError` and print its `Log`). The log
+quotes your Go source
 next to the instructions:
 
 ```

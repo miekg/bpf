@@ -1,7 +1,10 @@
 package rt
 
 import (
+	"errors"
+	"fmt"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/cilium/ebpf"
@@ -114,5 +117,33 @@ func TestKfuncRelocation(t *testing.T) {
 	err := Relocate(insns, []Relo{{Insn: 0, Kfunc: "bpf_no_such_function"}})
 	if err == nil || !strings.Contains(err.Error(), "no function bpf_no_such_function") {
 		t.Errorf("a missing kernel function: %v", err)
+	}
+}
+
+func TestLoadError(t *testing.T) {
+	plain := errors.New("no such file")
+	if LoadError(plain) != plain || LoadError(nil) != nil {
+		t.Error("an error without a verifier log was changed")
+	}
+	ve := &ebpf.VerifierError{Cause: syscall.EACCES}
+	for i := range 100 {
+		ve.Log = append(ve.Log, fmt.Sprintf("line %d", i))
+	}
+	ve.Log = append(ve.Log, "R1 invalid mem access 'scalar'", "processed 12 insns", "")
+	err := LoadError(fmt.Errorf("program serve: load program: %w", ve))
+	if !errors.Is(err, syscall.EACCES) {
+		t.Error("the cause is lost")
+	}
+	if short := fmt.Sprintf("%v", err); strings.Contains(short, "\n") || !strings.HasPrefix(short, "program serve: load program: ") {
+		t.Errorf("%%v: %q", short)
+	}
+	long := fmt.Sprintf("%+v", err)
+	for _, want := range []string{"program serve: load program: ", "R1 invalid mem access 'scalar'", "\tline 99\n", "42 lines before this left out"} {
+		if !strings.Contains(long, want) {
+			t.Errorf("%%+v lacks %q:\n%s", want, long)
+		}
+	}
+	if strings.Contains(long, "line 41\n") {
+		t.Errorf("%%+v has too much of the log:\n%s", long)
 	}
 }

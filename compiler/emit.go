@@ -181,7 +181,7 @@ func (r *Result) Generate() ([]byte, error) {
 	p("// Load loads the programs and maps into the kernel. Nothing runs until a\n// program is attached.\nfunc Load() (*Objects, error) {\n")
 	p("\t_ = rlimit.RemoveMemlock() // only needed on kernels before 5.11\n")
 	p("\tspec, err := bpfSpec()\n\tif err != nil {\n\t\treturn nil, err\n\t}\n")
-	p("\tcoll, err := ebpf.NewCollection(spec)\n\tif err != nil {\n\t\treturn nil, err\n\t}\n")
+	p("\tcoll, err := ebpf.NewCollection(spec)\n\tif err != nil {\n\t\treturn nil, rt.LoadError(err) // with %%+v: the end of the verifier log\n\t}\n")
 	p("\to := &Objects{coll: coll}\n")
 	if len(vfs) > 0 {
 		p("\tdata, err := coll.Maps[%q].Memory()\n\tif err != nil {\n\t\to.Close()\n\t\treturn nil, err\n\t}\n", DataMap)
