@@ -273,7 +273,7 @@ quotes the Go line it was working on:
 invalid bpf_context access off=12 size=4
 ```
 
-Print a load error with `%+v` to see the whole log. The generated `zbpf.go` carries the same lines as comments
+Print a load error with `%+v` to see the end of the log, where the reason is. The generated `zbpf.go` carries the same lines as comments
 between the instructions, and the function names show up in `bpftool prog` and in stack traces.
 
 ## Limits
