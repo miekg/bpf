@@ -301,6 +301,10 @@ go build ./examples/syscount  && sudo ./syscount
 go build ./examples/systime   && sudo ./systime
 go build ./examples/xdpcount  && sudo ./xdpcount lo
 go build ./examples/mmsgcount && sudo ./mmsgcount
+go build ./examples/tasks     && sudo ./tasks
+go build ./examples/tcplife   && sudo ./tcplife
+go build ./examples/portrange && sudo ./portrange    # then: nc 127.0.0.1 7042
+go build ./examples/xdpblock  && sudo ./xdpblock lo 192.0.2.7
 sudo go test ./compiler ./rt     # loads programs into the running kernel
 ```
 
@@ -329,5 +333,5 @@ constants `BPFPkg` (compiler/compiler.go) and `rtPkg` (compiler/emit.go).
 | `compiler`       | loading (`compiler.go`), code generation (`gen.go`, `calls.go`), register allocation (`regalloc.go`), the userland file (`emit.go`)                                                                                                                                        |
 | `bpf`            | kernel-side API: context types and helpers, as plain Go stubs                                                                                                                                                                                                              |
 | `rt`             | userland runtime: `Map[K, V]`, `Chan[T]`, `Var[T]`, kernel field relocation, BTF from Go types                                                                                                                                                                             |
-| `examples`       | `hello` (the smallest program: a tracepoint and `bpf.Printf`), `execsnoop` (tracepoint, kernel struct, variables), `xdpcount` (XDP), `syscount` (tp_btf, per-CPU map, direct kernel struct loads), `systime` (maps keyed by a task) and `mmsgcount` (syscall exit tracepoints, a histogram in a per-CPU map) |
+| `examples`       | `hello` (the smallest program: a tracepoint and `bpf.Printf`), `execsnoop` (tracepoint, kernel struct, variables), `xdpcount` (XDP), `syscount` (tp_btf, per-CPU map, direct kernel struct loads), `systime` (maps keyed by a task) `mmsgcount` (syscall exit tracepoints, a histogram in a per-CPU map), `tasks` (an iterator program), `tcplife` (sockops, an LRU map, a channel), `portrange` (sk_lookup and a map of sockets) and `xdpblock` (tail calls through an array of programs, a bloom filter) |
 | `internal/tests` | programs used by the compiler tests                                                                                                                                                                                                                                        |

@@ -104,8 +104,11 @@ func bpfSpec() (*ebpf.CollectionSpec, error) {
 				Name: "execs", Type: ebpf.Hash, KeySize: 4, ValueSize: 8, MaxEntries: 4096,
 				Key: rt.BTFOf[uint32](), Value: rt.BTFOf[uint64](),
 			},
-			"events":  {Name: "events", Type: ebpf.RingBuf, MaxEntries: 131072},
-			"pkgdata": rt.DataMapSpec("pkgdata", []byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}),
+			"events": {Name: "events", Type: ebpf.RingBuf, MaxEntries: 131072},
+			"pkgdata": rt.DataMapSpec("pkgdata", []byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+				rt.DataVar{Name: "total", Offset: 0, Type: rt.BTFOf[uint64]()},
+				rt.DataVar{Name: "quiet", Offset: 8, Type: rt.BTFOf[bool]()},
+				rt.DataVar{Name: "lost", Offset: 16, Type: rt.BTFOf[uint64]()}),
 		},
 		Programs: map[string]*ebpf.ProgramSpec{
 			"execve": {Name: "execve", Type: ebpf.TracePoint, License: "GPL", Instructions: execve},
@@ -114,10 +117,10 @@ func bpfSpec() (*ebpf.CollectionSpec, error) {
 }
 
 // execveRelos lists the instructions of execve that add the offset of a kernel
-// struct field.
+// struct field or call a kernel function.
 var execveRelos = []rt.Relo{
-	{Insn: 52, Fields: []rt.FieldRef{{Struct: "task_struct", Member: "real_parent", Size: 8}}},
-	{Insn: 60, Fields: []rt.FieldRef{{Struct: "task_struct", Member: "tgid", Size: 4}}},
+	{Insn: 53, Fields: []rt.FieldRef{{Struct: "task_struct", Member: "real_parent", Size: 8}}},
+	{Insn: 61, Fields: []rt.FieldRef{{Struct: "task_struct", Member: "tgid", Size: 4}}},
 }
 
 // execveFuncs names the functions in execveInsns, by instruction index.
@@ -132,17 +135,17 @@ var execveLines = []rt.Line{
 	{Insn: 1, File: "probe.go", Line: 31, Text: "atomic.AddUint64(&total, 1)"},
 	{Insn: 4, File: "probe.go", Line: 32, Text: "uid := uint32(bpf.GetCurrentUidGid())"},
 	{Insn: 9, File: "probe.go", Line: 33, Text: "execs[uid]++"},
-	{Insn: 26, File: "probe.go", Line: 34, Text: "if quiet {"},
-	{Insn: 29, File: "probe.go", Line: 35, Text: "return 0"},
-	{Insn: 31, File: "probe.go", Line: 38, Text: "var ev Event"},
-	{Insn: 43, File: "probe.go", Line: 39, Text: "ev.Pid = uint32(bpf.GetCurrentPidTgid() >> 32)"},
-	{Insn: 48, File: "probe.go", Line: 40, Text: "ev.PPid = uint32(bpf.CurrentTask[task]().RealParent.Tgid)"},
-	{Insn: 70, File: "probe.go", Line: 41, Text: "ev.Uid = uid"},
-	{Insn: 72, File: "probe.go", Line: 42, Text: "bpf.GetCurrentComm(&ev.Comm)"},
-	{Insn: 77, File: "probe.go", Line: 43, Text: "bpf.ProbeReadUserStr(&ev.File, ctx.Args[0])"},
-	{Insn: 84, File: "probe.go", Line: 44, Text: "select {"},
-	{Insn: 96, File: "probe.go", Line: 49, Text: "return 0"},
-	{Insn: 98, File: "probe.go", Line: 47, Text: "atomic.AddUint64(&lost, 1)"},
+	{Insn: 27, File: "probe.go", Line: 34, Text: "if quiet {"},
+	{Insn: 30, File: "probe.go", Line: 35, Text: "return 0"},
+	{Insn: 32, File: "probe.go", Line: 38, Text: "var ev Event"},
+	{Insn: 44, File: "probe.go", Line: 39, Text: "ev.Pid = uint32(bpf.GetCurrentPidTgid() >> 32)"},
+	{Insn: 49, File: "probe.go", Line: 40, Text: "ev.PPid = uint32(bpf.CurrentTask[task]().RealParent.Tgid)"},
+	{Insn: 71, File: "probe.go", Line: 41, Text: "ev.Uid = uid"},
+	{Insn: 73, File: "probe.go", Line: 42, Text: "bpf.GetCurrentComm(&ev.Comm)"},
+	{Insn: 78, File: "probe.go", Line: 43, Text: "bpf.ProbeReadUserStr(&ev.File, ctx.Args[0])"},
+	{Insn: 85, File: "probe.go", Line: 44, Text: "select {"},
+	{Insn: 97, File: "probe.go", Line: 49, Text: "return 0"},
+	{Insn: 99, File: "probe.go", Line: 47, Text: "atomic.AddUint64(&lost, 1)"},
 }
 
 // execveInsns is func execve compiled to eBPF.
@@ -165,14 +168,15 @@ func execveInsns() asm.Instructions {
 		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R1, Offset: -8}, // StXMemDW dst: rfp src: r1 off: -8 imm: 0
 
 		// probe.go:33: execs[uid]++
-		{OpCode: 0xbf, Dst: asm.R2, Src: asm.R10},                                               // MovReg dst: r2 src: rfp
-		{OpCode: 0x7, Dst: asm.R2, Constant: -8},                                                // AddImm dst: r2 imm: -8
+		{OpCode: 0xbf, Dst: asm.R2, Src: asm.R10}, // MovReg dst: r2 src: rfp
+		{OpCode: 0x7, Dst: asm.R2, Constant: -8},  // AddImm dst: r2 imm: -8
+		{OpCode: 0xb7},                            // MovImm dst: r0 imm: 0
 		asm.Instruction{OpCode: 0x18, Dst: asm.R1, Src: asm.PseudoMapFD}.WithReference("execs"), // LoadMapPtr dst: r1 fd: 0 <execs>
 		{OpCode: 0x85, Constant: 1},                                                             // Call FnMapLookupElem
-		{OpCode: 0xb7, Dst: asm.R8},                                                             // MovImm dst: r8 imm: 0
-		asm.Instruction{OpCode: 0x15, Offset: -1}.WithReference("execve.L1"),                    // JEqImm dst: r0 off: -1 imm: 0 <execve.L1>
+		asm.Instruction{OpCode: 0xb7, Dst: asm.R8}.WithSymbol("execve.L1"),                      // MovImm dst: r8 imm: 0
+		asm.Instruction{OpCode: 0x15, Offset: -1}.WithReference("execve.L2"),                    // JEqImm dst: r0 off: -1 imm: 0 <execve.L2>
 		{OpCode: 0x79, Dst: asm.R8},                                                             // LdXMemDW dst: r8 src: r0 off: 0 imm: 0
-		asm.Instruction{OpCode: 0xbf, Src: asm.R8}.WithSymbol("execve.L1"),                      // MovReg dst: r0 src: r8
+		asm.Instruction{OpCode: 0xbf, Src: asm.R8}.WithSymbol("execve.L2"),                      // MovReg dst: r0 src: r8
 		{OpCode: 0x7, Constant: 1},                                                              // AddImm dst: r0 imm: 1
 		{OpCode: 0x7b, Dst: asm.R10, Offset: -16},                                               // StXMemDW dst: rfp src: r0 off: -16 imm: 0
 		{OpCode: 0xbf, Dst: asm.R2, Src: asm.R10},                                               // MovReg dst: r2 src: rfp
@@ -264,11 +268,11 @@ func execveInsns() asm.Instructions {
 		{OpCode: 0xb7, Dst: asm.R3, Constant: 92},                                                // MovImm dst: r3 imm: 92
 		{OpCode: 0xb7, Dst: asm.R4},                                                              // MovImm dst: r4 imm: 0
 		{OpCode: 0x85, Constant: 130},                                                            // Call FnRingbufOutput
-		asm.Instruction{OpCode: 0x15, Offset: -1}.WithReference("execve.L2"),                     // JEqImm dst: r0 off: -1 imm: 0 <execve.L2>
+		asm.Instruction{OpCode: 0x15, Offset: -1}.WithReference("execve.L3"),                     // JEqImm dst: r0 off: -1 imm: 0 <execve.L3>
 		{OpCode: 0xb7, Constant: -1},                                                             // MovImm dst: r0 imm: -1
-		asm.Instruction{OpCode: 0x7b, Dst: asm.R10, Offset: -128}.WithSymbol("execve.L2"),        // StXMemDW dst: rfp src: r0 off: -128 imm: 0
-		{OpCode: 0x7a, Dst: asm.R10, Offset: -120},                                               // StMemDW dst: rfp src: r0 off: -120 imm: 0
-		{OpCode: 0x79, Dst: asm.R1, Src: asm.R10, Offset: -128},                                  // LdXMemDW dst: r1 src: rfp off: -128 imm: 0
+		asm.Instruction{OpCode: 0x7b, Dst: asm.R10, Offset: -16}.WithSymbol("execve.L3"),         // StXMemDW dst: rfp src: r0 off: -16 imm: 0
+		{OpCode: 0x7a, Dst: asm.R10, Offset: -8},                                                 // StMemDW dst: rfp src: r0 off: -8 imm: 0
+		{OpCode: 0x79, Dst: asm.R1, Src: asm.R10, Offset: -16},                                   // LdXMemDW dst: r1 src: rfp off: -16 imm: 0
 		asm.Instruction{OpCode: 0x55, Dst: asm.R1, Offset: -1}.WithReference("execve.b4"),        // JNEImm dst: r1 off: -1 imm: 0 <execve.b4>
 
 		// probe.go:49: return 0
