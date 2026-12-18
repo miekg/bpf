@@ -278,14 +278,17 @@
     <header>
       <h1>eBPF without C</h1>
       <p class="lead">
-        <blockquote>
+        <blockquote cite="https://miek.nl">
+            <p>
             eBPF in C? What am I, a farmer?
+            </p>
         </blockquote>
+        <p>—Miek Gieben, <cite><a href="https://miek.nl">miek.nl</a></cite></p>
 
-        An eBPF tool written with BCC is a Python script that has a C program in
+        An eBPF tool written with BCC is a Python <i>script</i> that has a C program in
         a string. <a href="https://github.com/miekg/bpf">go2bpf</a> compiles Go
         straight to eBPF, so the kernel side, the loader and the types they
-        share are one language. Below are the same programs written both ways.
+        share are one language. Below are the same programs written both ways to show the difference.
       </p>
     </header>
 
@@ -295,8 +298,7 @@
       <div class="pair">
         <figure class="pane">
           <figcaption>
-            <strong>hello.py</strong> Python, with the kernel side as C in a
-            string
+            <strong>hello.py</strong> Python, with the kernel side as C in a string
           </figcaption>
           <pre><code><span class="l py"><i>#!/usr/bin/env python3</i></span><span class="l py">from bcc import BPF</span><span class="l py"> </span><span class="l py">program = r<b>&quot;&quot;</b><b>&quot;</b></span><span class="l c">int hello(void *ctx) {</span><span class="l c">    bpf_trace_printk(<b>&quot;Hello, World!\n&quot;</b>);</span><span class="l c">    return 0;</span><span class="l c">}</span><span class="l py"><b>&quot;&quot;</b><b>&quot;</b></span><span class="l py"> </span><span class="l py">b = BPF(text=program)</span><span class="l py">clone = b.get_syscall_fnname(<b>&quot;clone&quot;</b>)</span><span class="l py">b.attach_kprobe(event=clone, fn_name=<b>&quot;hello&quot;</b>)</span><span class="l py">b.trace_print()</span></code></pre>
           <div class="tally" aria-label="Lines per language, 14 in total">
