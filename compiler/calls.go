@@ -16,20 +16,26 @@ type intrinsic func(g *fgen, v *ssa.Call, args []ssa.Value)
 // intrinsics maps Go functions to their BPF equivalent. Standard library
 // functions are listed where BPF has something with the same meaning.
 var intrinsics = map[string]intrinsic{
-	BPFPkg + ".KtimeGetNs":         helper(asm.FnKtimeGetNs),
-	BPFPkg + ".GetCurrentPidTgid":  helper(asm.FnGetCurrentPidTgid),
-	BPFPkg + ".GetCurrentUidGid":   helper(asm.FnGetCurrentUidGid),
-	BPFPkg + ".GetSmpProcessorID":  helper(asm.FnGetSmpProcessorId),
-	BPFPkg + ".GetCurrentComm":     memHelper(asm.FnGetCurrentComm),
-	BPFPkg + ".ProbeReadUser":      memHelper(asm.FnProbeReadUser),
-	BPFPkg + ".ProbeReadUserStr":   memHelper(asm.FnProbeReadUserStr),
-	BPFPkg + ".ProbeReadKernel":    memHelper(asm.FnProbeReadKernel),
-	BPFPkg + ".ProbeReadKernelStr": memHelper(asm.FnProbeReadKernelStr),
-	BPFPkg + ".CurrentTask":        currentTask,
-	BPFPkg + ".KernelPointer":      identity,
-	BPFPkg + ".Arg":                tracingArg,
-	"(*" + BPFPkg + ".XDP).Packet": packet(0, 4),
-	"(*" + BPFPkg + ".SKB).Packet": packet(76, 80),
+	BPFPkg + ".KtimeGetNs":                   helper(asm.FnKtimeGetNs),
+	BPFPkg + ".GetCurrentPidTgid":            helper(asm.FnGetCurrentPidTgid),
+	BPFPkg + ".GetCurrentUidGid":             helper(asm.FnGetCurrentUidGid),
+	BPFPkg + ".GetSmpProcessorID":            helper(asm.FnGetSmpProcessorId),
+	BPFPkg + ".GetCurrentComm":               memHelper(asm.FnGetCurrentComm),
+	BPFPkg + ".ProbeReadUser":                memHelper(asm.FnProbeReadUser),
+	BPFPkg + ".ProbeReadUserStr":             memHelper(asm.FnProbeReadUserStr),
+	BPFPkg + ".ProbeReadKernel":              memHelper(asm.FnProbeReadKernel),
+	BPFPkg + ".ProbeReadKernelStr":           memHelper(asm.FnProbeReadKernelStr),
+	BPFPkg + ".CopyFromUser":                 sleeping(memHelper(asm.FnCopyFromUser)),
+	BPFPkg + ".SkbLoad":                      skbLoad,
+	BPFPkg + ".SeqWrite":                     seqWrite,
+	BPFPkg + ".SeqPrintf":                    seqPrintf,
+	BPFPkg + ".SeqNum":                       seqNum,
+	"(*" + BPFPkg + ".SockOps).SetCallbacks": sockOpsFlags,
+	BPFPkg + ".CurrentTask":                  currentTask,
+	BPFPkg + ".KernelPointer":                identity,
+	BPFPkg + ".Arg":                          tracingArg,
+	"(*" + BPFPkg + ".XDP).Packet":           packet(0, 4),
+	"(*" + BPFPkg + ".SKB).Packet":           packet(76, 80),
 
 	BPFPkg + ".KtimeGetBootNs":             helper(asm.FnKtimeGetBootNs),
 	BPFPkg + ".KtimeGetCoarseNs":           helper(asm.FnKtimeGetCoarseNs),
@@ -230,6 +236,10 @@ func memHelper(fn asm.BuiltinFunc) intrinsic {
 // data and dataEnd are the offsets of those fields in the context.
 func packet(data, dataEnd int16) intrinsic {
 	return func(g *fgen, v *ssa.Call, args []ssa.Value) {
+		if g.c.progType == ebpf.SocketFilter {
+			g.errorf("a socket filter cannot reach into the packet; copy what it needs out with bpf.SkbLoad(ctx, offset, &dst)")
+			return
+		}
 		dst := g.loc(v)
 		ctx := g.use(args[0], asm.R1)
 		g.emit(asm.LoadMem(asm.R2, ctx, data, asm.Word))

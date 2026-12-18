@@ -43,6 +43,7 @@ for each. There is no optimiser. Most of the design is about producing code the 
 | `compiler/global.go`   | `//bpf:global` functions, which the kernel verifies on their own. |
 | `compiler/maptypes.go` | Queues and stacks, bloom filters, maps of maps, redirect maps. |
 | `compiler/tailcall.go` | Arrays of programs and the tail calls into them. |
+| `compiler/progs.go`    | Helpers of one kind of program: socket filters, sockops, iterators, sleepable programs. |
 | `compiler/each.go`     | `range` over a map: the body as a function the kernel calls for every entry. |
 | `compiler/iter.go`     | Range loops as the kernel's number iterator. |
 | `compiler/defer.go`    | `defer`: flags and saved arguments per statement, and the exit that runs what is due. |

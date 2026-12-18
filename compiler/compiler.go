@@ -86,6 +86,14 @@ func (p *Program) attachTo() string {
 	return ""
 }
 
+// flags are the flags the program is loaded with.
+func (p *Program) flags() uint32 {
+	if p.Sleepable {
+		return 1 << 4 // BPF_F_SLEEPABLE
+	}
+	return 0
+}
+
 // DataMap is the name of the array map that holds the package-level
 // variables.
 const DataMap = "pkgdata"
@@ -112,6 +120,10 @@ type Program struct {
 	// against the function or tracepoint in Attach when they are loaded.
 	AttachType ebpf.AttachType
 	Insns      asm.Instructions
+
+	// Sleepable says that the program may wait, for memory to be paged in
+	// for example: the directive ends in .s.
+	Sleepable bool
 
 	// Relos lists the instructions that add a kernel struct field offset,
 	// to be filled in from the running kernel's BTF when loading.
@@ -192,6 +204,7 @@ func (r *Result) CollectionSpec() (*ebpf.CollectionSpec, error) {
 			Type:         p.Type,
 			AttachType:   p.AttachType,
 			AttachTo:     p.attachTo(),
+			Flags:        p.flags(),
 			Instructions: insns,
 			License:      r.License,
 		}
@@ -208,12 +221,14 @@ type compiler struct {
 	errs  []error
 	seen  map[string]bool
 
-	btfProg     bool                           // the program being compiled is fentry, fexit, tp_btf or lsm
-	panicResult int64                          // what its entry function returns on a panic
-	kfuncs      map[*ssa.Function]string       // //bpf:kfunc functions and their kernel names
-	globalFn    map[*ssa.Function]bool         // //bpf:global functions, see global.go
-	ctxType     types.Type                     // the context parameter of the program being compiled
-	progType    ebpf.ProgramType               // and its type
+	btfProg     bool                     // the program being compiled is fentry, fexit, tp_btf or lsm
+	panicResult int64                    // what its entry function returns on a panic
+	kfuncs      map[*ssa.Function]string // //bpf:kfunc functions and their kernel names
+	globalFn    map[*ssa.Function]bool   // //bpf:global functions, see global.go
+	ctxType     types.Type               // the context parameter of the program being compiled
+	progType    ebpf.ProgramType         // and its type
+	attachType  ebpf.AttachType
+	sleepable   bool                           // and whether it may sleep
 	ctxName     string                         // and what the kernel calls its struct
 	loops       map[*ssa.Function][]*rangeLoop // per program
 	iterLoops   bool                           // range loops of the program being compiled use the iterator
@@ -359,9 +374,38 @@ func Compile(dir string) (*Result, error) {
 
 	for _, e := range entries {
 		p := &Program{Name: e.decl.Name.Name, Kind: e.kind, Attach: e.attach}
+		if kind, ok := strings.CutSuffix(e.kind, ".s"); ok {
+			// A program that may sleep. Only where the kernel code it
+			// runs in may sleep too.
+			switch kind {
+			case "fentry", "fexit", "lsm", "uprobe", "uretprobe", "iter":
+				p.Kind, e.kind, p.Sleepable = kind, kind, true
+			default:
+				c.errorf(e.decl.Pos(), "//bpf:%s: only fentry, fexit, lsm, uprobe, uretprobe and iter programs can be sleepable", e.kind)
+				continue
+			}
+		}
 		switch e.kind {
 		case "xdp":
 			p.Type = ebpf.XDP
+		case "socket_filter":
+			// Sees the packets a socket receives and says how much of
+			// each to keep.
+			p.Type = ebpf.SocketFilter
+		case "sockops":
+			// Runs at the events in the life of the TCP connections of
+			// the processes in a cgroup.
+			p.Type = ebpf.SockOps
+			p.AttachType = ebpf.AttachCGroupSockOps
+		case "iter":
+			// Runs once for every object of a kind the kernel has (every
+			// task, every open file, ...) when userland reads from it.
+			p.Type = ebpf.Tracing
+			p.AttachType = ebpf.AttachTraceIter
+			p.Attach = strings.TrimPrefix(p.Attach, "bpf_iter_")
+			if e.attach == "" {
+				c.errorf(e.decl.Pos(), "//bpf:iter needs what to go through, for example //bpf:iter task")
+			}
 		case "tracepoint":
 			p.Type = ebpf.TracePoint
 			if g, n, ok := strings.Cut(e.attach, "/"); !ok || g == "" || n == "" {
@@ -432,7 +476,7 @@ func Compile(dir string) (*Result, error) {
 			}
 			p.AttachType = at
 		default:
-			c.errorf(e.decl.Pos(), "unknown directive //bpf:%s (want xdp, tc, cgroup_skb, cgroup_sock_addr, tracepoint, raw_tracepoint, tp_btf, kprobe, kretprobe, uprobe, uretprobe, fentry, fexit, lsm or perf_event)", e.kind)
+			c.errorf(e.decl.Pos(), "unknown directive //bpf:%s (want xdp, tc, socket_filter, cgroup_skb, cgroup_sock_addr, sockops, iter, tracepoint, raw_tracepoint, tp_btf, kprobe, kretprobe, uprobe, uretprobe, fentry, fexit, lsm or perf_event)", e.kind)
 			continue
 		}
 		if e.decl.Recv != nil {
@@ -928,7 +972,7 @@ func (c *compiler) compileProgram(entry *ssa.Function, p *Program) {
 	}
 	c.loops = map[*ssa.Function][]*rangeLoop{}
 	c.panicky = map[*ssa.Function]bool{}
-	c.progType = p.Type
+	c.progType, c.attachType, c.sleepable = p.Type, p.AttachType, p.Sleepable
 	c.ctxType, c.ctxName = nil, ctxNames[p.Type]
 	if len(entry.Params) > 0 {
 		c.ctxType = entry.Params[0].Type()

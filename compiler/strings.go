@@ -29,7 +29,7 @@ func (g *fgen) needsConst(ins ssa.Instruction, v ssa.Value) bool {
 	case *ssa.BinOp:
 		return ins.Op != token.EQL && ins.Op != token.NEQ
 	case *ssa.Call:
-		if isPrintf(ins) {
+		if _, ok := isPrintf(ins); ok {
 			return false
 		}
 		if b, ok := ins.Common().Value.(*ssa.Builtin); ok {

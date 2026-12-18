@@ -9,6 +9,7 @@ import (
 	"go/parser"
 	"go/token"
 	"go/types"
+	"io"
 	maps0 "maps"
 	"math/rand"
 	"net"
@@ -21,6 +22,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
@@ -41,6 +43,7 @@ import (
 	"github.com/miekg/bpf/internal/tests/maptypes"
 	"github.com/miekg/bpf/internal/tests/moremaps"
 	"github.com/miekg/bpf/internal/tests/panics"
+	"github.com/miekg/bpf/internal/tests/progs"
 	"github.com/miekg/bpf/internal/tests/resize"
 	"github.com/miekg/bpf/internal/tests/skb"
 	"github.com/miekg/bpf/internal/tests/slices"
@@ -625,6 +628,10 @@ func TestUnsupported(t *testing.T) {
 		"stages: the call does not come back, so its result can only be returned",
 		"stages: a test of a program slot against nil must be followed at once by the call",
 		"helpers: slot 1: notAProgram is not a program",
+		"this helper may sleep, which only a sleepable program can do",
+		"a socket filter cannot reach into the packet; copy what it needs out with bpf.SkbLoad",
+		"bpf.SeqWrite is for //bpf:iter programs",
+		"//bpf:xdp.s: only fentry, fexit, lsm, uprobe, uretprobe and iter programs can be sleepable",
 		"//bpf:global gSlice: parameter b is a slice, which the kernel cannot check a caller against",
 		"//bpf:global gText: parameter s is a string",
 		"//bpf:global gPointers: parameter c must point to integers, arrays or structs of them",
@@ -2008,5 +2015,160 @@ func TestMoreMaps(t *testing.T) {
 	must(t, seen.Add(moremaps.Flow{Src: 99, Dst: 99}))
 	if !seen.Has(moremaps.Flow{Src: 99, Dst: 99}) || seen.Has(moremaps.Flow{Src: 98, Dst: 99}) {
 		t.Errorf("the set from userland: added value missing, or one that was never added found")
+	}
+}
+
+// TestSocketFilter puts a filter on a UDP socket and checks what still
+// arrives, against the same function run as plain Go.
+func TestSocketFilter(t *testing.T) {
+	r, coll := load(t, "../internal/tests/progs")
+	v := newVars(t, r, coll)
+	recv, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	must(t, err)
+	defer recv.Close()
+	must(t, rt.AttachSocket(coll.Programs["Filter"], recv))
+	send, err := net.DialUDP("udp4", nil, recv.LocalAddr().(*net.UDPAddr))
+	must(t, err)
+	defer send.Close()
+
+	var want []string
+	for _, msg := range []string{"0 kept", "1 dropped", "2ttttttt cut short", "3t", "4", "", "6 kept as well", "\x08"} {
+		_, err := send.Write([]byte(msg))
+		must(t, err)
+		// What plain Go makes of it: the filter sees the UDP header first.
+		keep := progs.Filter(bpf.NewSKB(append(make([]byte, 8), msg...)))
+		if keep > 8 {
+			want = append(want, msg[:min(len(msg), keep-8)])
+		}
+	}
+	var got []string
+	buf := make([]byte, 100)
+	for range want {
+		recv.SetReadDeadline(time.Now().Add(2 * time.Second))
+		n, err := recv.Read(buf)
+		if err != nil {
+			break
+		}
+		got = append(got, string(buf[:n]))
+	}
+	recv.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+	if n, err := recv.Read(buf); err == nil {
+		got = append(got, "and then: "+string(buf[:n]))
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("the socket received %q, want %q", got, want)
+	}
+	same(t, "kept", get[uint64](v, "Kept"), progs.Kept)
+	same(t, "cut", get[uint64](v, "Cut"), progs.Cut)
+	same(t, "too short to look at", get[uint64](v, "Short"), progs.Short)
+	if progs.Kept != 2 || progs.Cut != 1 || progs.Short != 3 {
+		t.Errorf("plain Go kept %d, cut %d and found %d too short", progs.Kept, progs.Cut, progs.Short)
+	}
+}
+
+// TestSockOps attaches a sockops program to the root cgroup and checks that
+// it sees both ends of a TCP connection of this process open and close.
+func TestSockOps(t *testing.T) {
+	r, coll := load(t, "../internal/tests/progs")
+	v := newVars(t, r, coll)
+	l, err := link.AttachCgroup(link.CgroupOptions{Path: cgroup2(t), Program: coll.Programs["Conns"], Attach: ebpf.AttachCGroupSockOps})
+	if err != nil {
+		t.Skip("the program loads, but cannot be attached to the cgroup:", err)
+	}
+	defer l.Close()
+
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	must(t, err)
+	defer ln.Close()
+	done := make(chan net.Conn)
+	go func() {
+		c, _ := ln.Accept()
+		done <- c
+	}()
+	c, err := net.Dial("tcp4", ln.Addr().String())
+	must(t, err)
+	server := <-done
+	lport := uint32(c.LocalAddr().(*net.TCPAddr).Port)
+	sport := uint32(ln.Addr().(*net.TCPAddr).Port)
+	c.Close()
+	server.Close()
+	time.Sleep(200 * time.Millisecond)
+
+	opened := rt.NewMap[progs.Conn, uint32](coll.Maps["Opened"])
+	closed := rt.NewMap[progs.Conn, uint32](coll.Maps["Closed"])
+	if op, ok := opened.Get(progs.Conn{Local: lport, Remote: sport}); !ok || op != bpf.SockOpsActiveEstablished {
+		t.Errorf("the client end %d -> %d: event %d, %v", lport, sport, op, ok)
+	}
+	if op, ok := opened.Get(progs.Conn{Local: sport, Remote: lport}); !ok || op != bpf.SockOpsPassiveEstablished {
+		t.Errorf("the server end %d <- %d: event %d, %v", sport, lport, op, ok)
+	}
+	for _, end := range []progs.Conn{{Local: lport, Remote: sport}, {Local: sport, Remote: lport}} {
+		if _, ok := closed.Get(end); !ok {
+			t.Errorf("no close seen for %+v: the state callback was not turned on", end)
+		}
+	}
+	if get[uint64](v, "Asked") == 0 {
+		t.Errorf("never asked for an initial receive window")
+	}
+}
+
+// TestIter reads from iterator programs: records, text, and a sleepable one
+// that reads the memory of this process.
+func TestIter(t *testing.T) {
+	r, coll := load(t, "../internal/tests/progs")
+	v := newVars(t, r, coll)
+
+	rd, err := rt.OpenIter(coll.Programs["Tasks"])
+	if err != nil {
+		t.Skip("the program loads, but cannot be run:", err)
+	}
+	var rerr error
+	n, me := 0, false
+	for task := range rt.Records[progs.Task](rd, &rerr) {
+		n++
+		if int(task.Tgid) == os.Getpid() {
+			me = true
+			if comm := string(bytes.TrimRight(task.Comm[:], "\x00")); !strings.HasPrefix(filepath.Base(os.Args[0]), comm) {
+				t.Errorf("this process is called %q there, and %q here", comm, filepath.Base(os.Args[0]))
+			}
+		}
+	}
+	rd.Close()
+	if rerr != nil || !me || n < 2 {
+		t.Errorf("%d tasks, this process among them: %v, error: %v", n, me, rerr)
+	}
+
+	rd, err = rt.OpenIter(coll.Programs["List"])
+	must(t, err)
+	text, err := io.ReadAll(rd)
+	rd.Close()
+	must(t, err)
+	lines := strings.Split(string(text), "\n")
+	if lines[0] != "    TGID      PID COMM" || len(lines) < n {
+		t.Errorf("%d lines of text for %d tasks, starting with %q", len(lines), n, lines[0])
+	}
+	if want := fmt.Sprintf("%8d %8d ", os.Getpid(), os.Getpid()); !strings.Contains(string(text), "\n"+want) {
+		t.Errorf("no line %q in:\n%s", want, text)
+	}
+
+	// The sleepable one copies a word out of this process.
+	secret := new(uint64)
+	*secret = 0x1122334455667788
+	rt.NewVar[uint64](v.data, v.offset["Where"]).Store(uint64(uintptr(unsafe.Pointer(secret))))
+	for _, p := range r.Progs {
+		if p.Name == "Peek" && !p.Sleepable {
+			t.Errorf("Peek is not marked sleepable")
+		}
+	}
+	rd, err = rt.OpenIter(coll.Programs["Peek"])
+	must(t, err)
+	var words []uint64
+	for w := range rt.Records[uint64](rd, &rerr) {
+		words = append(words, w)
+	}
+	rd.Close()
+	runtime.KeepAlive(secret)
+	if rerr != nil || len(words) != 1 || words[0] != *secret {
+		t.Errorf("read %#x from this process, want %#x (error: %v)", words, *secret, rerr)
 	}
 }

@@ -208,3 +208,13 @@ func moreMaps(ctx *bpf.XDP) int {
 	}
 	return n + helpers[1](ctx)
 }
+
+//bpf:socket_filter
+func filter(ctx *bpf.SKB) int {
+	var word uint64
+	bpf.CopyFromUser(&word, 0)
+	return len(ctx.Packet()) + bpf.SeqWrite(nil, &word)
+}
+
+//bpf:xdp.s
+func sleepy(ctx *bpf.XDP) int { return 0 }

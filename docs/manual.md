@@ -151,6 +151,9 @@ context, and returns an integer.
 | `//bpf:tc ingress` or `egress`                    | `*bpf.SKB`                                                  | `AttachX(ifindex int)`       |
 | `//bpf:cgroup_skb ingress` or `egress`            | `*bpf.SKB`                                                  | `AttachX(cgroupPath string)` |
 | `//bpf:cgroup_sock_addr hook`                     | `*bpf.SockAddr`                                             | `AttachX(cgroupPath string)` |
+| `//bpf:sockops`                                   | `*bpf.SockOps`                                              | `AttachX(cgroupPath string)` |
+| `//bpf:socket_filter`                             | `*bpf.SKB`                                                  | `AttachX(socket)`            |
+| `//bpf:iter what`                                 | `*bpf.Tracing`                                              | `OpenX()`                    |
 | `//bpf:tracepoint group/name`                     | `*bpf.SyscallEnter`, `*bpf.SyscallExit`, or your own struct | `AttachX()`                  |
 | `//bpf:raw_tracepoint name`                       | `*bpf.RawTracepoint`                                        | `AttachX()`                  |
 | `//bpf:tp_btf name`                               | `*bpf.Tracing`                                              | `AttachX()`                  |
@@ -159,6 +162,9 @@ context, and returns an integer.
 | `//bpf:lsm hook`                                  | `*bpf.LSM`                                                  | `AttachX()`                  |
 | `//bpf:uprobe [path:]symbol`, `//bpf:uretprobe …` | `*bpf.Regs`                                                 | `AttachX(path string)`       |
 | `//bpf:perf_event`                                | `*bpf.PerfEvent`                                            | `AttachX(hz int)`            |
+
+`fentry`, `fexit`, `lsm`, `uprobe`, `uretprobe` and `iter` can be written with `.s` behind the name
+(`//bpf:lsm.s file_open`) for a program that may sleep; see "Sleepable programs".
 
 Several programs can live in one package and share its maps and variables. The licence is GPL unless a comment
 `//bpf:license X` says otherwise; many helpers require GPL.
@@ -282,7 +288,104 @@ if uint32(bpf.CurrentTask[task]().Tgid) != target {
 }
 ```
 
-Sleepable hooks (`lsm.s` in C), which may read user memory that is paged out, are not supported yet.
+### Socket filters
+
+`//bpf:socket_filter` is attached to one socket and sees every packet that socket is about to receive. It
+returns how many bytes of the packet to keep: 0 drops it, `int(ctx.Len)` keeps all of it. This is what
+tcpdump does with a raw socket, and it works on a UDP or TCP socket of your own just as well.
+
+```go
+//bpf:socket_filter
+func onlyQueries(ctx *bpf.SKB) int {
+	var flags [2]byte
+	if bpf.SkbLoad(ctx, 8+2, &flags) != 0 || flags[0]&0x80 != 0 {
+		return 0             // too short, or a DNS response
+	}
+	return int(ctx.Len)
+}
+```
+
+- A socket filter has no `ctx.Packet()`: the kernel does not let it reach into the packet. `bpf.SkbLoad(ctx,
+  offset, &dst)` copies bytes out instead, and returns non-zero when the packet is too short.
+- Where the packet starts depends on the socket: at the UDP header for a UDP socket, at the IP header for a
+  raw IP socket, at the Ethernet header for a packet socket.
+- `objs.AttachOnlyQueries(conn)` takes a `*net.UDPConn`, `*net.IPConn`, `*net.TCPListener` or anything else
+  with a `SyscallConn` method. The program goes when the socket is closed.
+
+### Sockops
+
+`//bpf:sockops` runs at the events in the life of every TCP connection of the processes in a cgroup:
+connecting, established, state changes, retransmissions. `ctx.Op` says which, and the rest of `bpf.SockOps`
+describes the connection: addresses, ports, congestion window, round trip time, byte counts.
+
+```go
+//bpf:sockops
+func conns(ctx *bpf.SockOps) int {
+	switch ctx.Op {
+	case bpf.SockOpsActiveEstablished, bpf.SockOpsPassiveEstablished:
+		opened[key(ctx)] = bpf.KtimeGetNs()
+		ctx.SetCallbacks(bpf.SockOpsStateFlag) // also tell me about state changes
+	case bpf.SockOpsState:
+		if ctx.Args[1] == tcpClose { … }
+	case bpf.SockOpsRwndInit:
+		ctx.Args[0] = 40                       // an answer: the initial receive window
+	}
+	return 1
+}
+```
+
+- Some events are only delivered to connections that asked for them with `ctx.SetCallbacks`.
+- Some events are questions; the answer goes in `ctx.Args[0]`.
+- `RemotePort` is in network byte order in the upper half of the word, as the kernel has it:
+  `bits.ReverseBytes32(ctx.RemotePort)` is the port. `LocalPort` is a plain number.
+
+### Iterators
+
+`//bpf:iter task` is a program that userland *reads from*. Each read runs the program over the next tasks
+the kernel has, and what the program writes is what the reader gets: a `/proc` file of your own design. The
+kinds the kernel offers include `task`, `task_file`, `task_vma`, `bpf_map`, `bpf_prog`, `tcp`, `udp` and
+`ksym`.
+
+```go
+//bpf:kernel task_struct
+type task struct {
+	Pid, Tgid int32
+	Comm      [16]byte
+}
+
+//bpf:iter task
+func tasks(ctx *bpf.Tracing) int {
+	t := bpf.Arg[task](ctx, 1)
+	if t == nil {
+		return 0             // the call after the last task
+	}
+	rec := Task{Pid: t.Pid, Tgid: t.Tgid, Comm: t.Comm}
+	bpf.SeqWrite(ctx, &rec)
+	return 0
+}
+```
+
+- Argument 1 is the object; kinds with more to say have further arguments (`task_file`: the descriptor
+  number and the file). The kernel calls the program once more at the end with nil, which must be checked
+  for.
+- `bpf.SeqWrite(ctx, &v)` writes the bytes of a value, `bpf.SeqPrintf(ctx, format, values…)` text, with
+  the verbs of `bpf.Printf` and up to twelve values. `bpf.SeqNum(ctx)` counts the objects so far: 0 is where
+  a header goes.
+- Userland: `r, err := objs.OpenTasks()` gives an `io.ReadCloser`. Read text as it comes, and records with
+  `for rec := range rt.Records[Task](r, &err)`. Every `Open` is a new run.
+- Needs Linux 5.8.
+
+### Sleepable programs
+
+A BPF program normally cannot wait for anything. A program whose directive ends in `.s` can: `//bpf:lsm.s
+file_open`, `//bpf:fentry.s`, `//bpf:fexit.s`, `//bpf:uprobe.s`, `//bpf:uretprobe.s`, `//bpf:iter.s`. What
+that buys is `bpf.CopyFromUser(&dst, addr)`, which reads user memory even when it has to be paged in first,
+where `bpf.ProbeReadUser` fails; that matters for reading a path or an argument reliably in a security hook.
+
+The kernel only allows it where the code the program is attached to may sleep itself: for `lsm` that is a
+list of hooks (`file_open`, `bprm_check_security`, `mmap_file` and most others that run in the context of a
+system call), and for `fentry` and `fexit` the functions the kernel has marked. It says so when the program
+is loaded.
 
 ### Perf events
 
@@ -1287,7 +1390,8 @@ gopls, `go vet` and other tools work on the kernel side when given `-tags bpf`.
 
 ### Directives
 
-On a function, as listed in section 2: `xdp`, `tc`, `cgroup_skb`, `cgroup_sock_addr`, `tracepoint`,
+On a function, as listed in section 2: `xdp`, `tc`, `socket_filter`, `cgroup_skb`, `cgroup_sock_addr`,
+`sockops`, `iter`, `tracepoint`,
 `raw_tracepoint`, `tp_btf`, `kprobe`, `kretprobe`, `fentry`, `fexit`, `lsm`, `uprobe`, `uretprobe`,
 `perf_event`.
 
@@ -1320,6 +1424,9 @@ Anywhere in the package: `license X`.
 | `EPERM`, `EACCES`                                                | what an lsm program returns to refuse                      |
 | `KernelPointer[T](addr)`                                         | an address as a pointer to a `//bpf:kernel` struct         |
 | `ProbeReadKernel(&dst, addr)`, `ProbeReadUser(&dst, addr)`       | copies memory into `dst`                                   |
+| `CopyFromUser(&dst, addr)`                                       | the same, waiting for the memory if need be; sleepable programs |
+| `SkbLoad(ctx, offset, &dst)`                                     | copies bytes of the packet into `dst`                      |
+| `SeqWrite(ctx, &v)`, `SeqPrintf(ctx, format, values…)`, `SeqNum(ctx)` | the output of an iterator program                     |
 | `ProbeReadKernelStr(&dst, addr)`, `ProbeReadUserStr(&dst, addr)` | copies a NUL-terminated string                             |
 | `StackID(ctx, &stacks, flags)`                                   | the id of the current stack trace                          |
 | `SendSignal(sig)`                                                | sends a signal to the current task                         |
@@ -1361,6 +1468,8 @@ helpers (pid, comm, task, probe reads, stacks) are for tracing programs; `Redire
 | `ProgArray`               | an array of programs: `Set(slot, prog)`, `Clear(slot)` |
 | `Trace()`                 | opens the trace pipe                         |
 | `AttachProfile(prog, hz)` | attaches a perf event program to a CPU clock |
+| `AttachSocket(prog, conn)` | attaches a socket filter to a socket        |
+| `OpenIter(prog)`, `Records[T](r, &err)` | runs an iterator program and reads what it writes |
 
 `Raw()` gives the underlying cilium/ebpf map for anything these do not cover.
 
@@ -1377,6 +1486,7 @@ The compiler targets recent kernels. Features and the first Linux release that h
 | tcx attach (`//bpf:tc`)                                        | 6.6           |
 | `range` loops as the kernel's iterator                         | 6.4; on older kernels the program does not load |
 | `range` over a map                                             | 5.13          |
+| `//bpf:iter`, sleepable programs (`.s`)                        | 5.8 and 5.10; sleepable uprobes 6.0 |
 | `//bpf:lsm`                                                    | 5.7, with `CONFIG_BPF_LSM` and `bpf` in `lsm=` |
 | maps keyed by a kernel object                                  | 5.11 for tasks, 6.2 for cgroups; see section 3 |
 | `//bpf:global` functions                                       | 5.12; with the context of a tracepoint, tp_btf, fentry, fexit or lsm program 6.8 |

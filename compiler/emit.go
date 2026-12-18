@@ -111,6 +111,8 @@ var progTypeNames = map[ebpf.ProgramType]string{
 	ebpf.SchedCLS:       "ebpf.SchedCLS",
 	ebpf.CGroupSKB:      "ebpf.CGroupSKB",
 	ebpf.CGroupSockAddr: "ebpf.CGroupSockAddr",
+	ebpf.SocketFilter:   "ebpf.SocketFilter",
+	ebpf.SockOps:        "ebpf.SockOps",
 	ebpf.PerfEvent:      "ebpf.PerfEvent",
 	ebpf.Kprobe:         "ebpf.Kprobe",
 }
@@ -263,7 +265,13 @@ func (r *Result) Generate() ([]byte, error) {
 		case "tc":
 			p("// Attach%s attaches %s to the %s side of the network interface with the\n// given index.\n", f, pr.Name, pr.Attach)
 			p("func (o *Objects) Attach%s(ifindex int) (link.Link, error) {\n\treturn link.AttachTCX(link.TCXOptions{Program: o.%s, Interface: ifindex, Attach: ebpf.Attach%s})\n}\n\n", f, f, pr.AttachType)
-		case "cgroup_skb", "cgroup_sock_addr":
+		case "socket_filter":
+			p("// Attach%s attaches %s to a socket, for example a *net.UDPConn or a\n// *net.IPConn: the socket then only receives what the program keeps.\n", f, pr.Name)
+			p("func (o *Objects) Attach%s(socket rt.Conn) error {\n\treturn rt.AttachSocket(o.%s, socket)\n}\n\n", f, f)
+		case "iter":
+			p("// Open%s starts a run of %s over every %s the kernel has. Reading\n// gives what the program writes; close it when done.\n", f, pr.Name, pr.Attach)
+			p("func (o *Objects) Open%s() (io.ReadCloser, error) {\n\treturn rt.OpenIter(o.%s)\n}\n\n", f, f)
+		case "cgroup_skb", "cgroup_sock_addr", "sockops":
 			p("// Attach%s attaches %s (%s %s) to the cgroup at the given path, for\n// example /sys/fs/cgroup.\n", f, pr.Name, pr.Kind, pr.Attach)
 			p("func (o *Objects) Attach%s(cgroup string) (link.Link, error) {\n\treturn link.AttachCgroup(link.CgroupOptions{Path: cgroup, Program: o.%s, Attach: ebpf.Attach%s})\n}\n\n", f, f, pr.AttachType)
 		case "uprobe", "uretprobe":
@@ -353,6 +361,9 @@ func (r *Result) Generate() ([]byte, error) {
 		}
 		if pr.Type == ebpf.Tracing || pr.Type == ebpf.LSM {
 			attach += fmt.Sprintf("AttachTo: %q, ", pr.Attach)
+		}
+		if f := pr.flags(); f != 0 {
+			attach += fmt.Sprintf("Flags: %d, ", f)
 		}
 		p("\t\t\t%q: {Name: %q, Type: %s, %sLicense: %q, Instructions: %s},\n",
 			pr.Name, pr.Name, progTypeNames[pr.Type], attach, r.License, pr.Name)

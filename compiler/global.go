@@ -38,6 +38,8 @@ import (
 var ctxNames = map[ebpf.ProgramType]string{
 	ebpf.XDP:            "xdp_md",
 	ebpf.SchedCLS:       "__sk_buff",
+	ebpf.SocketFilter:   "__sk_buff",
+	ebpf.SockOps:        "bpf_sock_ops",
 	ebpf.CGroupSKB:      "__sk_buff",
 	ebpf.CGroupSockAddr: "bpf_sock_addr",
 	ebpf.Kprobe:         "pt_regs",

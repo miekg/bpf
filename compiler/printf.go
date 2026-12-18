@@ -29,9 +29,20 @@ func (c *compiler) stringData(s string) int64 {
 	return off
 }
 
-func isPrintf(call *ssa.Call) bool {
+// isPrintf reports whether call is to a function that takes a format and
+// values, and which argument the values are.
+func isPrintf(call *ssa.Call) (values int, ok bool) {
 	callee := call.Common().StaticCallee()
-	return callee != nil && callee.RelString(nil) == BPFPkg+".Printf"
+	if callee == nil {
+		return 0, false
+	}
+	switch callee.RelString(nil) {
+	case BPFPkg + ".Printf":
+		return 1, true
+	case BPFPkg + ".SeqPrintf":
+		return 2, true
+	}
+	return 0, false
 }
 
 // findPrintfs looks for calls to bpf.Printf and takes apart the []any that
@@ -47,13 +58,17 @@ func (g *fgen) findPrintfs() {
 	for _, b := range g.f.Blocks {
 		for _, ins := range b.Instrs {
 			call, ok := ins.(*ssa.Call)
-			if !ok || !isPrintf(call) {
+			if !ok {
+				continue
+			}
+			at, ok := isPrintf(call)
+			if !ok {
 				continue
 			}
 			var args []ssa.Value
-			sl, ok := call.Common().Args[1].(*ssa.Slice)
+			sl, ok := call.Common().Args[at].(*ssa.Slice)
 			if !ok {
-				if _, isNil := call.Common().Args[1].(*ssa.Const); !isNil {
+				if _, isNil := call.Common().Args[at].(*ssa.Const); !isNil {
 					g.c.errorf(call.Pos(), "bpf.Printf: pass the values directly, not a slice")
 				}
 				g.printfArgs[call] = nil
@@ -153,11 +168,15 @@ func printf(g *fgen, v *ssa.Call, args []ssa.Value) {
 		g.errorf("the format of bpf.Printf must be a constant string")
 		return
 	}
-	vals := g.printfArgs[v]
-	src := constant.StringVal(format.Value)
+	if out, ok := g.kernelFormat("bpf.Printf", constant.StringVal(format.Value), g.printfArgs[v]); ok {
+		g.tracePrintk(out, g.printfArgs[v])
+	}
+}
 
-	// Translate Go's verbs: %d on an int32 and on a uint64 are different
-	// conversions in the kernel.
+// kernelFormat translates the Go format src for vals to the kernel's printf
+// dialect: %d on an int32 and on a uint64 are different conversions there.
+// fn is the function to name in errors.
+func (g *fgen) kernelFormat(fn, src string, vals []ssa.Value) (string, bool) {
 	var out strings.Builder
 	next := 0
 	for i := 0; i < len(src); i++ {
@@ -170,12 +189,12 @@ func printf(g *fgen, v *ssa.Call, args []ssa.Value) {
 			j++
 		}
 		if j < len(src) && src[j] == '#' {
-			g.errorf("bpf.Printf: the # flag is not supported by the kernel; write the 0x yourself")
-			return
+			g.errorf("%s: the # flag is not supported by the kernel; write the 0x yourself", fn)
+			return "", false
 		}
 		if j >= len(src) {
-			g.errorf("bpf.Printf: the format ends in the middle of a verb")
-			return
+			g.errorf("%s: the format ends in the middle of a verb", fn)
+			return "", false
 		}
 		if src[j] == '%' {
 			out.WriteString("%%")
@@ -183,16 +202,16 @@ func printf(g *fgen, v *ssa.Call, args []ssa.Value) {
 			continue
 		}
 		if next >= len(vals) {
-			g.errorf("bpf.Printf: the format has more verbs than there are values")
-			return
+			g.errorf("%s: the format has more verbs than there are values", fn)
+			return "", false
 		}
 		if vals[next] == nil {
-			return
+			return "", false
 		}
 		kv, ok := g.kernelVerb(src[j], vals[next].Type())
 		if !ok {
-			g.errorf("bpf.Printf: %%%c does not work with a value of type %s (verbs: %%d %%x %%X %%c %%v for integers, %%s for a pointer to a byte array, %%p for pointers)", src[j], vals[next].Type())
-			return
+			g.errorf("%s: %%%c does not work with a value of type %s (verbs: %%d %%x %%X %%c %%v for integers, %%s for a pointer to a byte array, %%p for pointers)", fn, src[j], vals[next].Type())
+			return "", false
 		}
 		out.WriteString(src[i:j])
 		out.WriteString(kv)
@@ -200,10 +219,10 @@ func printf(g *fgen, v *ssa.Call, args []ssa.Value) {
 		i = j
 	}
 	if next != len(vals) {
-		g.errorf("bpf.Printf: %d values but %d verbs in the format", len(vals), next)
-		return
+		g.errorf("%s: %d values but %d verbs in the format", fn, len(vals), next)
+		return "", false
 	}
-	g.tracePrintk(out.String(), vals)
+	return out.String(), true
 }
 
 // println compiles the print and println builtins: constant strings become
