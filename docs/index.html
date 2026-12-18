@@ -305,18 +305,19 @@
   <body>
     <header>
       <h1>eBPF without C</h1>
+      <blockquote cite="https://miek.nl">
+        <p>eBPF in C? What am I, a farmer?</p>
+      </blockquote>
+      <p>
+        —Miek Gieben, <cite><a href="https://miek.nl">miek.nl</a></cite>
+      </p>
       <p class="lead">
-        <blockquote cite="https://miek.nl">
-            <p>
-            eBPF in C? What am I, a farmer?
-            </p>
-        </blockquote>
-        <p>—Miek Gieben, <cite><a href="https://miek.nl">miek.nl</a></cite></p>
-
-        An eBPF tool written with BCC is a Python <i>script</i> that has a C program in
-        a string. <a href="https://github.com/miekg/bpf">go2bpf</a> compiles Go
-        straight to eBPF, so the kernel side, the loader and the types they
-        share are one language. Below are the same programs written both ways to show the difference.
+        An eBPF tool written with BCC is a Python <i>script</i> that has a C
+        program in a string.
+        <a href="https://github.com/miekg/bpf">go2bpf</a> compiles Go straight
+        to eBPF, so the kernel side, the loader and the types they share are one
+        language. Below are the same programs written both ways to show the
+        difference.
       </p>
     </header>
 
@@ -345,8 +346,9 @@
       <p>
         The Go is longer here: BCC loads and attaches in two calls, and the Go
         loader you have to spell that out. But what you get for it is that
-        <code>Hello</code> is a Go function, and that <code>Load</code> and <code>AttachHello</code> are generated from it,
-        with its name and its attach point.
+        <code>Hello</code> is a Go function, and that <code>Load</code> and
+        <code>AttachHello</code> are generated from it, with its name and its
+        attach point.
       </p>
 
       <h2>Counting with a map</h2>
@@ -392,9 +394,9 @@
           <tr>
             <th scope="row">You write</th>
             <td>
-              Python, and C inside a Python string. The C code uses BCC's own macros
-              (<code>BPF_HASH</code>, <code>calls.increment</code>), which BCC
-              rewrites before clang sees them.
+              Python, and C inside a Python string. The C code uses BCC's own
+              macros (<code>BPF_HASH</code>, <code>calls.increment</code>),
+              which BCC rewrites before clang sees them.
             </td>
             <td>
               Go. The kernel side is a subset of the language, marked with a
@@ -417,25 +419,30 @@
             <th scope="row">The machine needs</th>
             <td>Python, BCC, LLVM, and usually the kernel headers.</td>
             <td>
-              The one binary that <code>go build</code> made. For reading kernel structs, a kernel that exposes its types (BTF).
+              The one binary that <code>go build</code> made. For reading kernel
+              structs, a kernel that exposes its types (BTF).
             </td>
           </tr>
           <tr>
             <th scope="row">A mistake in the kernel code shows up</th>
             <td>
-              When the tool is started, as a clang error about a line in a string.
+              When the tool is started, as a clang error about a line in a
+              string.
             </td>
             <td>
-              In your editor, since it is Go, and from <code>go2bpf</code> for Go that BPF cannot do, with the file and line.
+              In your editor, since it is Go, and from <code>go2bpf</code> for
+              Go that BPF cannot do, with the file and line.
             </td>
           </tr>
           <tr>
             <th scope="row">Data shared with userland</th>
             <td>
-              Declared in C. Python gets at it through generated <code>ctypes</code>, hence the <code>.value</code>.
+              Declared in C. Python gets at it through generated
+              <code>ctypes</code>, hence the <code>.value</code>.
             </td>
             <td>
-              One Go type, used on both sides. Maps, channels and package-level variables keep their types in the loader.
+              One Go type, used on both sides. Maps, channels and package-level
+              variables keep their types in the loader.
             </td>
           </tr>
           <tr>
