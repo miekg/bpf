@@ -1,6 +1,7 @@
 package compiler
 
 import (
+	"slices"
 	"sort"
 
 	"github.com/cilium/ebpf/asm"
@@ -155,8 +156,8 @@ func (g *fgen) deferCall(d *ssa.Defer) {
 // and is gone back to afterwards; a panic comes here and returns from here.
 func (g *fgen) runDefers() {
 	g.e.label(g.exitLabel())
-	for i := len(g.defers) - 1; i >= 0; i-- {
-		s := g.defers[i]
+	for _, s := range slices.Backward(g.defers) {
+
 		g.pos = s.ins.Pos()
 		skip := g.e.newLabel(g.name)
 		g.emit(asm.LoadMem(asm.R1, asm.R10, s.flag.off, asm.DWord))

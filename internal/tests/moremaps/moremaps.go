@@ -172,7 +172,7 @@ func Lifo(ctx *bpf.XDP) uint32 {
 		}
 	}
 	r := full
-	for i := 0; i < 3; i++ {
+	for range 3 {
 		select {
 		case x := <-Pile:
 			r = r*10 + x

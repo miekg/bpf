@@ -47,7 +47,7 @@ func KernelStructs(spec *btf.Spec, pkg string, want []string) ([]byte, error) {
 		}
 		r := &request{kernel: name, goName: unique(camel(name), goNames)}
 		if listed {
-			for _, f := range strings.Split(list, ",") {
+			for f := range strings.SplitSeq(list, ",") {
 				if f = strings.TrimSpace(f); f != "" {
 					r.fields = append(r.fields, f)
 				}

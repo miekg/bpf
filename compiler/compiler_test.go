@@ -1492,7 +1492,7 @@ func TestStorage(t *testing.T) {
 	// no such hierarchy.
 	self, _ := os.ReadFile("/proc/self/cgroup")
 	path := ""
-	for _, line := range strings.Split(string(self), "\n") {
+	for line := range strings.SplitSeq(string(self), "\n") {
 		if rest, ok := strings.CutPrefix(line, "0::"); ok {
 			path = rest
 		}

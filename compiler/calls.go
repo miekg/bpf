@@ -602,7 +602,6 @@ func (g *fgen) call(v *ssa.Call) {
 			words = append(words, func(r asm.Register) { g.reg(a, r) })
 		case kSlice:
 			for i := range int16(sliceWords) {
-				i := i
 				words = append(words, func(r asm.Register) {
 					if nilSlice(a) {
 						g.emit(asm.Mov.Imm(r, 0))

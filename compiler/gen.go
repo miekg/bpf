@@ -8,6 +8,7 @@ import (
 	"go/types"
 	"math"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"unicode"
@@ -1329,8 +1330,8 @@ func (g *fgen) run() {
 		g.eachLeft(l)
 	}
 	defer func() {
-		for i := len(bodies) - 1; i >= 0; i-- {
-			g.e.toEnd(bodies[i].from, bodies[i].to)
+		for _, bodie := range slices.Backward(bodies) {
+			g.e.toEnd(bodie.from, bodie.to)
 		}
 	}()
 	if len(g.defers) > 0 {

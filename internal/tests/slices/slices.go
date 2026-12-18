@@ -74,7 +74,7 @@ func wipe(p *[4]point, a int) {
 }
 
 func total(s []uint64) (t uint64) {
-	for i := 0; i < len(s); i++ {
+	for i := range s {
 		t += s[i] * uint64(i+1)
 	}
 	return t
