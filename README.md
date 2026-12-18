@@ -2,6 +2,8 @@
 
 > eBPF in C? What am I, a farmer?
 
+See [the website](https://miekg.github.io/bpf/) also.
+
 Write the kernel side of an eBPF program in ordinary Go. `go2bpf` compiles it straight to eBPF instructions.
 There is no C, no LLVM, nor clang. You need "go generate" and "go build".
 

@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>eBPF in pure Go, next to Python and C</title>
+    <title>eBPF in pure Go</title>
     <meta
       name="description"
       content="The same eBPF programs written twice: with BCC in Python and C, and in Go alone with go2bpf."
@@ -276,8 +276,12 @@
   </head>
   <body>
     <header>
-      <h1>eBPF without the C in a string</h1>
+      <h1>eBPF without C</h1>
       <p class="lead">
+        <blockquote>
+            eBPF in C? What am I, a farmer?
+        </blockquote>
+
         An eBPF tool written with BCC is a Python script that has a C program in
         a string. <a href="https://github.com/miekg/bpf">go2bpf</a> compiles Go
         straight to eBPF, so the kernel side, the loader and the types they
