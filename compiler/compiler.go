@@ -48,6 +48,16 @@ type Map struct {
 	ValueSize  uint32
 	MaxEntries uint32
 	Pos        token.Pos
+
+	// Inner describes the maps a map of maps holds; outer is set on that
+	// description and names the map of maps.
+	Inner *Map
+	outer *Map
+
+	// For an array of programs: the type of the functions, and the
+	// programs its declaration puts in it, by slot.
+	Sig   *types.Signature
+	Progs map[uint32]string
 }
 
 // sockAddrHooks are the points a cgroup socket address program can attach
@@ -149,6 +159,14 @@ func (r *Result) CollectionSpec() (*ebpf.CollectionSpec, error) {
 		if m.Type == ebpf.RingBuf {
 			ms.ValueSize = 0 // records are sized per send
 		}
+		if in := m.Inner; in != nil {
+			ms.InnerMap = &ebpf.MapSpec{Name: in.Name, Type: in.Type, KeySize: in.KeySize, ValueSize: in.ValueSize, MaxEntries: in.MaxEntries}
+		}
+		for slot := range m.MaxEntries {
+			if name, ok := m.Progs[slot]; ok {
+				ms.Contents = append(ms.Contents, ebpf.MapKV{Key: slot, Value: name})
+			}
+		}
 		if m.Object != "" {
 			// The kernel wants the types of a per-object map. Its key
 			// is the file descriptor that userland names the object by.
@@ -193,6 +211,10 @@ type compiler struct {
 	btfProg     bool                           // the program being compiled is fentry, fexit, tp_btf or lsm
 	panicResult int64                          // what its entry function returns on a panic
 	kfuncs      map[*ssa.Function]string       // //bpf:kfunc functions and their kernel names
+	globalFn    map[*ssa.Function]bool         // //bpf:global functions, see global.go
+	ctxType     types.Type                     // the context parameter of the program being compiled
+	progType    ebpf.ProgramType               // and its type
+	ctxName     string                         // and what the kernel calls its struct
 	loops       map[*ssa.Function][]*rangeLoop // per program
 	iterLoops   bool                           // range loops of the program being compiled use the iterator
 	panicky     map[*ssa.Function]bool         // see mayPanic
@@ -262,6 +284,7 @@ func Compile(dir string) (*Result, error) {
 
 		sources:   map[string][]string{},
 		kfuncs:    map[*ssa.Function]string{},
+		globalFn:  map[*ssa.Function]bool{},
 		loops:     map[*ssa.Function][]*rangeLoop{},
 		panicky:   map[*ssa.Function]bool{},
 		sliceMemo: map[sliceKey]*sliceInfo{},
@@ -317,6 +340,14 @@ func Compile(dir string) (*Result, error) {
 					if obj, ok := pkg.TypesInfo.Defs[d.Name].(*types.Func); ok {
 						if fn := prog.FuncValue(obj); fn != nil {
 							c.kfuncs[fn] = name
+						}
+					}
+					continue
+				}
+				if kind == "global" {
+					if obj, ok := pkg.TypesInfo.Defs[d.Name].(*types.Func); ok {
+						if fn := prog.FuncValue(obj); fn != nil {
+							c.globalFn[fn] = true
 						}
 					}
 					continue
@@ -420,6 +451,7 @@ func Compile(dir string) (*Result, error) {
 		c.compileProgram(fn, p)
 		res.Progs = append(res.Progs, p)
 	}
+	c.checkProgSlots(res)
 	if len(entries) == 0 {
 		c.errorf(token.NoPos, "%s: no function has a //bpf: directive (is the file tagged //go:build %s?)", pkg.PkgPath, Tag)
 	}
@@ -471,7 +503,7 @@ func (c *compiler) collectVars(d *ast.GenDecl, res *Result) {
 			switch t := obj.Type().Underlying().(type) {
 			case *types.Map:
 				m := &Map{Name: obj.Name(), Type: ebpf.Hash, Key: t.Key(), Value: t.Elem(), MaxEntries: 1024, Pos: name.Pos()}
-				lru, array, lpm := false, false, false
+				lru, array, lpm, bloom := false, false, false, false
 				for _, dir := range dirs {
 					switch dir {
 					case "lru":
@@ -482,13 +514,20 @@ func (c *compiler) collectVars(d *ast.GenDecl, res *Result) {
 						array = true
 					case "lpm":
 						lpm = true
+					case "bloom":
+						bloom = true
 					default:
-						c.errorf(name.Pos(), "unknown map directive //bpf:%s (want lru, percpu, array or lpm)", dir)
+						c.errorf(name.Pos(), "unknown map directive //bpf:%s (want lru, percpu, array, lpm or bloom)", dir)
 					}
 				}
+				inner, nested := t.Elem().Underlying().(*types.Map)
 				switch {
-				case array && (lru || lpm), lpm && (lru || m.PerCPU):
+				case array && (lru || lpm), lpm && (lru || m.PerCPU), bloom && len(dirs) > 1, nested && (lru || lpm || bloom || m.PerCPU):
 					c.errorf(name.Pos(), "map %s: these //bpf: directives cannot be combined", m.Name)
+				case bloom:
+					c.bloomMap(m, t)
+				case nested:
+					c.mapOfMaps(m, inner, array)
 				case array:
 					// A fixed number of slots indexed 0..n-1, all present
 					// from the start.
@@ -527,13 +566,21 @@ func (c *compiler) collectVars(d *ast.GenDecl, res *Result) {
 				} else if !c.plain(m.Key) {
 					c.errorf(name.Pos(), "map %s: key type %s must be made of integers, bools, arrays and structs only", m.Name, m.Key)
 				}
-				if !c.plain(m.Value) {
+				if m.Inner == nil && !c.plain(m.Value) {
 					c.errorf(name.Pos(), "map %s: value type %s must be made of integers, bools, arrays and structs only (or a pointer to such a struct)", m.Name, t.Elem())
 				}
 				m.KeySize = uint32(c.sizes.Sizeof(m.Key))
 				m.ValueSize = uint32(c.sizes.Sizeof(m.Value))
 				if capacity > 0 {
 					m.MaxEntries = uint32(capacity)
+				}
+				switch {
+				case m.Type == ebpf.BloomFilter:
+					// What the program sees as the key is the value to
+					// the kernel, and there is no key.
+					m.KeySize, m.ValueSize = 0, m.KeySize
+				case m.Inner != nil:
+					m.ValueSize = 4 // the inner map, as a file descriptor
 				}
 				if m.Object != "" {
 					// From userland the key is a file descriptor. There
@@ -552,6 +599,28 @@ func (c *compiler) collectVars(d *ast.GenDecl, res *Result) {
 				if capacity <= 0 {
 					capacity = 1024
 				}
+				for _, dir := range dirs {
+					switch dir {
+					case "queue":
+						m.Type = ebpf.Queue
+					case "stack":
+						m.Type = ebpf.Stack
+					default:
+						c.errorf(name.Pos(), "unknown channel directive //bpf:%s (want queue or stack)", dir)
+					}
+				}
+				if m.Type != ebpf.RingBuf {
+					if len(dirs) > 1 {
+						c.errorf(name.Pos(), "channel %s: these //bpf: directives cannot be combined", m.Name)
+					}
+					if m.ValueSize == 0 {
+						c.errorf(name.Pos(), "channel %s: a queue of values without a size", m.Name)
+					}
+					m.MaxEntries = uint32(capacity)
+					c.maps[obj] = m
+					res.Maps = append(res.Maps, m)
+					continue
+				}
 				// A ring buffer is sized in bytes: a power of two and a
 				// multiple of the page size. Each record carries an 8 byte
 				// header and is padded to 8 bytes.
@@ -564,6 +633,14 @@ func (c *compiler) collectVars(d *ast.GenDecl, res *Result) {
 				c.maps[obj] = m
 				res.Maps = append(res.Maps, m)
 			default:
+				if m := c.specialMap(obj, name, capacity, vs, i); m != nil {
+					if len(dirs) > 0 {
+						c.errorf(name.Pos(), "%s: this kind of variable takes no //bpf: directive", m.Name)
+					}
+					c.maps[obj] = m
+					res.Maps = append(res.Maps, m)
+					continue
+				}
 				// var stacks = bpf.NewStackMap(n)
 				n, ok := obj.Type().(*types.Named)
 				if !ok || n.Obj().Pkg() == nil || n.Obj().Pkg().Path() != BPFPkg || n.Obj().Name() != "StackMap" {
@@ -850,6 +927,12 @@ func (c *compiler) compileProgram(entry *ssa.Function, p *Program) {
 		c.iterLoops = false
 	}
 	c.loops = map[*ssa.Function][]*rangeLoop{}
+	c.panicky = map[*ssa.Function]bool{}
+	c.progType = p.Type
+	c.ctxType, c.ctxName = nil, ctxNames[p.Type]
+	if len(entry.Params) > 0 {
+		c.ctxType = entry.Params[0].Type()
+	}
 	e := &emitter{alias: map[string]string{}}
 	// A function is compiled once for every combination of slice kinds it
 	// is called with; see slices.go.

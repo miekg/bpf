@@ -34,10 +34,12 @@ import (
 	"github.com/miekg/bpf/internal/tests/closures"
 	"github.com/miekg/bpf/internal/tests/deferred"
 	"github.com/miekg/bpf/internal/tests/each"
+	"github.com/miekg/bpf/internal/tests/global"
 	"github.com/miekg/bpf/internal/tests/lang"
 	"github.com/miekg/bpf/internal/tests/loops"
 	"github.com/miekg/bpf/internal/tests/maps"
 	"github.com/miekg/bpf/internal/tests/maptypes"
+	"github.com/miekg/bpf/internal/tests/moremaps"
 	"github.com/miekg/bpf/internal/tests/panics"
 	"github.com/miekg/bpf/internal/tests/resize"
 	"github.com/miekg/bpf/internal/tests/skb"
@@ -613,6 +615,22 @@ func TestUnsupported(t *testing.T) {
 		"strings cannot be joined",
 		"bad.go:97:4: a string cannot be stored",
 		"only a slice of bytes can be converted to a string",
+		"receiving from queue would wait until there is something in it",
+		"map set: nothing can be taken out of a //bpf:bloom set",
+		"map set: the kernel cannot go through the entries of this kind of map",
+		"map notASet: a //bpf:bloom map is a set, map[K]struct{}",
+		"map nested: the maps in a map of maps are put there from userland",
+		"map nested: the kernel cannot go through a map that comes out of a map of maps",
+		"stages: a program in an array can only be called from the function of the program itself",
+		"stages: the call does not come back, so its result can only be returned",
+		"stages: a test of a program slot against nil must be followed at once by the call",
+		"helpers: slot 1: notAProgram is not a program",
+		"//bpf:global gSlice: parameter b is a slice, which the kernel cannot check a caller against",
+		"//bpf:global gText: parameter s is a string",
+		"//bpf:global gPointers: parameter c must point to integers, arrays or structs of them",
+		"//bpf:global gKernel: parameter t points into the kernel",
+		"//bpf:global gMany: a global function has at most five parameters",
+		"//bpf:global gResult: a result of a global function is an integer, an array or a struct of them, not []byte",
 	} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("missing error %q", want)
@@ -1781,4 +1799,214 @@ func TestClosures(t *testing.T) {
 		t.Errorf("%d panics and %d different results in 3000 runs", panics, len(results))
 	}
 	same(t, "deferred literals run", get[uint64](v, "Calls"), closures.Calls)
+}
+
+// TestGlobal runs //bpf:global functions in the kernel and as plain Go, and
+// checks that the kernel took them as global functions.
+func TestGlobal(t *testing.T) {
+	r, coll := load(t, "../internal/tests/global")
+	prog := coll.Programs["Run"]
+	v := newVars(t, r, coll)
+	stats := rt.NewMap[uint32, global.Stat](coll.Maps["Stats"])
+	global.Stats = map[uint32]global.Stat{}
+
+	globals := map[string]bool{}
+	for _, f := range r.Progs[0].Funcs {
+		if f.Global {
+			globals[f.Name] = true
+		}
+	}
+	for _, name := range []string{"triple", "account", "swap", "peek", "mix", "fill"} {
+		if !globals[name] {
+			t.Errorf("%s was not compiled as a global function", name)
+		}
+	}
+	if globals["fold"] || globals["Run"] {
+		t.Errorf("fold and Run are not global: %v", globals)
+	}
+
+	rng := rand.New(rand.NewSource(23))
+	panics, results := 0, map[uint32]bool{}
+	for range 3000 {
+		pkt := make([]byte, 8+rng.Intn(120))
+		rng.Read(pkt[:8])
+		got, _, err := prog.Test(append(pkt, make([]byte, 14)...)[:max(len(pkt), 14)])
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := func() (ret uint32) {
+			defer func() {
+				if recover() != nil {
+					ret = 0
+				}
+			}()
+			return uint32(global.Run(bpf.NewXDP(bytes.Clone(pkt))))
+		}()
+		if got != want {
+			t.Fatalf("packet %x: kernel returned %#x, Go %#x", pkt[:8], got, want)
+		}
+		if want == 0 {
+			panics++
+		}
+		results[want] = true
+	}
+	if panics < 100 || panics > 2500 || len(results) < 400 {
+		t.Errorf("%d panics and %d different results in 3000 runs", panics, len(results))
+	}
+	same(t, "calls of peek", get[uint64](v, "Calls"), global.Calls)
+	for k := range uint32(4) {
+		got, _ := stats.Get(k)
+		if want := global.Stats[k]; got != want {
+			t.Errorf("Stats[%d] = %+v in the kernel, %+v in Go", k, got, want)
+		}
+	}
+}
+
+// TestMoreMaps runs queues, a bloom filter, maps of maps, tail calls and
+// redirect maps in the kernel and as plain Go.
+func TestMoreMaps(t *testing.T) {
+	r, coll := load(t, "../internal/tests/moremaps")
+	prog := coll.Programs["Run"]
+	v := newVars(t, r, coll)
+
+	// What userland sets up, on both sides.
+	tenants := rt.NewMapOfMaps[uint32, moremaps.Flow, uint64](coll.Maps["Tenants"], nil)
+	slots := rt.NewMapOfMaps[uint32, uint32, moremaps.Stat](coll.Maps["Slots"], nil)
+	spec, err := r.CollectionSpec()
+	must(t, err)
+	tenants = rt.NewMapOfMaps[uint32, moremaps.Flow, uint64](coll.Maps["Tenants"], spec.Maps["Tenants"].InnerMap)
+	slots = rt.NewMapOfMaps[uint32, uint32, moremaps.Stat](coll.Maps["Slots"], spec.Maps["Slots"].InnerMap)
+	inner := map[uint32]*rt.Map[moremaps.Flow, uint64]{}
+	for _, id := range []uint32{0, 2} {
+		m, err := tenants.New(id, 64)
+		must(t, err)
+		inner[id] = m
+		moremaps.Tenants[id] = map[moremaps.Flow]uint64{}
+	}
+	stats := map[uint32]*rt.Map[uint32, moremaps.Stat]{}
+	for _, id := range []uint32{1, 3} {
+		m, err := slots.New(id, 8)
+		must(t, err)
+		stats[id] = m
+		moremaps.Slots[id] = map[uint32]*moremaps.Stat{}
+	}
+	ports := rt.NewMap[uint32, uint32](coll.Maps["Ports"])
+	must(t, ports.Put(2, 1)) // the loopback interface
+	must(t, ports.Put(6, 1))
+	moremaps.Ports.Set(2, 1)
+	moremaps.Ports.Set(6, 1)
+	cpus := rt.NewMap[uint32, uint32](coll.Maps["CPUs"])
+	must(t, cpus.Put(0, 64))
+	moremaps.CPUs.Set(0, 64)
+
+	stages := rt.NewProgArray(coll.Maps["Stages"])
+	rng := rand.New(rand.NewSource(29))
+	results := map[uint32]int{}
+	for i := range 6000 {
+		switch i {
+		case 2000: // a program put in from userland, and one taken out
+			must(t, stages.Set(3, coll.Programs["Even"]))
+			moremaps.Stages[3] = moremaps.Even
+		case 4000:
+			must(t, stages.Clear(1))
+			moremaps.Stages[1] = nil
+		}
+		pkt := make([]byte, 16+rng.Intn(40))
+		rng.Read(pkt[:6])
+		got, _, err := prog.Test(pkt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := func() (ret uint32) {
+			defer func() {
+				if recover() != nil {
+					ret = 0
+				}
+			}()
+			return moremaps.Run(bpf.NewXDP(bytes.Clone(pkt)))
+		}()
+		if got != want {
+			t.Fatalf("run %d, packet %x: kernel returned %d, Go %d", i, pkt[:6], got, want)
+		}
+		results[want]++
+	}
+	// Every branch was taken, the panic of an empty slot included.
+	for _, want := range []uint32{0, 1, 2, 3, 4, 5, 8, 9, 11, 12, 13, 19, 20, 21, bpf.XDPRedirect} {
+		if results[want] == 0 {
+			t.Errorf("no run returned %d", want)
+		}
+	}
+	if len(results) < 300 {
+		t.Errorf("only %d different results", len(results))
+	}
+	same(t, "jobs dropped", get[uint64](v, "Dropped"), moremaps.Dropped)
+	same(t, "handed over", get[uint64](v, "Handed"), moremaps.Handed)
+
+	// The same contents on both sides, seen from userland.
+	for id, m := range inner {
+		n := 0
+		for f, c := range m.All() {
+			n++
+			if moremaps.Tenants[id][f] != c {
+				t.Errorf("Tenants[%d][%v] = %d in the kernel, %d in Go", id, f, c, moremaps.Tenants[id][f])
+			}
+		}
+		if n != len(moremaps.Tenants[id]) || n == 0 {
+			t.Errorf("Tenants[%d] has %d entries in the kernel, %d in Go", id, n, len(moremaps.Tenants[id]))
+		}
+		if again, ok := tenants.Get(id); !ok {
+			t.Errorf("Tenants[%d] is not there from userland", id)
+		} else {
+			again.Raw().Close()
+		}
+	}
+	for id, m := range stats {
+		for k, st := range m.All() {
+			if w := moremaps.Slots[id][k]; w == nil || *w != st {
+				t.Errorf("Slots[%d][%d] = %+v in the kernel, %+v in Go", id, k, st, w)
+			}
+		}
+	}
+	jobs := rt.NewQueue[moremaps.Job](coll.Maps["Jobs"])
+	for {
+		j, ok := jobs.Pop()
+		var w moremaps.Job
+		wok := false
+		select {
+		case w = <-moremaps.Jobs:
+			wok = true
+		default:
+		}
+		if ok != wok || j != w {
+			t.Fatalf("the queue holds %+v (%v) in the kernel, %+v (%v) in Go", j, ok, w, wok)
+		}
+		if !ok {
+			break
+		}
+	}
+	must(t, jobs.Push(moremaps.Job{ID: 7}))
+	if j, ok := jobs.Peek(); !ok || j.ID != 7 {
+		t.Errorf("Peek after Push: %+v, %v", j, ok)
+	}
+	// The stack: 5 did not fit, then 4, 3 and 2 come out; 1 is left.
+	got, _, err := coll.Programs["Lifo"].Test(make([]byte, 16))
+	must(t, err)
+	same(t, "what the stack gave back", got, uint32(5432))
+	pile := rt.NewQueue[uint32](coll.Maps["Pile"])
+	if x, ok := pile.Pop(); !ok || x != 1 {
+		t.Errorf("left on the stack: %d, %v", x, ok)
+	}
+	if _, ok := pile.Pop(); ok {
+		t.Errorf("the stack is not empty")
+	}
+	seen := rt.NewBloom[moremaps.Flow](coll.Maps["Seen"])
+	for f := range moremaps.Seen {
+		if !seen.Has(f) {
+			t.Errorf("%v is in the set in Go and not in the kernel", f)
+		}
+	}
+	must(t, seen.Add(moremaps.Flow{Src: 99, Dst: 99}))
+	if !seen.Has(moremaps.Flow{Src: 99, Dst: 99}) || seen.Has(moremaps.Flow{Src: 98, Dst: 99}) {
+		t.Errorf("the set from userland: added value missing, or one that was never added found")
+	}
 }

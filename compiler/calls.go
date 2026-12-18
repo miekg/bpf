@@ -461,9 +461,20 @@ func (g *fgen) call(v *ssa.Call) {
 				g.storageDelete(m, com.Args[1])
 				return
 			}
+			if m.Type == ebpf.BloomFilter {
+				g.errorf("map %s: nothing can be taken out of a //bpf:bloom set", m.Name)
+				return
+			}
+			if m.Inner != nil {
+				g.errorf("map %s: the maps in a map of maps are taken out from userland", m.Name)
+				return
+			}
+			// Deleting from a nil map does nothing, as in Go.
+			absent := g.e.newLabel(g.name)
 			g.ptrTo(com.Args[1], asm.R2)
-			g.mapPtr(m, asm.R1)
+			g.mapArg(m, com.Args[0], asm.R1, absent)
 			g.emit(asm.FnMapDeleteElem.Call())
+			g.e.label(absent)
 		case "min", "max":
 			// The first value, replaced by each later one that is
 			// smaller (or larger).
@@ -504,6 +515,14 @@ func (g *fgen) call(v *ssa.Call) {
 		return
 	}
 	callee := com.StaticCallee()
+	if t := g.tails[v]; t != nil {
+		// Nothing of this function is left to do once the other program
+		// runs, so what it holds is given up first.
+		g.loopLeave(nil)
+		g.tailCall(t, com.Args[0])
+		g.emit(asm.Ja.Label(g.panicLabel())) // an empty slot: calling nil
+		return
+	}
 	if callee == nil {
 		g.errorf("calls through function values are not supported in BPF")
 		return

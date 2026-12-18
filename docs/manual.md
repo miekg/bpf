@@ -406,6 +406,8 @@ A directive in the comment above the map selects another kind:
 | `//bpf:array`                    | array                | keys are `uint32` indexes `0..n-1`, all present from the start |
 | `//bpf:array` and `//bpf:percpu` | per-CPU array        |                                                                |
 | `//bpf:lpm`                      | longest prefix match | see below                                                      |
+| `//bpf:bloom`                    | bloom filter         | a set, `map[K]struct{}`; see below                             |
+| none, on a `map[K]map[K2]V`      | map of maps          | see "Maps of maps"; `//bpf:array` makes the outer one an array |
 
 **Per-CPU maps** make counters exact without atomics: a program only touches the value of the CPU it runs on.
 Userland gets an `*rt.PerCPUMap[K, V]` whose `Get` and `All` return a slice with one value per CPU; `rt.Sum`
@@ -429,6 +431,44 @@ hop, ok := routes[Prefix{Bits: 32, Addr: addr}] // finds e.g. 10.1.0.0/16
 ```
 
 Userland stores prefixes with `objs.Routes.Put(Prefix{Bits: 16, …}, hop)`.
+
+**Bloom filters** are sets that can only grow and that answer "definitely not in it" or "probably in it".
+They are written as Go's set, and take little memory for what they hold:
+
+```go
+//bpf:bloom
+var seen = make(map[Flow]struct{}, 100_000)
+
+seen[f] = struct{}{}             // add
+if _, ok := seen[f]; !ok { … }   // certainly new
+```
+
+`delete` and `range` do not work on one. Userland gets an `*rt.Bloom[Flow]` with `Add` and `Has`. Run as
+plain Go the set is exact, so a test never sees the false "probably in it" that the kernel can give.
+
+### Maps of maps
+
+A map whose values are maps is a map of maps: one map per tenant, per interface, per configuration version.
+
+```go
+var perTenant = make(map[uint32]map[Flow]uint64, 64)
+
+flows := perTenant[id]
+if flows == nil {
+	return bpf.XDPPass       // no map for this tenant
+}
+flows[f]++
+```
+
+- The kernel side looks an inner map up and then uses it like any other: read, assign, `delete`, and
+  `map[K2]*V` for values changed in place. It cannot be ranged over.
+- The inner maps are **made and put in from userland**: `objs.PerTenant.New(id, size)` makes one and returns
+  its `*rt.Map[Flow, uint64]`; `Put`, `Get` and `Delete` do the rest. Swapping a whole map with one `Put` is
+  how a new configuration goes in at once.
+- A missing inner map is `nil`, and behaves like a nil map in Go: reading finds nothing, `delete` does
+  nothing, and assigning to an entry panics.
+- The inner maps are hash maps. `//bpf:array` on the declaration makes the outer map an array indexed by
+  `uint32`.
 
 ### Maps keyed by a kernel object
 
@@ -500,7 +540,8 @@ The kernel has no list of the objects that have a value, so there is no `All`: `
 var events = make(chan Event, 1024)
 ```
 
-A package-level channel becomes a ring buffer with room for that many elements. Kernel code can only send:
+A package-level channel becomes a ring buffer with room for that many elements. Kernel code can only send
+on it (a channel that both sides send on and receive from is a queue, below):
 
 ```go
 events <- ev            // dropped if the buffer is full
@@ -513,6 +554,85 @@ default:
 ```
 
 Userland gets `objs.Events`, a real `<-chan Event`. It is closed by `objs.Close()`.
+
+### Queues and stacks
+
+A channel marked `//bpf:queue` is not a ring buffer to userland but a queue that **both sides** put values in
+and take values out of: work handed from userland to the kernel, or from one program to a later one.
+
+```go
+//bpf:queue
+var jobs = make(chan Job, 256)
+
+jobs <- j                // dropped if the queue is full; select notices, as above
+
+select {                 // take one out, if there is one
+case j := <-jobs:
+	…
+default:
+}
+```
+
+Receiving is always written as a `select` with a `default`: a plain `j := <-jobs` would wait for a value in
+Go, and a BPF program cannot wait. Userland gets an `*rt.Queue[Job]` with `Push`, `Pop` and `Peek`.
+
+`//bpf:stack` is the same with the newest value coming out first. Go has no such channel: run as plain Go a
+stack hands values back oldest first, like any channel.
+
+### Arrays of programs (tail calls)
+
+A package-level array of functions with the signature of a program holds programs, and calling a slot hands
+over to the program in it: that program runs with the same context, and what it returns is the result of the
+whole run. This is BPF's tail call. It is how a long program is cut into stages that are each verified on
+their own, and how userland replaces a part of a running program.
+
+```go
+var stages = [4]func(*bpf.XDP) uint32{1: parseV4, 2: parseV6}
+
+//bpf:xdp
+func entry(ctx *bpf.XDP) uint32 {
+	…
+	if next := stages[proto]; next != nil {
+		return next(ctx)
+	}
+	return bpf.XDPPass       // nothing in that slot
+}
+
+//bpf:xdp
+func parseV4(ctx *bpf.XDP) uint32 { … }
+```
+
+- The call is written `return stages[i](ctx)`, in the function of the program itself, with the program's
+  context. The call does not come back, so it cannot be anywhere Go would expect it to.
+- A slot can be empty. Calling it without the test, `return stages[i](ctx)`, is calling nil: a panic, which
+  ends the program with 0. With the test, the program goes on behind the `if`. The test and the call belong
+  together as shown: BPF cannot look into a slot, it can only try the call.
+- The declaration can fill slots with programs of the package, and the generated `Load` puts them in.
+  Userland changes them with `objs.Stages.Set(slot, objs.ParseV6)` and `Clear(slot)`, also while the
+  programs run.
+- A program cannot be listed in an array that it calls itself: Go rejects that as an initialization cycle.
+  Put it in from userland.
+- The programs of one array are of one kind. A program that uses `defer` cannot hand over, and the kernel
+  stops a chain after 33 hand-overs.
+- Package-level variables and maps are shared between the stages, which is how they pass each other what
+  they found; the stack is not.
+
+### Redirecting packets
+
+An XDP program sends a packet somewhere else through one of three maps of package `bpf`:
+
+```go
+var ports = bpf.NewDevMap(64)    // out of another network interface
+var cpus  = bpf.NewCPUMap(16)    // to another CPU, which runs the network stack on it
+var socks = bpf.NewXSKMap(16)    // to an AF_XDP socket in userland
+
+return ports.Redirect(slot, bpf.XDPPass)
+```
+
+`Redirect` returns `bpf.XDPRedirect` when the slot is in use, which the program returns in turn, and
+otherwise its second argument. Userland fills the slots through an `*rt.Map[uint32, uint32]`: an interface
+index for a `DevMap`, a queue length for the CPU that a `CPUMap` slot stands for, and the file descriptor of
+a socket for the receive queue that an `XSKMap` slot stands for.
 
 ### Package-level variables
 
@@ -871,7 +991,8 @@ nothing in the loop that can panic.
 - Strings: constants and strings made of bytes, compared with `==` and `!=`, indexed and sliced; see section
   4.
 - Functions and methods (pointer and value receivers), generics, any number of arguments and results, structs
-  and arrays passed and returned by value.
+  and arrays passed and returned by value. `//bpf:global` has the kernel verify a function on its own; see
+  "Global functions" below.
 - Function literals, also ones that use the variables around them, as long as they are called or deferred in
   the function that makes them; see "Function literals" below.
 - `==` and `!=` on structs and arrays.
@@ -892,9 +1013,9 @@ nothing in the loop that can panic.
 | `append`, `make([]T, n)` with a variable `n`, slices stored in structs or maps | a fixed-size array, and slices of it           |
 | local maps and channels                                                        | package-level ones                             |
 | `len(m)`                                                                       | count in a `range` over the map, or in userland |
-| function values: a function or literal that is stored, passed on or returned  | call it where it is; see "Function literals"   |
+| function values: a function or literal that is stored, passed on or returned  | call it where it is; see "Function literals". An array of programs is the exception: section 3 |
 | `defer` in a loop, `recover`                                                   | see "defer" below                              |
-| goroutines, receiving from a channel, `select` beyond the send-or-default form | none: a program runs to completion             |
+| goroutines, a receive that waits, `select` with more than one case            | none: a program runs to completion. A `//bpf:queue` channel can be received from in a `select` with a `default` |
 | interfaces, type switches                                                      | concrete types, generics                       |
 | floating point                                                                 | integers                                       |
 | recursion                                                                      | a bounded loop                                 |
@@ -967,6 +1088,52 @@ defer func() {
 - A literal in a literal works, and can use variables of both functions around it.
 - Slices and strings, the packet among them, can be used in a literal but not assigned to there:
   `pkt[i]` yes, `pkt = pkt[1:]` no.
+
+### Global functions
+
+The verifier checks an ordinary function again for every place it is called from, with everything it knows
+about the arguments at that place. That is what lets a function take the packet, and it is also why a large
+program can run into the verifier's limit of a million instructions: a parser called from five places is
+verified five times, or more.
+
+A function marked `//bpf:global` is verified **once**, on its own. The kernel then only knows the types of
+its parameters, and at a call only checks the arguments against those types:
+
+```go
+type State struct {
+	Flows uint64
+	Last  [16]byte
+}
+
+//bpf:global
+func account(ctx *bpf.XDP, st *State, proto uint32) uint32 {
+	pkt := ctx.Packet()
+	…
+}
+
+n := account(ctx, &st, 17)
+```
+
+It is called like any other function. What can cross the call is limited to what the kernel can describe:
+
+- **Parameters** are integers, the program's context (`ctx`), and pointers to integers, arrays, and structs
+  of those; a struct or array can also be passed by value. No slices or strings (pass a pointer to an
+  array, or the context and take the packet again), no pointers to `//bpf:kernel` structs, and no struct
+  with a pointer in it.
+- **Results** are integers, arrays and structs of those; several results are fine.
+- At most five parameters, and four if the function has more than one result, a result that is not an
+  integer, or can panic. Put them in a struct otherwise.
+- **The verifier forgets across the call.** What a pointer parameter points to and what the function returns
+  are, to the caller, any number at all. An index that comes back from a global function needs its bounds
+  check (the compiler adds Go's, as always), and a length that was checked before the call is not known to
+  the callee: it checks again.
+- A nil pointer for a parameter is a panic at the start of the function.
+- A global function is still compiled once for every program that uses it, so it can take the context of
+  only one kind of program.
+
+Use it for the big, self-contained parts of a program that are called from several places. Small helpers are
+better left alone: the verifier learns more from an ordinary function. Needs Linux 5.12; a context
+parameter in tracepoint, `tp_btf`, `fentry`, `fexit` and `lsm` programs needs Linux 6.8.
 
 ### defer
 
@@ -1124,9 +1291,13 @@ On a function, as listed in section 2: `xdp`, `tc`, `cgroup_skb`, `cgroup_sock_a
 `raw_tracepoint`, `tp_btf`, `kprobe`, `kretprobe`, `fentry`, `fexit`, `lsm`, `uprobe`, `uretprobe`,
 `perf_event`.
 
-On a package-level map: `lru`, `percpu`, `array`, `lpm`.
+On a package-level map: `lru`, `percpu`, `array`, `lpm`, `bloom`.
+
+On a package-level channel: `queue`, `stack`.
 
 On a function that stands for a function of the kernel: `kfunc [name]`.
+
+On a function the kernel is to verify on its own: `global`.
 
 On a struct type: `kernel name`.
 
@@ -1153,6 +1324,7 @@ Anywhere in the package: `license X`.
 | `StackID(ctx, &stacks, flags)`                                   | the id of the current stack trace                          |
 | `SendSignal(sig)`                                                | sends a signal to the current task                         |
 | `Redirect(ifindex, flags)`                                       | the verdict that sends the packet out of another interface |
+| `ports.Redirect(slot, fallback)` on a `DevMap`, `CPUMap`, `XSKMap` | the same through a map; see "Redirecting packets"        |
 | `Printf(format, values…)`                                        | debug output                                               |
 
 Which helpers a program may call depends on its type; the verifier says `unknown func` otherwise. The tracing
@@ -1183,6 +1355,10 @@ helpers (pid, comm, task, probe reads, stacks) are for tracing programs; `Redire
 | `Storage[V]`              | a map keyed by a kernel object: `Get(fd)`, `Put`, `Delete`, `Process(pid)`, `File(f)` |
 | `PidFD(pid)`              | a descriptor that names a process in a `Storage` of tasks |
 | `StackMap`                | `Lookup(id)`, `Delete(id)`                   |
+| `Queue[T]`                | a `//bpf:queue` or `//bpf:stack` channel: `Push`, `Pop`, `Peek` |
+| `Bloom[K]`                | a `//bpf:bloom` set: `Add`, `Has`            |
+| `MapOfMaps[K, K2, V]`     | `New(k, size)`, `Put`, `Get`, `Delete`       |
+| `ProgArray`               | an array of programs: `Set(slot, prog)`, `Clear(slot)` |
 | `Trace()`                 | opens the trace pipe                         |
 | `AttachProfile(prog, hz)` | attaches a perf event program to a CPU clock |
 
@@ -1203,6 +1379,10 @@ The compiler targets recent kernels. Features and the first Linux release that h
 | `range` over a map                                             | 5.13          |
 | `//bpf:lsm`                                                    | 5.7, with `CONFIG_BPF_LSM` and `bpf` in `lsm=` |
 | maps keyed by a kernel object                                  | 5.11 for tasks, 6.2 for cgroups; see section 3 |
+| `//bpf:global` functions                                       | 5.12; with the context of a tracepoint, tp_btf, fentry, fexit or lsm program 6.8 |
+| queues and stacks, maps of maps, redirect maps                 | 4.20 or older |
+| `//bpf:bloom`                                                  | 5.16          |
+| arrays of programs called from a program with other functions  | 5.10 on amd64, 6.0 on arm64 |
 | kernel functions (`//bpf:kfunc`)                               | 5.13; most of them are newer, the number iterator is 6.4 |
 
 The tests have been run on Linux 6.18 on amd64. Other kernels and arm64 are covered by the CI workflow but had

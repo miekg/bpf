@@ -40,6 +40,9 @@ for each. There is no optimiser. Most of the design is about producing code the 
 | `compiler/kernel.go`   | `go2bpf -kernel`: Go declarations of kernel structs, from the kernel's BTF. |
 | `compiler/storage.go`  | Maps keyed by a kernel object: the storage helpers, and BTF from `go/types`. |
 | `compiler/closures.go` | Function literals that use the variables around them. |
+| `compiler/global.go`   | `//bpf:global` functions, which the kernel verifies on their own. |
+| `compiler/maptypes.go` | Queues and stacks, bloom filters, maps of maps, redirect maps. |
+| `compiler/tailcall.go` | Arrays of programs and the tail calls into them. |
 | `compiler/each.go`     | `range` over a map: the body as a function the kernel calls for every entry. |
 | `compiler/iter.go`     | Range loops as the kernel's number iterator. |
 | `compiler/defer.go`    | `defer`: flags and saved arguments per statement, and the exit that runs what is due. |
@@ -478,6 +481,27 @@ four and R5 points to a block in the caller's frame holding the rest.
 
 The callee has its own R6–R9 (the kernel saves them), so register homes survive calls with no work.
 
+### Global functions
+
+`//bpf:global` (`global.go`) changes very little of the above: the function is compiled and called as any
+other. What changes is what the kernel is told. `rt.Func.Global` gives the function global linkage in the
+type information, and its `rt.Param`s say what each word is, since that is all the verifier has to go on
+when it checks the function by itself: a number, the context (`Ctx`: a pointer to a struct with the
+kernel's name for the context of this program type, or, where there is none, a `void *` tagged `arg:ctx`),
+or a pointer to `Size` bytes of memory. A struct passed by value and the hidden result pointer are pointers
+to memory too, which is why both keep working.
+
+Three things follow from the kernel knowing nothing else:
+
+- A pointer to memory may be nil as far as the kernel is concerned, so `globalParams` compiles a check of
+  each one before the parameters are taken. A nil pointer returns the panic status, which makes every such
+  function one that `mayPanic` (and so `panicky` is reset for each program: it depends on which parameter
+  is the context).
+- A number parameter is narrowed to its Go type on entry. An ordinary function relies on the caller having
+  done that.
+- The caller's copy of whatever a pointer points to is unknown after the call, so only plain memory is
+  allowed there and in the results.
+
 ### Intrinsics
 
 Before treating a call as a user function, `call` looks the callee up in the `intrinsics` table in `calls.go`,
@@ -510,7 +534,31 @@ that the error has a Go position.
   ignores that value for an object that already has one, so `v` is copied into the result as well.
 - `delete(m, obj)` → `bpf_task_storage_delete`.
 
-The kernel refuses to make such a map without type information, so `Result.CollectionSpec` builds BTF for the
+The less common kinds are in `maptypes.go`, and each borrows the Go construct that is nearest:
+
+- A `//bpf:queue` or `//bpf:stack` channel: `ch <- v` → `bpf_map_push_elem`, and a `select` with one receive
+  and a `default` → `bpf_map_pop_elem` straight into the value's place in the select's result tuple.
+- A `//bpf:bloom` `map[K]struct{}`: assignment → `bpf_map_push_elem`, the comma-ok lookup →
+  `bpf_map_peek_elem` on a copy of the key (the kernel declares that it may write there). To the kernel the
+  Go key is the value and there is no key.
+- `map[K]map[K2]V` is a hash (or array) of maps; `Map.Inner` describes the inner maps. A lookup in the outer
+  map gives a pointer to a map, which is the one case of a map as a value: `kHandle` values take a word,
+  `innerOf` finds the outer map from the `ssa.Lookup` the value comes from, and `mapArg` puts either a
+  `LoadMapPtr` or that pointer in the helper's argument, with the nil check the verifier wants. On nil a read
+  skips the helper, as does `delete`, and an update panics.
+- `bpf.DevMap`, `CPUMap` and `XSKMap` variables are found by their type (`specialMap`), like `bpf.StackMap`.
+  Their `Redirect` method is an intrinsic for `bpf_redirect_map`.
+
+An array of functions is a program array (`tailcall.go`). `stages[i](ctx)` is an `IndexAddr`, a load and a
+call through the loaded value in SSA; `findTails` matches that shape, skips the first two, and the call
+becomes `bpf_tail_call` followed by a jump to the panic exit, since coming back means the slot was empty. Any
+iterator the function holds is destroyed first, as the verifier insists. `if f := stages[i]; f != nil {
+return f(ctx) }` cannot be compiled as a test followed by a call, because nothing can read a slot. Instead
+the branch itself becomes the tail call and falls through to the nil successor; the block with the call is
+then unreachable and is left out (`dead`), which is why it may hold nothing else. The slots a declaration
+fills in go to `MapSpec.Contents` by program name, which cilium/ebpf resolves when loading.
+
+The kernel refuses to make a per-object map without type information, so `Result.CollectionSpec` builds BTF for the
 value from `go/types` (`btfOf`), where the generated code uses reflection (`rt.BTFOf`). The key's BTF is a
 32-bit integer: the file descriptor userland names an object by.
 
