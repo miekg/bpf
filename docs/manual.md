@@ -350,6 +350,49 @@ for k, v := range objs.Counts.All() { … }
 
 For a `map[K]*V`, the userland type is `rt.Map[K, V]`.
 
+### Going through a map in the kernel
+
+`range` over a map works in the kernel too:
+
+```go
+var flows = make(map[Flow]*Stat, 4096)
+
+//bpf:xdp
+func count(ctx *bpf.XDP) uint32 {
+	idle, now := 0, bpf.KtimeGetNs()
+	for flow, s := range flows {
+		if now-s.Last > timeout {
+			delete(flows, flow)        // deleting the entry you are at is fine
+			idle++
+			continue
+		}
+		s.Age++                        // s points into the map
+	}
+	…
+}
+```
+
+The kernel does this by calling a function for each entry, so the compiler turns the body of the loop into
+one. From inside, it does not show: the body reads and writes the variables around it, and `break`,
+`continue` (with labels too), `return` and panics do what they do in any loop.
+
+- With `map[K]*V` the value is a pointer to the entry, as with a lookup, so the loop can change it. With
+  `map[K]V` it is a copy.
+- It works for hash maps (plain, `//bpf:lru`, `//bpf:percpu`) and `//bpf:array` maps. A `//bpf:percpu` map
+  gives the values of the CPU the program runs on. Not for `//bpf:lpm` maps, maps keyed by a kernel object,
+  or channels.
+- The order is the kernel's, and like Go's it is not one to rely on. Entries added during the loop may or may
+  not be seen.
+- A `range` over a map cannot be written inside another one. A function called from the body can have its
+  own.
+- **A slice of an array on the stack cannot be made in the body**, nor assigned there: `b := buf[:]` goes
+  before the loop, and `b[i]` in it is fine. The body runs on the stack of its function through a pointer,
+  and the verifier does not let a pointer to the stack be stored that way. Slices of the packet, of map
+  values and of package-level arrays are not affected.
+- A function with such a loop keeps fewer values in registers and does not reuse stack space, so it needs
+  more stack than it otherwise would.
+- Needs Linux 5.13.
+
 ### Map kinds
 
 A directive in the comment above the map selects another kind:
@@ -821,8 +864,8 @@ nothing in the loop that can panic.
 - Structs, arrays, nested as you like; pointers to them; `new`.
 - `if`, `for` (all forms), `switch`, `fallthrough`, `goto`, labeled `break` and `continue`, `&&` and `||`.
   A `range` loop and a loop with three clauses are compiled differently; see "Loops" below.
-- `range` over an integer, an array, a pointer to an array, a package-level table, a slice, and part of the
-  packet.
+- `range` over an integer, an array, a pointer to an array, a package-level table, a slice, part of the
+  packet, and a map (section 3).
 - Slices of arrays and of the packet, with `len`, `cap`, `copy` and `make` with a constant length; see
   section 4.
 - Strings: constants and strings made of bytes, compared with `==` and `!=`, indexed and sliced; see section
@@ -846,7 +889,7 @@ nothing in the loop that can panic.
 | strings in structs, maps and variables; `+` on strings; `[]byte(s)`            | a fixed-size byte array, and strings of it     |
 | `append`, `make([]T, n)` with a variable `n`, slices stored in structs or maps | a fixed-size array, and slices of it           |
 | local maps and channels                                                        | package-level ones                             |
-| `range` over a map, `len(m)`                                                   | iterate from userland                          |
+| `len(m)`                                                                       | count in a `range` over the map, or in userland |
 | closures that capture variables                                                | a function with parameters                     |
 | `defer` in a loop, `defer` of a closure, `recover`                             | see "defer" below                              |
 | goroutines, receiving from a channel, `select` beyond the send-or-default form | none: a program runs to completion             |
@@ -1126,6 +1169,7 @@ The compiler targets recent kernels. Features and the first Linux release that h
 | `atomic.Swap`, `CompareAndSwap`, and `Add` used for its result | 5.12          |
 | tcx attach (`//bpf:tc`)                                        | 6.6           |
 | `range` loops as the kernel's iterator                         | 6.4; on older kernels the program does not load |
+| `range` over a map                                             | 5.13          |
 | `//bpf:lsm`                                                    | 5.7, with `CONFIG_BPF_LSM` and `bpf` in `lsm=` |
 | maps keyed by a kernel object                                  | 5.11 for tasks, 6.2 for cgroups; see section 3 |
 | kernel functions (`//bpf:kfunc`)                               | 5.13; most of them are newer, the number iterator is 6.4 |

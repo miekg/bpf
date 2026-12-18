@@ -178,6 +178,9 @@ func (g *fgen) allocRegs() {
 	// goes to the stack.
 	sort.SliceStable(ivs, func(i, j int) bool { return ivs[i].start < ivs[j].start })
 	free := append([]asm.Register(nil), homeRegs...)
+	if len(g.each) > 0 {
+		free = append([]asm.Register(nil), eachRegs...)
+	}
 	var active []*interval
 	for _, iv := range ivs {
 		kept := active[:0]

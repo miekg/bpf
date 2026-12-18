@@ -443,6 +443,9 @@ func (g *fgen) memSlice(v *ssa.Slice) {
 		g.zero(dst)
 		return
 	}
+	if g.stackSlice(v) {
+		return
+	}
 	unsignedGT := func(x ssa.Value, limit asm.Register) {
 		// x > limit, with a negative x counting as huge.
 		if n, ok := g.imm(x); ok {

@@ -244,12 +244,17 @@ func (g *fgen) loopLeave(b *ssa.BasicBlock) {
 		if b != nil && !r.exits[b] {
 			continue
 		}
-		skip := g.e.newLabel(g.name)
-		g.emit(asm.LoadMem(asm.R1, asm.R10, r.flag.off, asm.DWord))
-		g.emit(asm.JEq.Imm(asm.R1, 0, skip))
-		g.iterArg(r)
-		g.kcall("bpf_iter_num_destroy")
-		g.emit(storeImm(r.flag.off, 0))
-		g.e.label(skip)
+		g.loopDestroy(r)
 	}
+}
+
+// loopDestroy destroys the iterator of r if it exists.
+func (g *fgen) loopDestroy(r *rangeLoop) {
+	skip := g.e.newLabel(g.name)
+	g.emit(asm.LoadMem(asm.R1, asm.R10, r.flag.off, asm.DWord))
+	g.emit(asm.JEq.Imm(asm.R1, 0, skip))
+	g.iterArg(r)
+	g.kcall("bpf_iter_num_destroy")
+	g.emit(storeImm(r.flag.off, 0))
+	g.e.label(skip)
 }

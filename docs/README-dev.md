@@ -231,6 +231,10 @@ the verifier checks once whatever the number of rounds; a loop with three clause
 See "Loops" in the manual. A loop over the packet needs a limit: `range pkt[:n]`, or
 `i < len(pkt) && i < 64`. A plain `range pkt` is rejected by the verifier.
 
+`for k, v := range m` over a map works in the kernel as well: the body becomes a function that the kernel
+calls for every entry (`bpf_for_each_map_elem`), and still reads and writes the variables around it. See
+"Going through a map in the kernel" in the manual.
+
 Arrays can be sliced too, wherever they are: `buf[:]`, `buf[a:b]`, `copy`, `len`, and slices as function
 parameters and results all work. See the manual, section 4.
 
