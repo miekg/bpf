@@ -1,0 +1,479 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>eBPF in pure Go, next to Python and C</title>
+    <meta
+      name="description"
+      content="The same eBPF programs written twice: with BCC in Python and C, and in Go alone with go2bpf."
+    />
+    <style>
+      :root {
+        --paper: #f5f6f2;
+        --ink: #17201c;
+        --soft: #55625c;
+        --rule: #cdd4cd;
+        --sheet: #ffffff;
+        --py: #2c6a9c;
+        --c: #8b3d73;
+        --go: #007266;
+        --text:
+          "Iowan Old Style", "Palatino Linotype", Palatino, "Book Antiqua",
+          Georgia, serif;
+        --code:
+          ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas,
+          "DejaVu Sans Mono", monospace;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html {
+        -webkit-text-size-adjust: 100%;
+      }
+      body {
+        margin: 0;
+        background: var(--paper);
+        color: var(--ink);
+        font: 1.125rem/1.6 var(--text);
+      }
+      main,
+      header,
+      footer {
+        max-width: 74rem;
+        margin: 0 auto;
+        padding: 0 1.5rem;
+      }
+      header {
+        padding-top: 4.5rem;
+      }
+      h1 {
+        font-size: clamp(2.6rem, 7vw, 5rem);
+        line-height: 1.02;
+        letter-spacing: -0.02em;
+        font-weight: 600;
+        margin: 0 0 1.5rem;
+        max-width: 12em;
+      }
+      h2 {
+        font-size: 1.9rem;
+        line-height: 1.2;
+        font-weight: 600;
+        margin: 5rem 0 0.75rem;
+        max-width: 24em;
+      }
+      p {
+        max-width: 38em;
+        margin: 0 0 1em;
+      }
+      .lead {
+        font-size: 1.35rem;
+        line-height: 1.5;
+        max-width: 32em;
+      }
+      a {
+        color: var(--go);
+        text-underline-offset: 0.15em;
+      }
+      a:hover {
+        color: var(--ink);
+      }
+      a:focus-visible,
+      pre:focus-visible {
+        outline: 3px solid var(--go);
+        outline-offset: 3px;
+      }
+      code {
+        font: 0.86em/1.5 var(--code);
+      }
+
+      .pair {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 1.5rem;
+        align-items: start;
+        margin: 2rem 0 1.5rem;
+      }
+      .pane {
+        margin: 0;
+        min-width: 0;
+      }
+      .pane figcaption {
+        color: var(--soft);
+        margin-bottom: 0.5rem;
+      }
+      .pane figcaption strong {
+        color: var(--ink);
+        font-weight: 600;
+      }
+      .pane pre {
+        margin: 0;
+        background: var(--sheet);
+        border: 1px solid var(--rule);
+        border-bottom: 0;
+        overflow-x: auto;
+        padding: 0.75rem 0;
+        tab-size: 4;
+      }
+      .pane code {
+        display: block;
+        font: 0.8125rem/1.55 var(--code);
+        min-width: max-content;
+      }
+      /* Every line carries the colour of the language it is written in. */
+      .l {
+        display: block;
+        padding: 0 1rem 0 0.9rem;
+        border-left: 0.4rem solid;
+        white-space: pre;
+      }
+      .l.py {
+        border-color: var(--py);
+      }
+      .l.c {
+        border-color: var(--c);
+        background: color-mix(in srgb, var(--c) 6%, transparent);
+      }
+      .l.go {
+        border-color: var(--go);
+      }
+      .l i {
+        color: var(--soft);
+        font-style: italic;
+      }
+      .l b {
+        font-weight: 400;
+        color: #7a4a00;
+      }
+      .file {
+        display: block;
+        font: 0.9rem/1.4 var(--text);
+        color: var(--soft);
+        padding: 0.6rem 1rem 0.35rem 1.3rem;
+      }
+      .file:not(:first-child) {
+        border-top: 1px solid var(--rule);
+        margin-top: 0.75rem;
+      }
+      .tally {
+        display: flex;
+        font: 0.85rem/1 var(--text);
+        color: #fff;
+      }
+      .tally span {
+        padding: 0.45rem 0.6rem;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        min-width: 0;
+      }
+      .tally .py {
+        background: var(--py);
+      }
+      .tally .c {
+        background: var(--c);
+      }
+      .tally .go {
+        background: var(--go);
+      }
+
+      table {
+        border-collapse: collapse;
+        width: 100%;
+        margin: 2rem 0;
+        font-size: 1rem;
+        line-height: 1.5;
+      }
+      th,
+      td {
+        text-align: left;
+        vertical-align: top;
+        padding: 0.9rem 1.25rem 0.9rem 0;
+        border-top: 1px solid var(--rule);
+      }
+      thead th {
+        border-top: 0;
+        font-weight: 600;
+        padding-bottom: 0.5rem;
+      }
+      thead .py {
+        box-shadow: inset 0 -0.3rem var(--py);
+      }
+      thead .go {
+        box-shadow: inset 0 -0.3rem var(--go);
+      }
+      tbody th {
+        font-weight: 600;
+        width: 22%;
+      }
+      td {
+        width: 39%;
+      }
+      .run {
+        font: 0.9rem/1.7 var(--code);
+        background: var(--ink);
+        color: #e9efe9;
+        padding: 1.1rem 1.3rem;
+        overflow-x: auto;
+        max-width: 44rem;
+        margin: 1.5rem 0;
+      }
+      .run span {
+        color: #9fb3aa;
+      }
+      footer {
+        margin-top: 5rem;
+        padding-top: 1.5rem;
+        padding-bottom: 4rem;
+        border-top: 1px solid var(--rule);
+        color: var(--soft);
+        font-size: 1rem;
+      }
+      footer p {
+        max-width: none;
+      }
+
+      @media (max-width: 54rem) {
+        body {
+          font-size: 1.0625rem;
+        }
+        header {
+          padding-top: 2.5rem;
+        }
+        .pair {
+          grid-template-columns: minmax(0, 1fr);
+        }
+        h2 {
+          margin-top: 3.5rem;
+        }
+        table,
+        tbody,
+        tr,
+        th,
+        td {
+          display: block;
+          width: auto;
+        }
+        thead {
+          display: none;
+        }
+        tbody th {
+          border-top: 1px solid var(--rule);
+          padding-bottom: 0.2rem;
+        }
+        td {
+          border-top: 0;
+          padding: 0.3rem 0 0.6rem 0.9rem;
+          border-left: 0.3rem solid var(--py);
+          margin-bottom: 0.5rem;
+        }
+        td:last-child {
+          border-left-color: var(--go);
+          margin-bottom: 1rem;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <h1>eBPF without the C in a string</h1>
+      <p class="lead">
+        An eBPF tool written with BCC is a Python script that has a C program in
+        a string. <a href="https://github.com/miekg/bpf">go2bpf</a> compiles Go
+        straight to eBPF, so the kernel side, the loader and the types they
+        share are one language. Below are the same programs written both ways.
+      </p>
+    </header>
+
+    <main>
+      <h2>Hello, world</h2>
+      <p>Print a line whenever a process is created.</p>
+      <div class="pair">
+        <figure class="pane">
+          <figcaption>
+            <strong>hello.py</strong> Python, with the kernel side as C in a
+            string
+          </figcaption>
+          <pre><code><span class="l py"><i>#!/usr/bin/env python3</i></span><span class="l py">from bcc import BPF</span><span class="l py"> </span><span class="l py">program = r<b>&quot;&quot;</b><b>&quot;</b></span><span class="l c">int hello(void *ctx) {</span><span class="l c">    bpf_trace_printk(<b>&quot;Hello, World!\n&quot;</b>);</span><span class="l c">    return 0;</span><span class="l c">}</span><span class="l py"><b>&quot;&quot;</b><b>&quot;</b></span><span class="l py"> </span><span class="l py">b = BPF(text=program)</span><span class="l py">clone = b.get_syscall_fnname(<b>&quot;clone&quot;</b>)</span><span class="l py">b.attach_kprobe(event=clone, fn_name=<b>&quot;hello&quot;</b>)</span><span class="l py">b.trace_print()</span></code></pre>
+          <div class="tally" aria-label="Lines per language, 14 in total">
+            <span class="py" style="flex: 10">Python, 10 lines</span
+            ><span class="c" style="flex: 4">C, 4 lines</span>
+          </div>
+        </figure>
+        <figure class="pane">
+          <figcaption><strong>hello</strong> Go, in two files</figcaption>
+          <pre><code><span class="file">probe.go, the kernel side</span><span class="l go"><i>//go:build bpf</i></span><span class="l go"> </span><span class="l go">package main</span><span class="l go"> </span><span class="l go">import <b>&quot;github.com/miekg/bpf/bpf&quot;</b></span><span class="l go"> </span><span class="l go"><i>//bpf:tracepoint syscalls/sys_enter_clone</i></span><span class="l go">func Hello(ctx *bpf.SyscallEnter) int {</span><span class="l go">	bpf.Printf(<b>&quot;Hello, World!&quot;</b>)</span><span class="l go">	return 0</span><span class="l go">}</span><span class="file">main.go, the loader</span><span class="l go"><i>//go:build !bpf</i></span><span class="l go"> </span><span class="l go">package main</span><span class="l go"> </span><span class="l go"><i>//go:generate go run github.com/miekg/bpf/cmd/go2bpf</i></span><span class="l go"> </span><span class="l go">func main() {</span><span class="l go">	objs, err := Load()</span><span class="l go">	if err != nil {</span><span class="l go">		log.Fatalf(<b>&quot;load: %+v&quot;</b>, err)</span><span class="l go">	}</span><span class="l go">	defer objs.Close()</span><span class="l go"> </span><span class="l go">	tp, err := objs.AttachHello()</span><span class="l go">	if err != nil {</span><span class="l go">		log.Fatal(<b>&quot;attach: &quot;</b>, err)</span><span class="l go">	}</span><span class="l go">	defer tp.Close()</span><span class="l go"> </span><span class="l go">	trace, _ := rt.Trace()</span><span class="l go">	io.Copy(os.Stdout, trace)</span><span class="l go">}</span></code></pre>
+          <div class="tally" aria-label="Lines per language, 33 in total">
+            <span class="go" style="flex: 33">Go, 33 lines</span>
+          </div>
+        </figure>
+      </div>
+      <p>
+        The Go is longer here: BCC loads and attaches in two calls, and the Go
+        loader spells that out. What you get for it is that
+        <code>Hello</code> is a Go function your editor understands, and that
+        <code>Load</code> and <code>AttachHello</code> are generated from it,
+        with its name and its attach point.
+      </p>
+
+      <h2>Counting with a map</h2>
+      <p>
+        Count system calls per process for five seconds, then print the counts.
+      </p>
+      <div class="pair">
+        <figure class="pane">
+          <figcaption>
+            <strong>count.py</strong> Python and C again, plus BCC’s macros
+          </figcaption>
+          <pre><code><span class="l py"><i>#!/usr/bin/env python3</i></span><span class="l py">from bcc import BPF</span><span class="l py">from time import sleep</span><span class="l py"> </span><span class="l py">program = r<b>&quot;&quot;</b><b>&quot;</b></span><span class="l c">BPF_HASH(calls, u32, u64);</span><span class="l c"> </span><span class="l c">TRACEPOINT_PROBE(raw_syscalls, sys_enter) {</span><span class="l c">    u32 pid = bpf_get_current_pid_tgid() &gt;&gt; 32;</span><span class="l c">    calls.increment(pid);</span><span class="l c">    return 0;</span><span class="l c">}</span><span class="l py"><b>&quot;&quot;</b><b>&quot;</b></span><span class="l py"> </span><span class="l py">b = BPF(text=program)</span><span class="l py">sleep(5)</span><span class="l py">for pid, n in b[<b>&quot;calls&quot;</b>].items():</span><span class="l py">    print(pid.value, n.value)</span></code></pre>
+          <div class="tally" aria-label="Lines per language, 18 in total">
+            <span class="py" style="flex: 11">Python, 11 lines</span
+            ><span class="c" style="flex: 7">C, 7 lines</span>
+          </div>
+        </figure>
+        <figure class="pane">
+          <figcaption><strong>count</strong> Go</figcaption>
+          <pre><code><span class="file">probe.go, the kernel side</span><span class="l go"><i>//go:build bpf</i></span><span class="l go"> </span><span class="l go">package main</span><span class="l go"> </span><span class="l go">import <b>&quot;github.com/miekg/bpf/bpf&quot;</b></span><span class="l go"> </span><span class="l go"><i>// A Go map is a BPF hash map.</i></span><span class="l go">var calls = make(map[uint32]uint64, 8192)</span><span class="l go"> </span><span class="l go"><i>//bpf:tracepoint raw_syscalls/sys_enter</i></span><span class="l go">func enter(ctx *bpf.SyscallEnter) int {</span><span class="l go">	pid := uint32(bpf.GetCurrentPidTgid() &gt;&gt; 32)</span><span class="l go">	calls[pid]++</span><span class="l go">	return 0</span><span class="l go">}</span><span class="file">main.go, the loader</span><span class="l go">func main() {</span><span class="l go">	objs, err := Load()</span><span class="l go">	if err != nil {</span><span class="l go">		log.Fatalf(<b>&quot;load: %+v&quot;</b>, err)</span><span class="l go">	}</span><span class="l go">	defer objs.Close()</span><span class="l go"> </span><span class="l go">	tp, err := objs.AttachEnter()</span><span class="l go">	if err != nil {</span><span class="l go">		log.Fatal(<b>&quot;attach: &quot;</b>, err)</span><span class="l go">	}</span><span class="l go">	defer tp.Close()</span><span class="l go"> </span><span class="l go">	time.Sleep(5 * time.Second)</span><span class="l go">	for pid, n := range objs.Calls.All() {</span><span class="l go">		fmt.Println(pid, n)</span><span class="l go">	}</span><span class="l go">}</span></code></pre>
+          <div class="tally" aria-label="Lines per language, 33 in total">
+            <span class="go" style="flex: 33">Go, 33 lines</span>
+          </div>
+        </figure>
+      </div>
+      <p>
+        In Go the map is a map: <code>calls[pid]++</code> in the kernel,
+        <code>range objs.Calls.All()</code> in the loader, both typed
+        <code>uint32</code> to <code>uint64</code>. The imports of the loader
+        are left out.
+      </p>
+
+      <h2>What is different</h2>
+      <table>
+        <thead>
+          <tr>
+            <th></th>
+            <th class="py" scope="col">Python and C, with BCC</th>
+            <th class="go" scope="col">Go, with go2bpf</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <th scope="row">You write</th>
+            <td>
+              Python, and C inside a Python string. The C uses BCC’s own macros
+              (<code>BPF_HASH</code>, <code>calls.increment</code>), which BCC
+              rewrites before clang sees them.
+            </td>
+            <td>
+              Go. The kernel side is a subset of the language, marked with a
+              build tag and <code>//bpf:</code> comments.
+            </td>
+          </tr>
+          <tr>
+            <th scope="row">It is compiled</th>
+            <td>
+              On the machine it runs on, every time the tool starts: BCC hands
+              the string to LLVM.
+            </td>
+            <td>
+              On your machine, by <code>go generate</code>.
+              <code>go2bpf</code> turns the Go into eBPF instructions and writes
+              them into a Go file. Nothing is compiled when the tool starts.
+            </td>
+          </tr>
+          <tr>
+            <th scope="row">The machine needs</th>
+            <td>Python, BCC, LLVM, and usually the kernel headers.</td>
+            <td>
+              The one binary that <code>go build</code> made. For reading kernel
+              structs, a kernel that exposes its types (BTF).
+            </td>
+          </tr>
+          <tr>
+            <th scope="row">A mistake in the kernel code shows up</th>
+            <td>
+              When the tool is started, as a clang error about a line in a
+              string.
+            </td>
+            <td>
+              In your editor, since it is Go, and from <code>go2bpf</code> for
+              Go that BPF cannot do, with the file and line.
+            </td>
+          </tr>
+          <tr>
+            <th scope="row">Data shared with userland</th>
+            <td>
+              Declared in C. Python gets at it through generated
+              <code>ctypes</code>, hence the <code>.value</code>.
+            </td>
+            <td>
+              One Go type, used on both sides. Maps, channels and package-level
+              variables keep their types in the loader.
+            </td>
+          </tr>
+          <tr>
+            <th scope="row">Testing the kernel side</th>
+            <td>Load it, as root, and watch.</td>
+            <td>
+              That too. It is also plain Go: the same file builds with the Go
+              compiler, so <code>go test</code> can run it on made-up packets
+              without privileges.
+            </td>
+          </tr>
+          <tr>
+            <th scope="row">What it can express</th>
+            <td>Whatever C the verifier accepts.</td>
+            <td>
+              Less. No goroutines, no interfaces, no heap, strings that can be
+              compared but not built. Loops, structs, arrays, slices, maps,
+              channels, <code>defer</code> and function calls work.
+            </td>
+          </tr>
+          <tr>
+            <th scope="row">How grown-up it is</th>
+            <td>In use since 2015, with a hundred tools written in it.</td>
+            <td>
+              An experiment. Most of it was written by an AI model, with its
+              author trying to find out how useful that is.
+            </td>
+          </tr>
+        </tbody>
+      </table>
+      <p>
+        BCC is not the only way to write eBPF in C. With libbpf and CO-RE the C
+        is compiled ahead of time as well, and the tool is one binary. It is
+        still C for the kernel side and another language, or more C, around it.
+      </p>
+
+      <h2>Try it</h2>
+      <p>
+        You need Go and a Linux kernel. No clang, no LLVM, no kernel headers.
+      </p>
+      <pre class="run" tabindex="0">git clone https://github.com/miekg/bpf
+cd bpf/examples/hello
+go generate          <span># go2bpf: wrote zbpf.go (1 programs, 0 maps)</span>
+CGO_ENABLED=0 go build
+sudo ./hello</pre>
+      <p>
+        The
+        <a href="https://github.com/miekg/bpf/blob/main/docs/manual.md"
+          >manual</a
+        >
+        lists what works and what does not. The
+        <a href="https://github.com/miekg/bpf/tree/main/examples">examples</a>
+        go from this hello world to a DNS server that answers from XDP. How the
+        compiler is put together is in
+        <a href="https://github.com/miekg/bpf/blob/main/docs/internals.md"
+          >internals</a
+        >.
+      </p>
+    </main>
+
+    <footer>
+      <p>
+        <a href="https://github.com/miekg/bpf">github.com/miekg/bpf</a>, by Miek
+        Gieben, who writes about BPF at
+        <a href="https://miek.nl/tags/bpf/">miek.nl</a>.
+      </p>
+    </footer>
+  </body>
+</html>
