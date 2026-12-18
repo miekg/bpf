@@ -18,16 +18,27 @@ type Line struct {
 }
 
 // Param is one machine-word parameter of a compiled function.
+//
+// The other fields describe a parameter of a global function, which the
+// kernel checks the callers against: Size is the number of bytes a pointer
+// points to, and Ctx says that the pointer is the program's context. It is
+// the name the kernel has for the context struct of the program type, or
+// "void" where the kernel has no such name.
 type Param struct {
 	Name    string
 	Pointer bool
+	Size    int
+	Ctx     string
 }
 
-// Func says that a function starts at instruction index Insn.
+// Func says that a function starts at instruction index Insn. The kernel
+// verifies a Global function once, on its own, from the types of its
+// parameters, instead of once for every call.
 type Func struct {
 	Insn   int
 	Name   string
 	Params []Param
+	Global bool
 }
 
 // lineLayout mirrors the unexported fields of btf.Line.
@@ -80,18 +91,39 @@ func Annotate(insns asm.Instructions, lines []Line, funcs []Func) {
 			continue
 		}
 		proto := &btf.FuncProto{Return: word}
+		fn := &btf.Func{Name: btfName(f.Name), Type: proto, Linkage: btf.StaticFunc}
+		if f.Global {
+			fn.Linkage = btf.GlobalFunc
+		}
 		for i, p := range f.Params {
 			name := btfName(p.Name)
 			if name == "" || name == "_" {
 				name = fmt.Sprintf("arg%d", i)
 			}
 			var t btf.Type = word
-			if p.Pointer {
+			switch {
+			case !p.Pointer:
+			case p.Ctx == "void":
+				// Only the tag says that this is the context.
+				if fn.ParamTags == nil {
+					fn.ParamTags = make([][]string, len(f.Params))
+				}
+				fn.ParamTags[i] = []string{"arg:ctx"}
+				t = pointer
+			case p.Ctx != "":
+				t = &btf.Pointer{Target: &btf.Struct{Name: p.Ctx}}
+			case f.Global:
+				// Memory of a known size.
+				t = &btf.Pointer{Target: &btf.Array{
+					Type:   &btf.Int{Name: "unsigned char", Size: 1},
+					Index:  &btf.Int{Name: "__ARRAY_SIZE_TYPE__", Size: 4},
+					Nelems: uint32(p.Size),
+				}}
+			default:
 				t = pointer
 			}
 			proto.Params = append(proto.Params, btf.FuncParam{Name: name, Type: t})
 		}
-		fn := &btf.Func{Name: btfName(f.Name), Type: proto, Linkage: btf.StaticFunc}
 		insns[f.Insn] = btf.WithFuncMetadata(insns[f.Insn], fn)
 	}
 }

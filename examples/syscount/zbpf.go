@@ -88,7 +88,9 @@ func bpfSpec() (*ebpf.CollectionSpec, error) {
 				Name: "calls", Type: ebpf.PerCPUHash, KeySize: 4, ValueSize: 24, MaxEntries: 8192,
 				Key: rt.BTFOf[uint32](), Value: rt.BTFOf[Stat](),
 			},
-			"pkgdata": rt.DataMapSpec("pkgdata", []byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}),
+			"pkgdata": rt.DataMapSpec("pkgdata", []byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+				rt.DataVar{Name: "ignore", Offset: 0, Type: rt.BTFOf[uint32]()},
+				rt.DataVar{Name: "total", Offset: 8, Type: rt.BTFOf[uint64]()}),
 		},
 		Programs: map[string]*ebpf.ProgramSpec{
 			"enter": {Name: "enter", Type: ebpf.Tracing, AttachType: ebpf.AttachTraceRawTp, AttachTo: "sys_enter", License: "GPL", Instructions: enter},
@@ -97,10 +99,10 @@ func bpfSpec() (*ebpf.CollectionSpec, error) {
 }
 
 // enterRelos lists the instructions of enter that add the offset of a kernel
-// struct field.
+// struct field or call a kernel function.
 var enterRelos = []rt.Relo{
 	{Insn: 3, Fields: []rt.FieldRef{{Struct: "task_struct", Member: "tgid", Size: 4}}, Offset: true},
-	{Insn: 34, Fields: []rt.FieldRef{{Struct: "task_struct", Member: "comm", Size: 16}}},
+	{Insn: 35, Fields: []rt.FieldRef{{Struct: "task_struct", Member: "comm", Size: 16}}},
 }
 
 // enterFuncs names the functions in enterInsns, by instruction index.
@@ -118,10 +120,10 @@ var enterLines = []rt.Line{
 	{Insn: 13, File: "probe.go", Line: 39, Text: "return 0"},
 	{Insn: 15, File: "probe.go", Line: 41, Text: "atomic.AddUint64(&total, 1)"},
 	{Insn: 18, File: "probe.go", Line: 43, Text: "if s := calls[pid]; s != nil {"},
-	{Insn: 24, File: "probe.go", Line: 44, Text: "s.Calls++"},
-	{Insn: 27, File: "probe.go", Line: 45, Text: "return 0"},
-	{Insn: 29, File: "probe.go", Line: 47, Text: "calls[pid] = &Stat{Calls: 1, Comm: t.Comm}"},
-	{Insn: 50, File: "probe.go", Line: 48, Text: "return 0"},
+	{Insn: 25, File: "probe.go", Line: 44, Text: "s.Calls++"},
+	{Insn: 28, File: "probe.go", Line: 45, Text: "return 0"},
+	{Insn: 30, File: "probe.go", Line: 47, Text: "calls[pid] = &Stat{Calls: 1, Comm: t.Comm}"},
+	{Insn: 51, File: "probe.go", Line: 48, Text: "return 0"},
 }
 
 // enterInsns is func enter compiled to eBPF.
@@ -136,17 +138,17 @@ func enterInsns() asm.Instructions {
 		{OpCode: 0xbf, Dst: asm.R9},                                         // MovReg dst: r9 src: r0
 
 		// probe.go:37: pid := uint32(t.Tgid)
-		{OpCode: 0x61, Dst: asm.R8, Src: asm.R9},               // LdXMemW dst: r8 src: r9 off: 0 imm: 0
-		{OpCode: 0x67, Dst: asm.R8, Constant: 32},              // LShImm dst: r8 imm: 32
-		{OpCode: 0xc7, Dst: asm.R8, Constant: 32},              // ArShImm dst: r8 imm: 32
-		{OpCode: 0xbf, Dst: asm.R1, Src: asm.R8},               // MovReg dst: r1 src: r8
-		{OpCode: 0xbc, Dst: asm.R1, Src: asm.R1},               // MovReg32 dst: r1 src: r1
-		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R1, Offset: -16}, // StXMemDW dst: rfp src: r1 off: -16 imm: 0
+		{OpCode: 0x61, Dst: asm.R8, Src: asm.R9},              // LdXMemW dst: r8 src: r9 off: 0 imm: 0
+		{OpCode: 0x67, Dst: asm.R8, Constant: 32},             // LShImm dst: r8 imm: 32
+		{OpCode: 0xc7, Dst: asm.R8, Constant: 32},             // ArShImm dst: r8 imm: 32
+		{OpCode: 0xbf, Dst: asm.R1, Src: asm.R8},              // MovReg dst: r1 src: r8
+		{OpCode: 0xbc, Dst: asm.R1, Src: asm.R1},              // MovReg32 dst: r1 src: r1
+		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R1, Offset: -8}, // StXMemDW dst: rfp src: r1 off: -8 imm: 0
 
 		// probe.go:38: if pid == ignore {
 		asm.Instruction{OpCode: 0x18, Src: asm.PseudoMapValue}.WithReference("pkgdata"), // LoadMapValue dst: r0, fd: 0 off: 0 <pkgdata>
 		{OpCode: 0x61, Dst: asm.R8},                                                                   // LdXMemW dst: r8 src: r0 off: 0 imm: 0
-		{OpCode: 0x79, Dst: asm.R1, Src: asm.R10, Offset: -16},                                        // LdXMemDW dst: r1 src: rfp off: -16 imm: 0
+		{OpCode: 0x79, Dst: asm.R1, Src: asm.R10, Offset: -8},                                         // LdXMemDW dst: r1 src: rfp off: -8 imm: 0
 		asm.Instruction{OpCode: 0x5d, Dst: asm.R1, Src: asm.R8, Offset: -1}.WithReference("enter.b2"), // JNEReg dst: r1 off: -1 src: r8 <enter.b2>
 
 		// probe.go:39: return 0
@@ -159,12 +161,13 @@ func enterInsns() asm.Instructions {
 		{OpCode: 0xdb, Src: asm.R1}, // StXAtomicAddDW dst: r0 src: r1 off: 0
 
 		// probe.go:43: if s := calls[pid]; s != nil {
-		{OpCode: 0xbf, Dst: asm.R2, Src: asm.R10},                                               // MovReg dst: r2 src: rfp
-		{OpCode: 0x7, Dst: asm.R2, Constant: -16},                                               // AddImm dst: r2 imm: -16
+		{OpCode: 0xbf, Dst: asm.R2, Src: asm.R10}, // MovReg dst: r2 src: rfp
+		{OpCode: 0x7, Dst: asm.R2, Constant: -8},  // AddImm dst: r2 imm: -8
+		{OpCode: 0xb7},                            // MovImm dst: r0 imm: 0
 		asm.Instruction{OpCode: 0x18, Dst: asm.R1, Src: asm.PseudoMapFD}.WithReference("calls"), // LoadMapPtr dst: r1 fd: 0 <calls>
-		{OpCode: 0x85, Constant: 1},                                                             // Call FnMapLookupElem
-		{OpCode: 0xbf, Dst: asm.R8},                                                             // MovReg dst: r8 src: r0
-		asm.Instruction{OpCode: 0x15, Dst: asm.R8, Offset: -1}.WithReference("enter.b4"),        // JEqImm dst: r8 off: -1 imm: 0 <enter.b4>
+		{OpCode: 0x85, Constant: 1},                                                      // Call FnMapLookupElem
+		asm.Instruction{OpCode: 0xbf, Dst: asm.R8}.WithSymbol("enter.L1"),                // MovReg dst: r8 src: r0
+		asm.Instruction{OpCode: 0x15, Dst: asm.R8, Offset: -1}.WithReference("enter.b4"), // JEqImm dst: r8 off: -1 imm: 0 <enter.b4>
 
 		// probe.go:44: s.Calls++
 		asm.Instruction{OpCode: 0x79, Dst: asm.R7, Src: asm.R8}.WithSymbol("enter.b3"), // LdXMemDW dst: r7 src: r8 off: 0 imm: 0
@@ -176,24 +179,24 @@ func enterInsns() asm.Instructions {
 		{OpCode: 0x95}, // Exit
 
 		// probe.go:47: calls[pid] = &Stat{Calls: 1, Comm: t.Comm}
-		asm.Instruction{OpCode: 0x7a, Dst: asm.R10, Offset: -40}.WithSymbol("enter.b4"),         // StMemDW dst: rfp src: r0 off: -40 imm: 0
-		{OpCode: 0x7a, Dst: asm.R10, Offset: -32},                                               // StMemDW dst: rfp src: r0 off: -32 imm: 0
+		asm.Instruction{OpCode: 0x7a, Dst: asm.R10, Offset: -32}.WithSymbol("enter.b4"),         // StMemDW dst: rfp src: r0 off: -32 imm: 0
 		{OpCode: 0x7a, Dst: asm.R10, Offset: -24},                                               // StMemDW dst: rfp src: r0 off: -24 imm: 0
-		{OpCode: 0x7a, Dst: asm.R10, Offset: -40, Constant: 1},                                  // StMemDW dst: rfp src: r0 off: -40 imm: 1
+		{OpCode: 0x7a, Dst: asm.R10, Offset: -16},                                               // StMemDW dst: rfp src: r0 off: -16 imm: 0
+		{OpCode: 0x7a, Dst: asm.R10, Offset: -32, Constant: 1},                                  // StMemDW dst: rfp src: r0 off: -32 imm: 1
 		{OpCode: 0xbf, Dst: asm.R3, Src: asm.R9},                                                // MovReg dst: r3 src: r9
 		{OpCode: 0x7, Dst: asm.R3},                                                              // AddImm dst: r3 imm: 0
 		{OpCode: 0xbf, Dst: asm.R1, Src: asm.R10},                                               // MovReg dst: r1 src: rfp
-		{OpCode: 0x7, Dst: asm.R1, Constant: -56},                                               // AddImm dst: r1 imm: -56
+		{OpCode: 0x7, Dst: asm.R1, Constant: -48},                                               // AddImm dst: r1 imm: -48
 		{OpCode: 0xb7, Dst: asm.R2, Constant: 16},                                               // MovImm dst: r2 imm: 16
 		{OpCode: 0x85, Constant: 113},                                                           // Call FnProbeReadKernel
-		{OpCode: 0x79, Dst: asm.R5, Src: asm.R10, Offset: -56},                                  // LdXMemDW dst: r5 src: rfp off: -56 imm: 0
-		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R5, Offset: -32},                                  // StXMemDW dst: rfp src: r5 off: -32 imm: 0
 		{OpCode: 0x79, Dst: asm.R5, Src: asm.R10, Offset: -48},                                  // LdXMemDW dst: r5 src: rfp off: -48 imm: 0
 		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R5, Offset: -24},                                  // StXMemDW dst: rfp src: r5 off: -24 imm: 0
+		{OpCode: 0x79, Dst: asm.R5, Src: asm.R10, Offset: -40},                                  // LdXMemDW dst: r5 src: rfp off: -40 imm: 0
+		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R5, Offset: -16},                                  // StXMemDW dst: rfp src: r5 off: -16 imm: 0
 		{OpCode: 0xbf, Dst: asm.R2, Src: asm.R10},                                               // MovReg dst: r2 src: rfp
-		{OpCode: 0x7, Dst: asm.R2, Constant: -16},                                               // AddImm dst: r2 imm: -16
+		{OpCode: 0x7, Dst: asm.R2, Constant: -8},                                                // AddImm dst: r2 imm: -8
 		{OpCode: 0xbf, Dst: asm.R3, Src: asm.R10},                                               // MovReg dst: r3 src: rfp
-		{OpCode: 0x7, Dst: asm.R3, Constant: -40},                                               // AddImm dst: r3 imm: -40
+		{OpCode: 0x7, Dst: asm.R3, Constant: -32},                                               // AddImm dst: r3 imm: -32
 		asm.Instruction{OpCode: 0x18, Dst: asm.R1, Src: asm.PseudoMapFD}.WithReference("calls"), // LoadMapPtr dst: r1 fd: 0 <calls>
 		{OpCode: 0xb7, Dst: asm.R4},                                                             // MovImm dst: r4 imm: 0
 		{OpCode: 0x85, Constant: 2},                                                             // Call FnMapUpdateElem

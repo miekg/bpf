@@ -1,6 +1,7 @@
 package compiler
 
 import (
+	"cmp"
 	"fmt"
 	"go/constant"
 	"go/token"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
 	"golang.org/x/tools/go/ssa"
 
@@ -151,6 +153,10 @@ type fgen struct {
 	fused      map[ssa.Value]bool // comparisons folded into the branch
 	callees    []target
 	si         *sliceInfo // the kind of every slice in the function
+
+	tails   map[*ssa.Call]*tail      // tail calls, see tailcall.go
+	tailIfs map[*ssa.If]*tailIf      // branches on whether a program slot is nil
+	dead    map[*ssa.BasicBlock]bool // blocks a tail call takes the place of
 
 	defers []*deferSite // the defer statements, in the order they can run
 	retVal loc          // with defers: which return to go back to after them, see runDefers
@@ -314,7 +320,7 @@ func why(t types.Type) string {
 // slotSize is the number of frame bytes a value of type t occupies.
 func (g *fgen) slotSize(t types.Type) int {
 	switch g.kindOf(t) {
-	case kScalar:
+	case kScalar, kHandle:
 		return 8
 	case kSlice:
 		return 8 * sliceWords
@@ -510,7 +516,7 @@ func (g *fgen) movImm(r asm.Register, v int64) {
 // of that immediate gives back the same 64 bit value.
 func (g *fgen) imm(v ssa.Value) (int32, bool) {
 	c, ok := v.(*ssa.Const)
-	if !ok || g.kindOf(c.Type()) != kScalar {
+	if !ok || !word(g.kindOf(c.Type())) {
 		return 0, false
 	}
 	n := g.constVal(c)
@@ -684,12 +690,18 @@ func (g *fgen) fieldOffset(st *types.Struct, field int) int64 {
 
 // addIndexes adds the run-time indexes of a to the pointer in r, checking
 // each against its array's bounds. It may clobber R4.
-func (g *fgen) addIndexes(a addr, r asm.Register) {
+//
+// A packet pointer is only followed by the verifier while it cannot have
+// moved more than 64k, which is as long as a packet gets. more is how far
+// beyond the index a packet access reaches.
+func (g *fgen) addIndexes(a addr, r asm.Register, more int64) {
 	for _, ix := range a.idx {
 		i := g.use(ix.v, asm.R4)
 		if ix.n >= 0 {
 			// Go's bounds check; it also gives the verifier the range.
 			g.emit(asm.JGE.Imm(i, int32(ix.n), g.panicLabel()))
+		} else if a.kind == aPkt {
+			g.emit(asm.JGT.Imm(i, int32(0xffff-more), g.panicLabel()))
 		}
 		if ix.scale != 1 {
 			if i != asm.R4 {
@@ -728,7 +740,7 @@ func (g *fgen) ea(a addr, size int64) (asm.Register, int16) {
 		cut := g.sk(a.base) != sPkt
 		g.emit(asm.LoadMem(asm.R0, asm.R10, l.off, asm.DWord))
 		if len(a.idx) > 0 {
-			g.addIndexes(a, asm.R0)
+			g.addIndexes(a, asm.R0, a.off+size)
 			if cut {
 				// How far into the slice the access ends, as a number.
 				g.emit(asm.Mov.Reg(asm.R4, asm.R0))
@@ -789,7 +801,7 @@ func (g *fgen) ea(a addr, size int64) (asm.Register, int16) {
 		}
 		g.reg(a.base, asm.R0)
 	}
-	g.addIndexes(a, asm.R0)
+	g.addIndexes(a, asm.R0, 0)
 	return asm.R0, off
 }
 
@@ -802,7 +814,7 @@ func (g *fgen) kernelPtr(a addr, r asm.Register) {
 		return
 	}
 	g.reg(a.base, r)
-	g.addIndexes(a, r)
+	g.addIndexes(a, r, 0)
 	g.e.relos = append(g.e.relos, rt.Relo{Insn: len(g.e.insns), Fields: a.relo})
 	g.emit(asm.Add.Imm(r, int32(a.off)))
 }
@@ -946,7 +958,7 @@ func ptrLike(t types.Type) bool {
 func (g *fgen) use(v ssa.Value, scratch asm.Register) asm.Register {
 	switch v := v.(type) {
 	case *ssa.Const:
-		if g.kindOf(v.Type()) != kScalar {
+		if !word(g.kindOf(v.Type())) {
 			g.errorf("%s", why(v.Type()))
 		}
 		g.movImm(scratch, g.constVal(v))
@@ -981,8 +993,10 @@ func (g *fgen) use(v ssa.Value, scratch asm.Register) asm.Register {
 		return scratch
 	}
 	if k := g.kindOf(v.Type()); k != kScalar {
-		g.errorf("%s", why(v.Type()))
-		return scratch
+		if _, inner := g.innerOf(v); !inner {
+			g.errorf("%s", why(v.Type()))
+			return scratch
+		}
 	}
 	g.emit(asm.LoadMem(scratch, asm.R10, g.loc(v).off, asm.DWord))
 	return scratch
@@ -1240,10 +1254,18 @@ func (g *fgen) run() {
 			g.retPtr = g.alloc(8)
 			g.emit(asm.StoreMem(asm.R10, g.retPtr.off, r, asm.DWord))
 		case w.k == kScalar:
+			if g.c.globalFn[f] && !isPointer(w.p.Type()) {
+				// All the kernel knows of a number passed to a global
+				// function is that it is a number.
+				g.norm(r, w.p.Type())
+			}
 			g.set(w.p, r)
 		case w.k == kSlice:
 			g.emit(asm.StoreMem(asm.R10, g.loc(w.p).off+8*w.part, r, asm.DWord))
 		}
+	}
+	if g.c.globalFn[f] {
+		g.globalParams(len(words))
 	}
 	for i, w := range words[:inRegs] {
 		take(w, asm.R1+asm.Register(i))
@@ -1287,7 +1309,7 @@ func (g *fgen) run() {
 		}
 		// f.Recover is where Go continues after recover(), which is not
 		// supported; nothing jumps there.
-		if b != f.Recover && !inBody {
+		if b != f.Recover && !inBody && !g.dead[b] {
 			blocks = append(blocks, b)
 		}
 	}
@@ -1402,7 +1424,7 @@ func (c *compiler) mayPanic(fn *ssa.Function) bool {
 		return p
 	}
 	c.panicky[fn] = true // recursion: assume the worst
-	p := false
+	p := c.globalFn[fn] && c.nilChecked(fn)
 	for _, b := range fn.Blocks {
 		for _, ins := range b.Instrs {
 			switch ins := ins.(type) {
@@ -1418,6 +1440,11 @@ func (c *compiler) mayPanic(fn *ssa.Function) bool {
 					}
 				}
 
+			case *ssa.MapUpdate:
+				// Through a map out of a map of maps, which can be nil.
+				if _, direct := ins.Map.(*ssa.UnOp); !direct {
+					p = true
+				}
 			case *ssa.IndexAddr:
 				_, isConst := ins.Index.(*ssa.Const)
 				p = p || isSlice(ins.X.Type()) || !isConst
@@ -1524,16 +1551,28 @@ func (g *fgen) returnViaPtr(v *ssa.Return) {
 // funcInfo describes the function for the kernel: its name and one
 // parameter per machine word.
 func (g *fgen) funcInfo() rt.Func {
-	fn := rt.Func{Insn: len(g.e.insns), Name: g.name}
+	fn := rt.Func{Insn: len(g.e.insns), Name: g.name, Global: g.c.globalFn[g.f]}
 	if !g.entry && g.c.resultPtr(g, g.f) {
-		fn.Params = append(fn.Params, rt.Param{Name: "results", Pointer: true})
+		size := 0
+		for res := range g.f.Signature.Results().Variables() {
+			size += g.slotSize(res.Type())
+		}
+		fn.Params = append(fn.Params, rt.Param{Name: "results", Pointer: true, Size: size})
 	}
 	for _, p := range g.f.Params {
 		switch g.kindOf(p.Type()) {
 		case kAgg:
-			fn.Params = append(fn.Params, rt.Param{Name: p.Name(), Pointer: true})
+			fn.Params = append(fn.Params, rt.Param{Name: p.Name(), Pointer: true, Size: int(g.memSize(p.Type()))})
 		case kScalar:
-			fn.Params = append(fn.Params, rt.Param{Name: p.Name(), Pointer: isPointer(p.Type())})
+			pa := rt.Param{Name: p.Name(), Pointer: isPointer(p.Type())}
+			if fn.Global && pa.Pointer {
+				if g.c.isCtx(p.Type()) {
+					pa.Ctx = cmp.Or(g.c.ctxName, "void")
+				} else {
+					pa.Size = int(g.memSize(p.Type().Underlying().(*types.Pointer).Elem()))
+				}
+			}
+			fn.Params = append(fn.Params, pa)
 		case kSlice:
 			if g.sk(p).packet() {
 				fn.Params = append(fn.Params,
@@ -1565,6 +1604,7 @@ func (g *fgen) prepare() {
 	g.findDefers()
 	g.findLoops()
 	g.findEach()
+	g.findTails()
 	g.longEnough()
 	for _, b := range g.f.Blocks {
 		// Phis that read other phis of the same block must be assigned in
@@ -1965,7 +2005,7 @@ func (g *fgen) instr(ins ssa.Instruction) {
 		if base != asm.R0 {
 			g.emit(asm.Mov.Reg(asm.R0, base))
 		}
-		g.addIndexes(addr{idx: []index{{v.Index, es, arr.Len()}}}, asm.R0)
+		g.addIndexes(addr{idx: []index{{v.Index, es, arr.Len()}}}, asm.R0, 0)
 		g.load(v, asm.R0, off)
 	case *ssa.Extract:
 		g.loc(v) // aliases the tuple
@@ -1986,6 +2026,10 @@ func (g *fgen) instr(ins ssa.Instruction) {
 		g.phiMoves(v.Block(), to, 0)
 		g.jump(to)
 	case *ssa.If:
+		if t := g.tailIfs[v]; t != nil {
+			g.tailBranch(v, t)
+			return
+		}
 		for _, r := range g.loops {
 			if r.test == v.Block() {
 				g.loopNext(r)
@@ -2127,6 +2171,10 @@ func (g *fgen) unop(v *ssa.UnOp) {
 		}
 		g.set(v, d)
 	case token.ARROW:
+		if m := g.mapOf(v.X); m != nil && (m.Type == ebpf.Queue || m.Type == ebpf.Stack) {
+			g.errorf("receiving from %s would wait until there is something in it, which a BPF program cannot do; use select with a default case", m.Name)
+			return
+		}
 		g.errorf("receiving from a channel is not supported in BPF; channels only carry events to userland")
 	default:
 		g.errorf("operator %s is not supported in BPF", v.Op)
@@ -2210,7 +2258,7 @@ func (g *fgen) binop(v *ssa.BinOp) {
 		}
 		return
 	}
-	if k := g.kindOf(t); k != kScalar && !((k == kAgg || k == kSlice) && isCompare(v.Op)) {
+	if k := g.kindOf(t); k != kScalar && !((k == kAgg || k == kSlice || k == kHandle) && isCompare(v.Op)) {
 		g.errorf("%s", why(t))
 		return
 	}
@@ -2396,7 +2444,7 @@ func (g *fgen) compare(v *ssa.BinOp, target string, before func(), invert bool) 
 		g.errorf("strings can only be compared with == and != in BPF")
 		return
 	}
-	if g.kindOf(t) != kScalar {
+	if !word(g.kindOf(t)) {
 		g.errorf("%s", why(t))
 		return
 	}
@@ -2572,6 +2620,9 @@ func (g *fgen) mapOf(v ssa.Value) *Map {
 			}
 		}
 	}
+	if m, ok := g.innerOf(v); ok {
+		return m
+	}
 	g.errorf("maps and channels must be used directly through their package-level variable in BPF")
 	return nil
 }
@@ -2590,15 +2641,26 @@ func (g *fgen) lookup(v *ssa.Lookup) {
 	if m == nil {
 		return
 	}
-	if m.Object != "" {
+	switch {
+	case m.Type == ebpf.BloomFilter:
+		g.bloomHas(m, v)
+		return
+	case m.Type == ebpf.SockHash || m.Type == ebpf.SockMap:
+		g.errorf("map %s: a socket cannot be taken out of the map as a value; hand it to bpf.MsgRedirect or bpf.SkAssign by its key", m.Name)
+		return
+	case m.Object != "":
 		g.storageGet(m, v.Index, nil)
-	} else {
+	default:
+		// Reading a nil map finds nothing, as in Go.
+		absent := g.e.newLabel(g.name)
 		g.ptrTo(v.Index, asm.R2)
-		g.mapPtr(m, asm.R1)
+		g.emit(asm.Mov.Imm(asm.R0, 0))
+		g.mapArg(m, v.X, asm.R1, absent)
 		g.emit(asm.FnMapLookupElem.Call())
+		g.e.label(absent)
 	}
 
-	if m.ValuePtr {
+	if m.ValuePtr || m.Inner != nil {
 		// map[K]*V: the lookup result is the pointer, nil when missing.
 		if !v.CommaOk {
 			g.set(v, asm.R0)
@@ -2661,8 +2723,18 @@ func (g *fgen) mapUpdate(v *ssa.MapUpdate) {
 	if m == nil {
 		return
 	}
-	if m.Object != "" {
+	switch {
+	case m.Object != "":
 		g.storageGet(m, v.Key, v.Value)
+		return
+	case m.Type == ebpf.BloomFilter:
+		g.push(m, v.Key)
+		return
+	case m.Type == ebpf.SockHash || m.Type == ebpf.SockMap:
+		g.sockPut(m, v)
+		return
+	case m.Inner != nil:
+		g.errorf("map %s: the maps in a map of maps are put there from userland", m.Name)
 		return
 	}
 	g.ptrTo(v.Key, asm.R2)
@@ -2671,7 +2743,11 @@ func (g *fgen) mapUpdate(v *ssa.MapUpdate) {
 	} else {
 		g.ptrTo(v.Value, asm.R3)
 	}
-	g.mapPtr(m, asm.R1)
+	absent := ""
+	if m.outer != nil {
+		absent = g.panicLabel() // assignment to an entry of a nil map
+	}
+	g.mapArg(m, v.Map, asm.R1, absent)
 	g.emit(asm.Mov.Imm(asm.R4, 0)) // BPF_ANY
 	g.emit(asm.FnMapUpdateElem.Call())
 }
@@ -2682,6 +2758,10 @@ func (g *fgen) ringbufOutput(ch, x ssa.Value) bool {
 	m := g.mapOf(ch)
 	if m == nil {
 		return false
+	}
+	if m.Type == ebpf.Queue || m.Type == ebpf.Stack {
+		g.push(m, x)
+		return true
 	}
 	g.ptrTo(x, asm.R2)
 	g.mapPtr(m, asm.R1)
@@ -2700,8 +2780,12 @@ func (g *fgen) ringbufOutput(ch, x ssa.Value) bool {
 //
 // whose default branch runs when the ring buffer is full.
 func (g *fgen) selectSend(v *ssa.Select) {
+	if !v.Blocking && len(v.States) == 1 && v.States[0].Dir == types.RecvOnly {
+		g.selectRecv(v)
+		return
+	}
 	if v.Blocking || len(v.States) != 1 || v.States[0].Dir != types.SendOnly {
-		g.errorf("only a select with one send case and a default is supported in BPF")
+		g.errorf("only a select with one case and a default is supported in BPF")
 		return
 	}
 	if !g.ringbufOutput(v.States[0].Chan, v.States[0].Send) {

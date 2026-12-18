@@ -672,6 +672,10 @@ func (g *fgen) elemPtr(s ssa.Value, es int64) {
 			// Packet slices are of bytes: the index is the offset.
 			g.third(asm.R5, l)
 			g.emit(asm.JGE.Reg(asm.R4, asm.R5, g.panicLabel()))
+		} else {
+			// The verifier only follows a packet pointer that has moved
+			// by less than 64k, which is as long as a packet gets.
+			g.emit(asm.JGT.Imm(asm.R4, int32(0xffff-es), g.panicLabel()))
 		}
 		g.emit(asm.LoadMem(asm.R0, asm.R10, l.off, asm.DWord))
 		g.emit(asm.Add.Reg(asm.R0, asm.R4))

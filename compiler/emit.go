@@ -90,6 +90,18 @@ var mapTypeNames = map[ebpf.MapType]string{
 	ebpf.InodeStorage:  "ebpf.InodeStorage",
 	ebpf.SkStorage:     "ebpf.SkStorage",
 	ebpf.CgroupStorage: "ebpf.CgroupStorage",
+
+	ebpf.Queue:        "ebpf.Queue",
+	ebpf.Stack:        "ebpf.Stack",
+	ebpf.BloomFilter:  "ebpf.BloomFilter",
+	ebpf.HashOfMaps:   "ebpf.HashOfMaps",
+	ebpf.ArrayOfMaps:  "ebpf.ArrayOfMaps",
+	ebpf.ProgramArray: "ebpf.ProgramArray",
+	ebpf.DevMap:       "ebpf.DevMap",
+	ebpf.CPUMap:       "ebpf.CPUMap",
+	ebpf.XSKMap:       "ebpf.XSKMap",
+	ebpf.SockMap:      "ebpf.SockMap",
+	ebpf.SockHash:     "ebpf.SockHash",
 }
 
 var progTypeNames = map[ebpf.ProgramType]string{
@@ -101,6 +113,10 @@ var progTypeNames = map[ebpf.ProgramType]string{
 	ebpf.SchedCLS:       "ebpf.SchedCLS",
 	ebpf.CGroupSKB:      "ebpf.CGroupSKB",
 	ebpf.CGroupSockAddr: "ebpf.CGroupSockAddr",
+	ebpf.SocketFilter:   "ebpf.SocketFilter",
+	ebpf.SockOps:        "ebpf.SockOps",
+	ebpf.SkMsg:          "ebpf.SkMsg",
+	ebpf.SkLookup:       "ebpf.SkLookup",
 	ebpf.PerfEvent:      "ebpf.PerfEvent",
 	ebpf.Kprobe:         "ebpf.Kprobe",
 }
@@ -143,6 +159,11 @@ func (r *Result) Generate() ([]byte, error) {
 		mf := mapField{m: m, name: field(m.Name)}
 		if m.Type == ebpf.StackTrace {
 			p("\t// %s holds the stack traces recorded in %s.\n\t%s *rt.StackMap\n\n", mf.name, m.Name, mf.name)
+			mfs = append(mfs, mf)
+			continue
+		}
+		if doc, typ, _ := r.special(m, &errs); typ != "" {
+			p("\t// %s %s\n\t%s %s\n\n", mf.name, doc, mf.name, typ)
 			mfs = append(mfs, mf)
 			continue
 		}
@@ -190,6 +211,10 @@ func (r *Result) Generate() ([]byte, error) {
 		}
 	}
 	for _, mf := range mfs {
+		if _, _, ctor := r.special(mf.m, new([]error)); ctor != "" {
+			p("\to.%s = %s\n", mf.name, ctor)
+			continue
+		}
 		if mf.m.Type == ebpf.RingBuf {
 			p("\t{\n\t\tch, err := rt.NewChan[%s](coll.Maps[%q])\n\t\tif err != nil {\n\t\t\to.Close()\n\t\t\treturn nil, err\n\t\t}\n", mf.v, mf.m.Name)
 			p("\t\to.%s = ch.C\n\t\to.closes = append(o.closes, ch.Close)\n\t}\n", mf.name)
@@ -244,7 +269,19 @@ func (r *Result) Generate() ([]byte, error) {
 		case "tc":
 			p("// Attach%s attaches %s to the %s side of the network interface with the\n// given index.\n", f, pr.Name, pr.Attach)
 			p("func (o *Objects) Attach%s(ifindex int) (link.Link, error) {\n\treturn link.AttachTCX(link.TCXOptions{Program: o.%s, Interface: ifindex, Attach: ebpf.Attach%s})\n}\n\n", f, f, pr.AttachType)
-		case "cgroup_skb", "cgroup_sock_addr":
+		case "socket_filter":
+			p("// Attach%s attaches %s to a socket, for example a *net.UDPConn or a\n// *net.IPConn: the socket then only receives what the program keeps.\n", f, pr.Name)
+			p("func (o *Objects) Attach%s(socket rt.Conn) error {\n\treturn rt.AttachSocket(o.%s, socket)\n}\n\n", f, f)
+		case "sk_msg":
+			p("// Attach%s has %s see what the sockets in %s send. Close what it\n// returns to stop.\n", f, pr.Name, pr.Attach)
+			p("func (o *Objects) Attach%s() (io.Closer, error) {\n\treturn rt.AttachSockMap(o.%s, o.coll.Maps[%q], ebpf.AttachSkMsgVerdict)\n}\n\n", f, f, pr.Attach)
+		case "sk_lookup":
+			p("// Attach%s has %s pick the socket for what comes in, in the network\n// namespace of this process.\n", f, pr.Name)
+			p("func (o *Objects) Attach%s() (link.Link, error) {\n\treturn rt.AttachNetNS(o.%s)\n}\n\n", f, f)
+		case "iter":
+			p("// Open%s starts a run of %s over every %s the kernel has. Reading\n// gives what the program writes; close it when done.\n", f, pr.Name, pr.Attach)
+			p("func (o *Objects) Open%s() (io.ReadCloser, error) {\n\treturn rt.OpenIter(o.%s)\n}\n\n", f, f)
+		case "cgroup_skb", "cgroup_sock_addr", "sockops":
 			p("// Attach%s attaches %s (%s %s) to the cgroup at the given path, for\n// example /sys/fs/cgroup.\n", f, pr.Name, pr.Kind, pr.Attach)
 			p("func (o *Objects) Attach%s(cgroup string) (link.Link, error) {\n\treturn link.AttachCgroup(link.CgroupOptions{Path: cgroup, Program: o.%s, Attach: ebpf.Attach%s})\n}\n\n", f, f, pr.AttachType)
 		case "uprobe", "uretprobe":
@@ -286,6 +323,10 @@ func (r *Result) Generate() ([]byte, error) {
 		m := mf.m
 		if m.Type == ebpf.RingBuf {
 			p("\t\t\t%q: {Name: %q, Type: %s, MaxEntries: %d},\n", m.Name, m.Name, mapTypeNames[m.Type], m.MaxEntries)
+			continue
+		}
+		if spec := r.specialSpec(m); spec != "" {
+			p("\t\t\t%q: %s,\n", m.Name, spec)
 			continue
 		}
 		if m.Type == ebpf.StackTrace || m.Type == ebpf.LPMTrie {
@@ -331,6 +372,9 @@ func (r *Result) Generate() ([]byte, error) {
 		if pr.Type == ebpf.Tracing || pr.Type == ebpf.LSM {
 			attach += fmt.Sprintf("AttachTo: %q, ", pr.Attach)
 		}
+		if f := pr.flags(); f != 0 {
+			attach += fmt.Sprintf("Flags: %d, ", f)
+		}
 		p("\t\t\t%q: {Name: %q, Type: %s, %sLicense: %q, Instructions: %s},\n",
 			pr.Name, pr.Name, progTypeNames[pr.Type], attach, r.License, pr.Name)
 	}
@@ -372,9 +416,19 @@ func (r *Result) Generate() ([]byte, error) {
 					if i > 0 {
 						p(", ")
 					}
-					p("{Name: %q, Pointer: %v}", pa.Name, pa.Pointer)
+					p("{Name: %q, Pointer: %v", pa.Name, pa.Pointer)
+					if pa.Size != 0 {
+						p(", Size: %d", pa.Size)
+					}
+					if pa.Ctx != "" {
+						p(", Ctx: %q", pa.Ctx)
+					}
+					p("}")
 				}
 				p("}")
+			}
+			if f.Global {
+				p(", Global: true")
 			}
 			p("},\n")
 		}
@@ -462,4 +516,74 @@ func insLiteral(ins asm.Instruction) string {
 		lit += fmt.Sprintf(".WithReference(%q)", ref)
 	}
 	return lit
+}
+
+// special describes the Objects field of a map of one of the less common
+// kinds: what to say about it, its type, and the expression that makes it
+// in Load. The type is empty for the other kinds.
+func (r *Result) special(m *Map, errs *[]error) (doc, typ, ctor string) {
+	coll := fmt.Sprintf("coll.Maps[%q]", m.Name)
+	switch m.Type {
+	case ebpf.Queue, ebpf.Stack:
+		t := r.userType(m.Value, m.Name, errs)
+		what := map[ebpf.MapType]string{ebpf.Queue: "queue", ebpf.Stack: "stack"}[m.Type]
+		return fmt.Sprintf("is the kernel-side %s %s.", what, m.Name),
+			fmt.Sprintf("*rt.Queue[%s]", t), fmt.Sprintf("rt.NewQueue[%s](%s)", t, coll)
+	case ebpf.BloomFilter:
+		t := r.userType(m.Key, m.Name, errs)
+		return fmt.Sprintf("is the kernel-side set %s, a bloom filter.", m.Name),
+			fmt.Sprintf("*rt.Bloom[%s]", t), fmt.Sprintf("rt.NewBloom[%s](%s)", t, coll)
+	case ebpf.HashOfMaps, ebpf.ArrayOfMaps:
+		t := fmt.Sprintf("%s, %s, %s", r.userType(m.Key, m.Name, errs), r.userType(m.Inner.Key, m.Name, errs), r.userType(m.Inner.Value, m.Name, errs))
+		return fmt.Sprintf("is the kernel-side map of maps %s. The maps in it are put there from here.", m.Name),
+			fmt.Sprintf("*rt.MapOfMaps[%s]", t), fmt.Sprintf("rt.NewMapOfMaps[%s](%s, %s)", t, coll, r.innerSpec(m))
+	case ebpf.SockMap, ebpf.SockHash:
+		t := r.userType(m.Key, m.Name, errs)
+		return fmt.Sprintf("is the kernel-side map of sockets %s.", m.Name),
+			fmt.Sprintf("*rt.SockMap[%s]", t), fmt.Sprintf("rt.NewSockMap[%s](%s)", t, coll)
+	case ebpf.ProgramArray:
+		return fmt.Sprintf("is the kernel-side array of programs %s.", m.Name),
+			"*rt.ProgArray", fmt.Sprintf("rt.NewProgArray(%s)", coll)
+	case ebpf.DevMap:
+		return fmt.Sprintf("is where %s.Redirect sends packets: the index of a network\n\t// interface for each slot in use.", m.Name),
+			"*rt.Map[uint32, uint32]", fmt.Sprintf("rt.NewMap[uint32, uint32](%s)", coll)
+	case ebpf.CPUMap:
+		return fmt.Sprintf("is where %s.Redirect sends packets: slot n is CPU n, and its value\n\t// the length of the queue to give that CPU.", m.Name),
+			"*rt.Map[uint32, uint32]", fmt.Sprintf("rt.NewMap[uint32, uint32](%s)", coll)
+	case ebpf.XSKMap:
+		return fmt.Sprintf("is where %s.Redirect sends packets: the file descriptor of an\n\t// AF_XDP socket for each receive queue in use.", m.Name),
+			"*rt.Map[uint32, uint32]", fmt.Sprintf("rt.NewMap[uint32, uint32](%s)", coll)
+	}
+	return "", "", ""
+}
+
+// innerSpec is the Go source of the description of the maps in a map of
+// maps.
+func (r *Result) innerSpec(m *Map) string {
+	in := m.Inner
+	return fmt.Sprintf("&ebpf.MapSpec{Name: %q, Type: %s, KeySize: %d, ValueSize: %d, MaxEntries: %d}",
+		in.Name, mapTypeNames[in.Type], in.KeySize, in.ValueSize, in.MaxEntries)
+}
+
+// specialSpec is the Go source of the description of a map of one of the
+// less common kinds, or empty for the others. These take no type
+// information.
+func (r *Result) specialSpec(m *Map) string {
+	if _, typ, _ := r.special(m, new([]error)); typ == "" {
+		return ""
+	}
+	s := fmt.Sprintf("{Name: %q, Type: %s, KeySize: %d, ValueSize: %d, MaxEntries: %d", m.Name, mapTypeNames[m.Type], m.KeySize, m.ValueSize, m.MaxEntries)
+	if m.Inner != nil {
+		s += ", InnerMap: " + r.innerSpec(m)
+	}
+	if len(m.Progs) > 0 {
+		s += ", Contents: []ebpf.MapKV{"
+		for slot := range m.MaxEntries {
+			if name, ok := m.Progs[slot]; ok {
+				s += fmt.Sprintf("{Key: uint32(%d), Value: %q}, ", slot, name)
+			}
+		}
+		s = strings.TrimSuffix(s, ", ") + "}"
+	}
+	return s + "}"
 }

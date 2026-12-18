@@ -79,6 +79,10 @@ func (g *fgen) findEach() {
 			if m == nil {
 				continue
 			}
+			if m.outer != nil {
+				g.errorf("map %s: the kernel cannot go through a map that comes out of a map of maps", m.outer.Name)
+				continue
+			}
 			switch m.Type {
 			case ebpf.Hash, ebpf.LRUHash, ebpf.PerCPUHash, ebpf.LRUCPUHash, ebpf.Array, ebpf.PerCPUArray:
 			default:

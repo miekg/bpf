@@ -9,6 +9,7 @@ import (
 	"go/parser"
 	"go/token"
 	"go/types"
+	"io"
 	maps0 "maps"
 	"math/rand"
 	"net"
@@ -21,6 +22,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
@@ -34,14 +36,18 @@ import (
 	"github.com/miekg/bpf/internal/tests/closures"
 	"github.com/miekg/bpf/internal/tests/deferred"
 	"github.com/miekg/bpf/internal/tests/each"
+	"github.com/miekg/bpf/internal/tests/global"
 	"github.com/miekg/bpf/internal/tests/lang"
 	"github.com/miekg/bpf/internal/tests/loops"
 	"github.com/miekg/bpf/internal/tests/maps"
 	"github.com/miekg/bpf/internal/tests/maptypes"
+	"github.com/miekg/bpf/internal/tests/moremaps"
 	"github.com/miekg/bpf/internal/tests/panics"
+	"github.com/miekg/bpf/internal/tests/progs"
 	"github.com/miekg/bpf/internal/tests/resize"
 	"github.com/miekg/bpf/internal/tests/skb"
 	"github.com/miekg/bpf/internal/tests/slices"
+	"github.com/miekg/bpf/internal/tests/socks"
 	"github.com/miekg/bpf/internal/tests/strs"
 	"github.com/miekg/bpf/rt"
 )
@@ -613,6 +619,30 @@ func TestUnsupported(t *testing.T) {
 		"strings cannot be joined",
 		"bad.go:97:4: a string cannot be stored",
 		"only a slice of bytes can be converted to a string",
+		"receiving from queue would wait until there is something in it",
+		"map set: nothing can be taken out of a //bpf:bloom set",
+		"map set: the kernel cannot go through the entries of this kind of map",
+		"map notASet: a //bpf:bloom map is a set, map[K]struct{}",
+		"map nested: the maps in a map of maps are put there from userland",
+		"map nested: the kernel cannot go through a map that comes out of a map of maps",
+		"stages: a program in an array can only be called from the function of the program itself",
+		"stages: the call does not come back, so its result can only be returned",
+		"stages: a test of a program slot against nil must be followed at once by the call",
+		"helpers: slot 1: notAProgram is not a program",
+		"map sockets: a socket cannot be taken out of the map as a value",
+		"map sockets: sockets are put in by a sockops program, as sockets[k] = ctx.Sock(), or from userland",
+		"bpf.SkAssign is for //bpf:sk_lookup programs",
+		"//bpf:sk_msg nosuch: nosuch is not a map of sockets",
+		"this helper may sleep, which only a sleepable program can do",
+		"a socket filter cannot reach into the packet; copy what it needs out with bpf.SkbLoad",
+		"bpf.SeqWrite is for //bpf:iter programs",
+		"//bpf:xdp.s: only fentry, fexit, lsm, uprobe, uretprobe and iter programs can be sleepable",
+		"//bpf:global gSlice: parameter b is a slice, which the kernel cannot check a caller against",
+		"//bpf:global gText: parameter s is a string",
+		"//bpf:global gPointers: parameter c must point to integers, arrays or structs of them",
+		"//bpf:global gKernel: parameter t points into the kernel",
+		"//bpf:global gMany: a global function has at most five parameters",
+		"//bpf:global gResult: a result of a global function is an integer, an array or a struct of them, not []byte",
 	} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("missing error %q", want)
@@ -623,7 +653,10 @@ func TestUnsupported(t *testing.T) {
 // TestExamples compiles the examples, loads them (which runs the verifier)
 // and checks that the checked-in generated files are current.
 func TestExamples(t *testing.T) {
-	for _, dir := range []string{"../examples/execsnoop", "../examples/xdpcount", "../examples/syscount", "../examples/hello", "../examples/mmsgcount"} {
+	for _, dir := range []string{
+		"../examples/execsnoop", "../examples/xdpcount", "../examples/syscount", "../examples/hello", "../examples/mmsgcount",
+		"../examples/systime", "../examples/tasks", "../examples/tcplife", "../examples/portrange", "../examples/xdpblock",
+	} {
 		r, _ := load(t, dir)
 		src, err := r.Generate()
 		if err != nil {
@@ -1781,4 +1814,511 @@ func TestClosures(t *testing.T) {
 		t.Errorf("%d panics and %d different results in 3000 runs", panics, len(results))
 	}
 	same(t, "deferred literals run", get[uint64](v, "Calls"), closures.Calls)
+}
+
+// TestGlobal runs //bpf:global functions in the kernel and as plain Go, and
+// checks that the kernel took them as global functions.
+func TestGlobal(t *testing.T) {
+	r, coll := load(t, "../internal/tests/global")
+	prog := coll.Programs["Run"]
+	v := newVars(t, r, coll)
+	stats := rt.NewMap[uint32, global.Stat](coll.Maps["Stats"])
+	global.Stats = map[uint32]global.Stat{}
+
+	globals := map[string]bool{}
+	for _, f := range r.Progs[0].Funcs {
+		if f.Global {
+			globals[f.Name] = true
+		}
+	}
+	for _, name := range []string{"triple", "account", "swap", "peek", "mix", "fill"} {
+		if !globals[name] {
+			t.Errorf("%s was not compiled as a global function", name)
+		}
+	}
+	if globals["fold"] || globals["Run"] {
+		t.Errorf("fold and Run are not global: %v", globals)
+	}
+
+	rng := rand.New(rand.NewSource(23))
+	panics, results := 0, map[uint32]bool{}
+	for range 3000 {
+		pkt := make([]byte, 8+rng.Intn(120))
+		rng.Read(pkt[:8])
+		got, _, err := prog.Test(append(pkt, make([]byte, 14)...)[:max(len(pkt), 14)])
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := func() (ret uint32) {
+			defer func() {
+				if recover() != nil {
+					ret = 0
+				}
+			}()
+			return uint32(global.Run(bpf.NewXDP(bytes.Clone(pkt))))
+		}()
+		if got != want {
+			t.Fatalf("packet %x: kernel returned %#x, Go %#x", pkt[:8], got, want)
+		}
+		if want == 0 {
+			panics++
+		}
+		results[want] = true
+	}
+	if panics < 100 || panics > 2500 || len(results) < 400 {
+		t.Errorf("%d panics and %d different results in 3000 runs", panics, len(results))
+	}
+	same(t, "calls of peek", get[uint64](v, "Calls"), global.Calls)
+	for k := range uint32(4) {
+		got, _ := stats.Get(k)
+		if want := global.Stats[k]; got != want {
+			t.Errorf("Stats[%d] = %+v in the kernel, %+v in Go", k, got, want)
+		}
+	}
+}
+
+// TestMoreMaps runs queues, a bloom filter, maps of maps, tail calls and
+// redirect maps in the kernel and as plain Go.
+func TestMoreMaps(t *testing.T) {
+	r, coll := load(t, "../internal/tests/moremaps")
+	prog := coll.Programs["Run"]
+	v := newVars(t, r, coll)
+
+	// What userland sets up, on both sides.
+	tenants := rt.NewMapOfMaps[uint32, moremaps.Flow, uint64](coll.Maps["Tenants"], nil)
+	slots := rt.NewMapOfMaps[uint32, uint32, moremaps.Stat](coll.Maps["Slots"], nil)
+	spec, err := r.CollectionSpec()
+	must(t, err)
+	tenants = rt.NewMapOfMaps[uint32, moremaps.Flow, uint64](coll.Maps["Tenants"], spec.Maps["Tenants"].InnerMap)
+	slots = rt.NewMapOfMaps[uint32, uint32, moremaps.Stat](coll.Maps["Slots"], spec.Maps["Slots"].InnerMap)
+	inner := map[uint32]*rt.Map[moremaps.Flow, uint64]{}
+	for _, id := range []uint32{0, 2} {
+		m, err := tenants.New(id, 64)
+		must(t, err)
+		inner[id] = m
+		moremaps.Tenants[id] = map[moremaps.Flow]uint64{}
+	}
+	stats := map[uint32]*rt.Map[uint32, moremaps.Stat]{}
+	for _, id := range []uint32{1, 3} {
+		m, err := slots.New(id, 8)
+		must(t, err)
+		stats[id] = m
+		moremaps.Slots[id] = map[uint32]*moremaps.Stat{}
+	}
+	ports := rt.NewMap[uint32, uint32](coll.Maps["Ports"])
+	must(t, ports.Put(2, 1)) // the loopback interface
+	must(t, ports.Put(6, 1))
+	moremaps.Ports.Set(2, 1)
+	moremaps.Ports.Set(6, 1)
+	cpus := rt.NewMap[uint32, uint32](coll.Maps["CPUs"])
+	must(t, cpus.Put(0, 64))
+	moremaps.CPUs.Set(0, 64)
+
+	stages := rt.NewProgArray(coll.Maps["Stages"])
+	rng := rand.New(rand.NewSource(29))
+	results := map[uint32]int{}
+	for i := range 6000 {
+		switch i {
+		case 2000: // a program put in from userland, and one taken out
+			must(t, stages.Set(3, coll.Programs["Even"]))
+			moremaps.Stages[3] = moremaps.Even
+		case 4000:
+			must(t, stages.Clear(1))
+			moremaps.Stages[1] = nil
+		}
+		pkt := make([]byte, 16+rng.Intn(40))
+		rng.Read(pkt[:6])
+		got, _, err := prog.Test(pkt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := func() (ret uint32) {
+			defer func() {
+				if recover() != nil {
+					ret = 0
+				}
+			}()
+			return moremaps.Run(bpf.NewXDP(bytes.Clone(pkt)))
+		}()
+		if got != want {
+			t.Fatalf("run %d, packet %x: kernel returned %d, Go %d", i, pkt[:6], got, want)
+		}
+		results[want]++
+	}
+	// Every branch was taken, the panic of an empty slot included.
+	for _, want := range []uint32{0, 1, 2, 3, 4, 5, 8, 9, 11, 12, 13, 19, 20, 21, bpf.XDPRedirect} {
+		if results[want] == 0 {
+			t.Errorf("no run returned %d", want)
+		}
+	}
+	if len(results) < 300 {
+		t.Errorf("only %d different results", len(results))
+	}
+	same(t, "jobs dropped", get[uint64](v, "Dropped"), moremaps.Dropped)
+	same(t, "handed over", get[uint64](v, "Handed"), moremaps.Handed)
+
+	// The same contents on both sides, seen from userland.
+	for id, m := range inner {
+		n := 0
+		for f, c := range m.All() {
+			n++
+			if moremaps.Tenants[id][f] != c {
+				t.Errorf("Tenants[%d][%v] = %d in the kernel, %d in Go", id, f, c, moremaps.Tenants[id][f])
+			}
+		}
+		if n != len(moremaps.Tenants[id]) || n == 0 {
+			t.Errorf("Tenants[%d] has %d entries in the kernel, %d in Go", id, n, len(moremaps.Tenants[id]))
+		}
+		if again, ok := tenants.Get(id); !ok {
+			t.Errorf("Tenants[%d] is not there from userland", id)
+		} else {
+			again.Raw().Close()
+		}
+	}
+	for id, m := range stats {
+		for k, st := range m.All() {
+			if w := moremaps.Slots[id][k]; w == nil || *w != st {
+				t.Errorf("Slots[%d][%d] = %+v in the kernel, %+v in Go", id, k, st, w)
+			}
+		}
+	}
+	jobs := rt.NewQueue[moremaps.Job](coll.Maps["Jobs"])
+	for {
+		j, ok := jobs.Pop()
+		var w moremaps.Job
+		wok := false
+		select {
+		case w = <-moremaps.Jobs:
+			wok = true
+		default:
+		}
+		if ok != wok || j != w {
+			t.Fatalf("the queue holds %+v (%v) in the kernel, %+v (%v) in Go", j, ok, w, wok)
+		}
+		if !ok {
+			break
+		}
+	}
+	must(t, jobs.Push(moremaps.Job{ID: 7}))
+	if j, ok := jobs.Peek(); !ok || j.ID != 7 {
+		t.Errorf("Peek after Push: %+v, %v", j, ok)
+	}
+	// The stack: 5 did not fit, then 4, 3 and 2 come out; 1 is left.
+	got, _, err := coll.Programs["Lifo"].Test(make([]byte, 16))
+	must(t, err)
+	same(t, "what the stack gave back", got, uint32(5432))
+	pile := rt.NewQueue[uint32](coll.Maps["Pile"])
+	if x, ok := pile.Pop(); !ok || x != 1 {
+		t.Errorf("left on the stack: %d, %v", x, ok)
+	}
+	if _, ok := pile.Pop(); ok {
+		t.Errorf("the stack is not empty")
+	}
+	seen := rt.NewBloom[moremaps.Flow](coll.Maps["Seen"])
+	for f := range moremaps.Seen {
+		if !seen.Has(f) {
+			t.Errorf("%v is in the set in Go and not in the kernel", f)
+		}
+	}
+	must(t, seen.Add(moremaps.Flow{Src: 99, Dst: 99}))
+	if !seen.Has(moremaps.Flow{Src: 99, Dst: 99}) || seen.Has(moremaps.Flow{Src: 98, Dst: 99}) {
+		t.Errorf("the set from userland: added value missing, or one that was never added found")
+	}
+}
+
+// TestSocketFilter puts a filter on a UDP socket and checks what still
+// arrives, against the same function run as plain Go.
+func TestSocketFilter(t *testing.T) {
+	r, coll := load(t, "../internal/tests/progs")
+	v := newVars(t, r, coll)
+	recv, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	must(t, err)
+	defer recv.Close()
+	must(t, rt.AttachSocket(coll.Programs["Filter"], recv))
+	send, err := net.DialUDP("udp4", nil, recv.LocalAddr().(*net.UDPAddr))
+	must(t, err)
+	defer send.Close()
+
+	var want []string
+	for _, msg := range []string{"0 kept", "1 dropped", "2ttttttt cut short", "3t", "4", "", "6 kept as well", "\x08"} {
+		_, err := send.Write([]byte(msg))
+		must(t, err)
+		// What plain Go makes of it: the filter sees the UDP header first.
+		keep := progs.Filter(bpf.NewSKB(append(make([]byte, 8), msg...)))
+		if keep > 8 {
+			want = append(want, msg[:min(len(msg), keep-8)])
+		}
+	}
+	var got []string
+	buf := make([]byte, 100)
+	for range want {
+		recv.SetReadDeadline(time.Now().Add(2 * time.Second))
+		n, err := recv.Read(buf)
+		if err != nil {
+			break
+		}
+		got = append(got, string(buf[:n]))
+	}
+	recv.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
+	if n, err := recv.Read(buf); err == nil {
+		got = append(got, "and then: "+string(buf[:n]))
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("the socket received %q, want %q", got, want)
+	}
+	same(t, "kept", get[uint64](v, "Kept"), progs.Kept)
+	same(t, "cut", get[uint64](v, "Cut"), progs.Cut)
+	same(t, "too short to look at", get[uint64](v, "Short"), progs.Short)
+	if progs.Kept != 2 || progs.Cut != 1 || progs.Short != 3 {
+		t.Errorf("plain Go kept %d, cut %d and found %d too short", progs.Kept, progs.Cut, progs.Short)
+	}
+}
+
+// TestSockOps attaches a sockops program to the root cgroup and checks that
+// it sees both ends of a TCP connection of this process open and close.
+func TestSockOps(t *testing.T) {
+	r, coll := load(t, "../internal/tests/progs")
+	v := newVars(t, r, coll)
+	l, err := link.AttachCgroup(link.CgroupOptions{Path: cgroup2(t), Program: coll.Programs["Conns"], Attach: ebpf.AttachCGroupSockOps})
+	if err != nil {
+		t.Skip("the program loads, but cannot be attached to the cgroup:", err)
+	}
+	defer l.Close()
+
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	must(t, err)
+	defer ln.Close()
+	done := make(chan net.Conn)
+	go func() {
+		c, _ := ln.Accept()
+		done <- c
+	}()
+	c, err := net.Dial("tcp4", ln.Addr().String())
+	must(t, err)
+	server := <-done
+	lport := uint32(c.LocalAddr().(*net.TCPAddr).Port)
+	sport := uint32(ln.Addr().(*net.TCPAddr).Port)
+	c.Close()
+	server.Close()
+	time.Sleep(200 * time.Millisecond)
+
+	opened := rt.NewMap[progs.Conn, uint32](coll.Maps["Opened"])
+	closed := rt.NewMap[progs.Conn, uint32](coll.Maps["Closed"])
+	if op, ok := opened.Get(progs.Conn{Local: lport, Remote: sport}); !ok || op != bpf.SockOpsActiveEstablished {
+		t.Errorf("the client end %d -> %d: event %d, %v", lport, sport, op, ok)
+	}
+	if op, ok := opened.Get(progs.Conn{Local: sport, Remote: lport}); !ok || op != bpf.SockOpsPassiveEstablished {
+		t.Errorf("the server end %d <- %d: event %d, %v", sport, lport, op, ok)
+	}
+	for _, end := range []progs.Conn{{Local: lport, Remote: sport}, {Local: sport, Remote: lport}} {
+		if _, ok := closed.Get(end); !ok {
+			t.Errorf("no close seen for %+v: the state callback was not turned on", end)
+		}
+	}
+	if get[uint64](v, "Asked") == 0 {
+		t.Errorf("never asked for an initial receive window")
+	}
+}
+
+// TestIter reads from iterator programs: records, text, and a sleepable one
+// that reads the memory of this process.
+func TestIter(t *testing.T) {
+	r, coll := load(t, "../internal/tests/progs")
+	v := newVars(t, r, coll)
+
+	rd, err := rt.OpenIter(coll.Programs["Tasks"])
+	if err != nil {
+		t.Skip("the program loads, but cannot be run:", err)
+	}
+	var rerr error
+	n, me := 0, false
+	for task := range rt.Records[progs.Task](rd, &rerr) {
+		n++
+		if int(task.Tgid) == os.Getpid() {
+			me = true
+			if comm := string(bytes.TrimRight(task.Comm[:], "\x00")); !strings.HasPrefix(filepath.Base(os.Args[0]), comm) {
+				t.Errorf("this process is called %q there, and %q here", comm, filepath.Base(os.Args[0]))
+			}
+		}
+	}
+	rd.Close()
+	if rerr != nil || !me || n < 2 {
+		t.Errorf("%d tasks, this process among them: %v, error: %v", n, me, rerr)
+	}
+
+	rd, err = rt.OpenIter(coll.Programs["List"])
+	must(t, err)
+	text, err := io.ReadAll(rd)
+	rd.Close()
+	must(t, err)
+	lines := strings.Split(string(text), "\n")
+	if lines[0] != "    TGID      PID COMM" || len(lines) < n {
+		t.Errorf("%d lines of text for %d tasks, starting with %q", len(lines), n, lines[0])
+	}
+	if want := fmt.Sprintf("%8d %8d ", os.Getpid(), os.Getpid()); !strings.Contains(string(text), "\n"+want) {
+		t.Errorf("no line %q in:\n%s", want, text)
+	}
+
+	// The sleepable one copies a word out of this process.
+	secret := new(uint64)
+	*secret = 0x1122334455667788
+	rt.NewVar[uint64](v.data, v.offset["Where"]).Store(uint64(uintptr(unsafe.Pointer(secret))))
+	for _, p := range r.Progs {
+		if p.Name == "Peek" && !p.Sleepable {
+			t.Errorf("Peek is not marked sleepable")
+		}
+	}
+	rd, err = rt.OpenIter(coll.Programs["Peek"])
+	must(t, err)
+	var words []uint64
+	for w := range rt.Records[uint64](rd, &rerr) {
+		words = append(words, w)
+	}
+	rd.Close()
+	runtime.KeepAlive(secret)
+	if rerr != nil || len(words) != 1 || words[0] != *secret {
+		t.Errorf("read %#x from this process, want %#x (error: %v)", words, *secret, rerr)
+	}
+}
+
+// tcpListen listens on a free port of the loopback interface with plain
+// TCP. Go's listeners speak multipath TCP by default, and such a socket
+// cannot be in a map of sockets.
+func tcpListen(t *testing.T) *net.TCPListener {
+	t.Helper()
+	var lc net.ListenConfig
+	lc.SetMultipathTCP(false)
+	ln, err := lc.Listen(t.Context(), "tcp4", "127.0.0.1:0")
+	must(t, err)
+	return ln.(*net.TCPListener)
+}
+
+// TestSkLookup has an sk_lookup program hand connections to a port nobody
+// listens on to a listener out of a map of sockets.
+func TestSkLookup(t *testing.T) {
+	r, coll := load(t, "../internal/tests/socks")
+	v := newVars(t, r, coll)
+	ln := tcpListen(t)
+	defer ln.Close()
+	// A port that is free: bind one and close it again.
+	probe, err := net.Listen("tcp4", "127.0.0.1:0")
+	must(t, err)
+	door := probe.Addr().(*net.TCPAddr).Port
+	probe.Close()
+	rt.NewVar[uint32](v.data, v.offset["Door"]).Store(uint32(door))
+
+	l, err := rt.AttachNetNS(coll.Programs["Steer"])
+	if err != nil {
+		t.Skip("the program loads, but cannot be attached to the network namespace:", err)
+	}
+	defer l.Close()
+
+	dial := func() error {
+		c, err := net.DialTimeout("tcp4", fmt.Sprintf("127.0.0.1:%d", door), time.Second)
+		if err != nil {
+			return err
+		}
+		defer c.Close()
+		c.SetDeadline(time.Now().Add(2 * time.Second))
+		buf := make([]byte, 5)
+		if _, err := io.ReadFull(c, buf); err != nil || string(buf) != "hello" {
+			return fmt.Errorf("read %q: %v", buf, err)
+		}
+		return nil
+	}
+	if err := dial(); err == nil {
+		t.Fatal("connected to a port nobody listens on, with no listener in the map")
+	}
+	same(t, "lookups with nothing in the map", get[uint64](v, "None"), uint64(1))
+
+	listeners := rt.NewSockMap[uint32](coll.Maps["Listeners"])
+	must(t, listeners.Put(0, ln))
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			c.Write([]byte("hello"))
+			c.Close()
+		}
+	}()
+	if err := dial(); err != nil {
+		t.Errorf("the connection to port %d was not handed to the listener on %s: %v", door, ln.Addr(), err)
+	}
+	same(t, "connections steered", get[uint64](v, "Steered"), uint64(1))
+	must(t, listeners.Delete(0))
+	if err := dial(); err == nil {
+		t.Error("still connected after the listener was taken out of the map")
+	}
+}
+
+// TestSkMsg collects connections in a map of sockets from a sockops
+// program and has an sk_msg program judge what they send.
+func TestSkMsg(t *testing.T) {
+	r, coll := load(t, "../internal/tests/socks")
+	v := newVars(t, r, coll)
+	ln := tcpListen(t)
+	defer ln.Close()
+	sport := uint32(ln.Addr().(*net.TCPAddr).Port)
+	rt.NewVar[uint32](v.data, v.offset["Watch"]).Store(sport)
+
+	cg, err := link.AttachCgroup(link.CgroupOptions{Path: cgroup2(t), Program: coll.Programs["Track"], Attach: ebpf.AttachCGroupSockOps})
+	if err != nil {
+		t.Skip("the programs load, but the sockops program cannot be attached to the cgroup:", err)
+	}
+	defer cg.Close()
+	at, err := rt.AttachSockMap(coll.Programs["Msg"], coll.Maps["Conns"], ebpf.AttachSkMsgVerdict)
+	if err != nil {
+		t.Skip("the programs load, but the sk_msg program cannot be attached to the map:", err)
+	}
+	defer at.Close()
+
+	pair := func() (client, server net.Conn) {
+		done := make(chan net.Conn)
+		go func() {
+			c, _ := ln.Accept()
+			done <- c
+		}()
+		client, err := net.Dial("tcp4", ln.Addr().String())
+		must(t, err)
+		server = <-done
+		t.Cleanup(func() { client.Close(); server.Close() })
+		return client, server
+	}
+	c1, s1 := pair()
+	_, s2 := pair()
+	read := func(c net.Conn) string {
+		c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		buf := make([]byte, 64)
+		n, err := c.Read(buf)
+		if err != nil {
+			return "error: " + err.Error()
+		}
+		return string(buf[:n])
+	}
+
+	// Passed on as usual.
+	_, err = c1.Write([]byte("plain"))
+	must(t, err)
+	same(t, "what the server read", read(s1), "plain")
+	// Redirected: it turns up at the other connection's server end.
+	to := socks.Conn{Local: sport, Remote: uint32(s2.RemoteAddr().(*net.TCPAddr).Port)}
+	rt.NewVar[socks.Conn](v.data, v.offset["To"]).Store(to)
+	_, err = c1.Write([]byte("redirected"))
+	must(t, err)
+	same(t, "what the other server read", read(s2), "redirected")
+	_, err = c1.Write([]byte("last"))
+	must(t, err)
+	same(t, "what the server read then", read(s1), "last")
+	// Refused: the write fails. The kernel then goes on refusing what
+	// this socket sends without asking the program again, so this comes
+	// last.
+	if _, err := c1.Write([]byte("x marks it")); !errors.Is(err, syscall.EACCES) {
+		t.Errorf("the write of a message the program drops: %v", err)
+	}
+
+	same(t, "messages dropped", get[uint64](v, "Dropped"), uint64(1))
+	same(t, "messages moved", get[uint64](v, "Moved"), uint64(1))
+	same(t, "bytes seen", get[uint64](v, "Bytes"), uint64(len("plain")+len("x marks it")+len("redirected")+len("last")))
 }

@@ -16,20 +16,30 @@ type intrinsic func(g *fgen, v *ssa.Call, args []ssa.Value)
 // intrinsics maps Go functions to their BPF equivalent. Standard library
 // functions are listed where BPF has something with the same meaning.
 var intrinsics = map[string]intrinsic{
-	BPFPkg + ".KtimeGetNs":         helper(asm.FnKtimeGetNs),
-	BPFPkg + ".GetCurrentPidTgid":  helper(asm.FnGetCurrentPidTgid),
-	BPFPkg + ".GetCurrentUidGid":   helper(asm.FnGetCurrentUidGid),
-	BPFPkg + ".GetSmpProcessorID":  helper(asm.FnGetSmpProcessorId),
-	BPFPkg + ".GetCurrentComm":     memHelper(asm.FnGetCurrentComm),
-	BPFPkg + ".ProbeReadUser":      memHelper(asm.FnProbeReadUser),
-	BPFPkg + ".ProbeReadUserStr":   memHelper(asm.FnProbeReadUserStr),
-	BPFPkg + ".ProbeReadKernel":    memHelper(asm.FnProbeReadKernel),
-	BPFPkg + ".ProbeReadKernelStr": memHelper(asm.FnProbeReadKernelStr),
-	BPFPkg + ".CurrentTask":        currentTask,
-	BPFPkg + ".KernelPointer":      identity,
-	BPFPkg + ".Arg":                tracingArg,
-	"(*" + BPFPkg + ".XDP).Packet": packet(0, 4),
-	"(*" + BPFPkg + ".SKB).Packet": packet(76, 80),
+	BPFPkg + ".KtimeGetNs":                   helper(asm.FnKtimeGetNs),
+	BPFPkg + ".GetCurrentPidTgid":            helper(asm.FnGetCurrentPidTgid),
+	BPFPkg + ".GetCurrentUidGid":             helper(asm.FnGetCurrentUidGid),
+	BPFPkg + ".GetSmpProcessorID":            helper(asm.FnGetSmpProcessorId),
+	BPFPkg + ".GetCurrentComm":               memHelper(asm.FnGetCurrentComm),
+	BPFPkg + ".ProbeReadUser":                memHelper(asm.FnProbeReadUser),
+	BPFPkg + ".ProbeReadUserStr":             memHelper(asm.FnProbeReadUserStr),
+	BPFPkg + ".ProbeReadKernel":              memHelper(asm.FnProbeReadKernel),
+	BPFPkg + ".ProbeReadKernelStr":           memHelper(asm.FnProbeReadKernelStr),
+	BPFPkg + ".CopyFromUser":                 sleeping(memHelper(asm.FnCopyFromUser)),
+	BPFPkg + ".SkbLoad":                      skbLoad,
+	BPFPkg + ".SeqWrite":                     seqWrite,
+	BPFPkg + ".SeqPrintf":                    seqPrintf,
+	BPFPkg + ".SeqNum":                       seqNum,
+	"(*" + BPFPkg + ".SockOps).SetCallbacks": sockOpsFlags,
+	BPFPkg + ".CurrentTask":                  currentTask,
+	BPFPkg + ".KernelPointer":                identity,
+	BPFPkg + ".Arg":                          tracingArg,
+	"(*" + BPFPkg + ".XDP).Packet":           packet(0, 4),
+	"(*" + BPFPkg + ".SKB).Packet":           packet(76, 80),
+	"(*" + BPFPkg + ".SkMsg).Data":           packetPtrs(0, 8, asm.DWord),
+	"(*" + BPFPkg + ".SockOps).Sock":         theSock,
+	BPFPkg + ".MsgRedirect":                  msgRedirect,
+	BPFPkg + ".SkAssign":                     skAssign,
 
 	BPFPkg + ".KtimeGetBootNs":             helper(asm.FnKtimeGetBootNs),
 	BPFPkg + ".KtimeGetCoarseNs":           helper(asm.FnKtimeGetCoarseNs),
@@ -228,12 +238,20 @@ func memHelper(fn asm.BuiltinFunc) intrinsic {
 // packet compiles ctx.Packet(): the slice is the pair data, data_end.
 //
 // data and dataEnd are the offsets of those fields in the context.
-func packet(data, dataEnd int16) intrinsic {
+func packet(data, dataEnd int16) intrinsic { return packetPtrs(data, dataEnd, asm.Word) }
+
+// packetPtrs is packet for a context that holds the two pointers in fields
+// of the given size.
+func packetPtrs(data, dataEnd int16, size asm.Size) intrinsic {
 	return func(g *fgen, v *ssa.Call, args []ssa.Value) {
+		if g.c.progType == ebpf.SocketFilter {
+			g.errorf("a socket filter cannot reach into the packet; copy what it needs out with bpf.SkbLoad(ctx, offset, &dst)")
+			return
+		}
 		dst := g.loc(v)
 		ctx := g.use(args[0], asm.R1)
-		g.emit(asm.LoadMem(asm.R2, ctx, data, asm.Word))
-		g.emit(asm.LoadMem(asm.R3, ctx, dataEnd, asm.Word))
+		g.emit(asm.LoadMem(asm.R2, ctx, data, size))
+		g.emit(asm.LoadMem(asm.R3, ctx, dataEnd, size))
 		g.emit(asm.StoreMem(asm.R10, dst.off, asm.R2, asm.DWord))
 		g.emit(asm.StoreMem(asm.R10, dst.off+8, asm.R3, asm.DWord))
 		g.emit(asm.Sub.Reg(asm.R3, asm.R2))
@@ -247,7 +265,7 @@ func isPacketCall(fn *ssa.Function) bool {
 		return false
 	}
 	switch fn.RelString(nil) {
-	case "(*" + BPFPkg + ".XDP).Packet", "(*" + BPFPkg + ".SKB).Packet":
+	case "(*" + BPFPkg + ".XDP).Packet", "(*" + BPFPkg + ".SKB).Packet", "(*" + BPFPkg + ".SkMsg).Data":
 		return true
 	}
 	return false
@@ -461,9 +479,20 @@ func (g *fgen) call(v *ssa.Call) {
 				g.storageDelete(m, com.Args[1])
 				return
 			}
+			if m.Type == ebpf.BloomFilter {
+				g.errorf("map %s: nothing can be taken out of a //bpf:bloom set", m.Name)
+				return
+			}
+			if m.Inner != nil {
+				g.errorf("map %s: the maps in a map of maps are taken out from userland", m.Name)
+				return
+			}
+			// Deleting from a nil map does nothing, as in Go.
+			absent := g.e.newLabel(g.name)
 			g.ptrTo(com.Args[1], asm.R2)
-			g.mapPtr(m, asm.R1)
+			g.mapArg(m, com.Args[0], asm.R1, absent)
 			g.emit(asm.FnMapDeleteElem.Call())
+			g.e.label(absent)
 		case "min", "max":
 			// The first value, replaced by each later one that is
 			// smaller (or larger).
@@ -504,6 +533,14 @@ func (g *fgen) call(v *ssa.Call) {
 		return
 	}
 	callee := com.StaticCallee()
+	if t := g.tails[v]; t != nil {
+		// Nothing of this function is left to do once the other program
+		// runs, so what it holds is given up first.
+		g.loopLeave(nil)
+		g.tailCall(t, com.Args[0])
+		g.emit(asm.Ja.Label(g.panicLabel())) // an empty slot: calling nil
+		return
+	}
 	if callee == nil {
 		g.errorf("calls through function values are not supported in BPF")
 		return

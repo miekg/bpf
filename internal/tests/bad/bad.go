@@ -31,7 +31,7 @@ func Run(ctx *bpf.XDP) int {
 	f := 1.5 * float64(ev.N)
 	buf := make([]byte, ev.N)
 	local := map[int]int{}
-	return int(f) + len(buf) + len(local) + int(either(ctx, start)) + len(dangling()) + loops(start) + text("x", start) + objects() + overMaps() + literals(start, buf)
+	return int(f) + len(buf) + len(local) + int(either(ctx, start)) + len(dangling()) + loops(start) + text("x", start) + objects() + overMaps() + literals(start, buf) + globals(ctx, buf) + moreMaps(ctx)
 }
 
 func either(ctx *bpf.XDP, n int) byte {
@@ -138,4 +138,93 @@ func literals(n int, pkt []byte) int {
 	shorten := func() { pkt = pkt[1:] } // assigns to a slice of the function around it
 	shorten()
 	return keep(1) + len(pkt)
+}
+
+type cell struct{ next *cell }
+
+//bpf:kernel task_struct
+type kTask struct{ Tgid int32 }
+
+func globals(ctx *bpf.XDP, pkt []byte) int {
+	var c cell
+	t := bpf.CurrentTask[kTask]()
+	return gSlice(pkt) + gText("x") + gPointers(&c) + gKernel(t) + gMany(1, 2, 3, 4, 5, 6) + len(gResult(1))
+}
+
+//bpf:global
+func gSlice(b []byte) int { return len(b) }
+
+//bpf:global
+func gText(s string) int { return len(s) }
+
+//bpf:global
+func gPointers(c *cell) int { return 1 }
+
+//bpf:global
+func gKernel(t *kTask) int { return 2 }
+
+//bpf:global
+func gMany(a, b, c, d, e, f int) int { return a + b + c + d + e + f }
+
+//bpf:global
+func gResult(n int) []byte { return nil }
+
+//bpf:queue
+var queue = make(chan uint32, 4)
+
+//bpf:bloom
+var set = make(map[uint32]struct{}, 100)
+
+//bpf:bloom
+var notASet = make(map[uint32]uint32, 100)
+
+var nested = make(map[uint32]map[uint32]uint32, 4)
+
+func helper(x int) int { return x }
+
+var stages = [2]func(*bpf.XDP) int{0: other}
+
+//bpf:xdp
+func other(ctx *bpf.XDP) int { return 1 }
+
+var helpers = [2]func(*bpf.XDP) int{1: notAProgram}
+
+func notAProgram(ctx *bpf.XDP) int { return 1 }
+
+func moreMaps(ctx *bpf.XDP) int {
+	n := int(<-queue)
+	delete(set, 3)
+	for range set {
+		n++
+	}
+	nested[1] = nil
+	for range nested[2] {
+		n++
+	}
+	n += stages[0](ctx)
+	if f := stages[1]; f != nil {
+		n++
+		return f(ctx)
+	}
+	return n + helpers[1](ctx)
+}
+
+//bpf:socket_filter
+func filter(ctx *bpf.SKB) int {
+	var word uint64
+	bpf.CopyFromUser(&word, 0)
+	return len(ctx.Packet()) + bpf.SeqWrite(nil, &word)
+}
+
+//bpf:xdp.s
+func sleepy(ctx *bpf.XDP) int { return 0 }
+
+var sockets = make(map[uint32]*bpf.Sock, 4)
+
+//bpf:sk_msg nosuch
+func msgBad(ctx *bpf.SkMsg) int {
+	if sockets[1] != nil {
+		sockets[2] = nil
+	}
+	return bpf.SkAssign(nil, sockets, 1, 0)
 }
