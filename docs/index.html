@@ -298,7 +298,7 @@
       <div class="pair">
         <figure class="pane">
           <figcaption>
-            <strong>hello.py</strong> Python, with the kernel side as C in a string
+            <strong>hello.py</strong> Python (kernel side as C)
           </figcaption>
           <pre><code><span class="l py"><i>#!/usr/bin/env python3</i></span><span class="l py">from bcc import BPF</span><span class="l py"> </span><span class="l py">program = r<b>&quot;&quot;</b><b>&quot;</b></span><span class="l c">int hello(void *ctx) {</span><span class="l c">    bpf_trace_printk(<b>&quot;Hello, World!\n&quot;</b>);</span><span class="l c">    return 0;</span><span class="l c">}</span><span class="l py"><b>&quot;&quot;</b><b>&quot;</b></span><span class="l py"> </span><span class="l py">b = BPF(text=program)</span><span class="l py">clone = b.get_syscall_fnname(<b>&quot;clone&quot;</b>)</span><span class="l py">b.attach_kprobe(event=clone, fn_name=<b>&quot;hello&quot;</b>)</span><span class="l py">b.trace_print()</span></code></pre>
           <div class="tally" aria-label="Lines per language, 14 in total">
@@ -307,7 +307,7 @@
           </div>
         </figure>
         <figure class="pane">
-          <figcaption><strong>hello.go</strong> Go, in two files</figcaption>
+          <figcaption><strong>hello.go</strong> Go (2 files)</figcaption>
           <pre><code><span class="file">hello.go, the kernel side</span><span class="l go"><i>//go:build bpf</i></span><span class="l go"> </span><span class="l go">package main</span><span class="l go"> </span><span class="l go">import <b>&quot;github.com/miekg/bpf/bpf&quot;</b></span><span class="l go"> </span><span class="l go"><i>//bpf:tracepoint syscalls/sys_enter_clone</i></span><span class="l go">func Hello(ctx *bpf.SyscallEnter) int {</span><span class="l go">	bpf.Printf(<b>&quot;Hello, World!&quot;</b>)</span><span class="l go">	return 0</span><span class="l go">}</span><span class="file">main.go, the loader</span><span class="l go"><i>//go:build !bpf</i></span><span class="l go"> </span><span class="l go">package main</span><span class="l go"> </span><span class="l go"><i>//go:generate go run github.com/miekg/bpf/cmd/go2bpf</i></span><span class="l go"> </span><span class="l go">func main() {</span><span class="l go">	objs, err := Load()</span><span class="l go">	if err != nil {</span><span class="l go">		log.Fatalf(<b>&quot;load: %+v&quot;</b>, err)</span><span class="l go">	}</span><span class="l go">	defer objs.Close()</span><span class="l go"> </span><span class="l go">	tp, err := objs.AttachHello()</span><span class="l go">	if err != nil {</span><span class="l go">		log.Fatal(<b>&quot;attach: &quot;</b>, err)</span><span class="l go">	}</span><span class="l go">	defer tp.Close()</span><span class="l go"> </span><span class="l go">	trace, _ := rt.Trace()</span><span class="l go">	io.Copy(os.Stdout, trace)</span><span class="l go">}</span></code></pre>
           <div class="tally" aria-label="Lines per language, 33 in total">
             <span class="go" style="flex: 33">Go, 33 lines</span>
@@ -329,7 +329,7 @@
       <div class="pair">
         <figure class="pane">
           <figcaption>
-            <strong>count.py</strong> Python and C again, plus BCC’s macros
+            <strong>count.py</strong> Python and C, plus BCC’s macros
           </figcaption>
           <pre><code><span class="l py"><i>#!/usr/bin/env python3</i></span><span class="l py">from bcc import BPF</span><span class="l py">from time import sleep</span><span class="l py"> </span><span class="l py">program = r<b>&quot;&quot;</b><b>&quot;</b></span><span class="l c">BPF_HASH(calls, u32, u64);</span><span class="l c"> </span><span class="l c">TRACEPOINT_PROBE(raw_syscalls, sys_enter) {</span><span class="l c">    u32 pid = bpf_get_current_pid_tgid() &gt;&gt; 32;</span><span class="l c">    calls.increment(pid);</span><span class="l c">    return 0;</span><span class="l c">}</span><span class="l py"><b>&quot;&quot;</b><b>&quot;</b></span><span class="l py"> </span><span class="l py">b = BPF(text=program)</span><span class="l py">sleep(5)</span><span class="l py">for pid, n in b[<b>&quot;calls&quot;</b>].items():</span><span class="l py">    print(pid.value, n.value)</span></code></pre>
           <div class="tally" aria-label="Lines per language, 18 in total">
