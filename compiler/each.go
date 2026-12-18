@@ -282,6 +282,7 @@ func (g *fgen) eachLeft(l *mapLoop) {
 		g.emit(asm.JEq.Imm(asm.R1, stopReturn, ret))
 		g.emit(asm.Ja.Label(g.panicLabel()))
 		g.e.label(ret)
+		g.deferPoint()
 		g.ret(func() { g.emit(asm.LoadMem(asm.R0, asm.R10, l.ret.off, asm.DWord)) })
 		return
 	}

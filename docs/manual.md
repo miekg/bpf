@@ -872,6 +872,8 @@ nothing in the loop that can panic.
   4.
 - Functions and methods (pointer and value receivers), generics, any number of arguments and results, structs
   and arrays passed and returned by value.
+- Function literals, also ones that use the variables around them, as long as they are called or deferred in
+  the function that makes them; see "Function literals" below.
 - `==` and `!=` on structs and arrays.
 - `min`, `max`, `len` of arrays, constants and `iota`.
 - `println` and `bpf.Printf` for debugging.
@@ -890,8 +892,8 @@ nothing in the loop that can panic.
 | `append`, `make([]T, n)` with a variable `n`, slices stored in structs or maps | a fixed-size array, and slices of it           |
 | local maps and channels                                                        | package-level ones                             |
 | `len(m)`                                                                       | count in a `range` over the map, or in userland |
-| closures that capture variables                                                | a function with parameters                     |
-| `defer` in a loop, `defer` of a closure, `recover`                             | see "defer" below                              |
+| function values: a function or literal that is stored, passed on or returned  | call it where it is; see "Function literals"   |
+| `defer` in a loop, `recover`                                                   | see "defer" below                              |
 | goroutines, receiving from a channel, `select` beyond the send-or-default form | none: a program runs to completion             |
 | interfaces, type switches                                                      | concrete types, generics                       |
 | floating point                                                                 | integers                                       |
@@ -937,9 +939,39 @@ The details:
   other program types (kprobe, tracepoint, raw_tracepoint, uprobe, perf_event, cgroup_sock_addr) older
   kernels do not allow the call, and a `range` loop is an ordinary loop there.
 
+### Function literals
+
+A function literal can use the variables of the function it is written in, and change them:
+
+```go
+sum, n := uint64(0), 0
+add := func(x uint64) {
+	sum += x
+	n++
+}
+add(3)
+add(uint64(pkt[0]))
+
+defer func() {
+	if verdict == bpf.XDPDrop {    // verdict is the named result of the function
+		dropped += n
+	}
+}()
+```
+
+- The literal has to be **called or deferred in the function that makes it**. It cannot be stored in a
+  struct or a map, passed to another function, or returned: BPF cannot call a function it only learns of at
+  run time, and has no heap for the variables to live on once their function has returned. `add := func…`
+  followed by `add(…)` is fine; `f := add` is not.
+- The variables are shared, as in Go: the literal sees later changes, and the function sees the literal's.
+- A literal in a literal works, and can use variables of both functions around it.
+- Slices and strings, the packet among them, can be used in a literal but not assigned to there:
+  `pkt[i]` yes, `pkt = pkt[1:]` no.
+
 ### defer
 
-`defer` works for calls of functions and methods of the package, and of kernel functions:
+`defer` works for calls of functions and methods of the package, of function literals, and of kernel
+functions:
 
 ```go
 t := taskFromPid(pid)
@@ -954,10 +986,11 @@ n := table[i] // may panic: the task is released all the same
 - Deferred calls run when the function returns and when it panics. That is what makes it safe to hold a
   reference from a kernel function across code that can panic (section 5).
 - A deferred call that panics makes the function panic; the calls deferred before it still run.
-- A function literal can be deferred if it uses no variables of the surrounding function:
-  `defer func(k uint64) { … }(x)`, not `defer func() { … x … }()`.
+- A deferred call can change the function's result, if the result has a name: `func f() (n int)` with
+  `defer func() { n++ }()` returns one more. With a panic there is no result to change: the function returns
+  what a panic returns, after the deferred calls.
 - Not supported: `defer` in a loop, `defer` of a helper or builtin directly (wrap it in a function), and
-  `recover`. A deferred call cannot change the function's result (section 7).
+  `recover`.
 
 Each `defer` statement costs a flag and room for its arguments on the stack.
 
@@ -991,8 +1024,6 @@ the kernel a few things behave differently.
 - **LPM maps** match prefixes; the same code run as plain Go matches keys exactly.
 - **Kernel struct reads.** A nil or bad pointer reads as zero. As plain Go, `bpf.CurrentTask` and `bpf.Arg`
   return nil.
-- **A deferred call cannot change the result.** In Go, a deferred call that writes to a named result through
-  a pointer changes what the function returns. Here the result is fixed before the deferred calls run.
 - **`string(b)` does not copy.** The string is the bytes of `b`, and changes with them.
 - **Slices cannot grow.** `cap(s)` is `len(s)`, so `s[:n]` with `n` over the length panics where Go would
   allow it up to the capacity.

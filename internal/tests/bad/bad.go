@@ -31,7 +31,7 @@ func Run(ctx *bpf.XDP) int {
 	f := 1.5 * float64(ev.N)
 	buf := make([]byte, ev.N)
 	local := map[int]int{}
-	return int(f) + len(buf) + len(local) + int(either(ctx, start)) + len(dangling()) + loops(start) + text("x", start) + objects() + overMaps()
+	return int(f) + len(buf) + len(local) + int(either(ctx, start)) + len(dangling()) + loops(start) + text("x", start) + objects() + overMaps() + literals(start, buf)
 }
 
 func either(ctx *bpf.XDP, n int) byte {
@@ -124,4 +124,18 @@ func overMaps() int {
 		n += int(b[k&7])
 	}
 	return n
+}
+
+func apply(f func(int) int, x int) int { return f(x) }
+
+func literals(n int, pkt []byte) int {
+	add := func(x int) int { return x + n }
+	keep := add                                     // stored
+	n += apply(func(x int) int { return x * n }, 3) // passed on
+	if n > 3 {
+		keep = func(x int) int { return x - n }
+	}
+	shorten := func() { pkt = pkt[1:] } // assigns to a slice of the function around it
+	shorten()
+	return keep(1) + len(pkt)
 }

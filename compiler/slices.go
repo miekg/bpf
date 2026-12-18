@@ -88,7 +88,9 @@ func joinRoot(a, b int) int {
 // it is in.
 func local(p ssa.Value) bool {
 	switch p := p.(type) {
-	case *ssa.Alloc:
+	case *ssa.Alloc, *ssa.FreeVar:
+		// A variable of the function around a function literal is on
+		// that function's stack.
 		return true
 	case *ssa.FieldAddr:
 		return local(p.X)
@@ -111,6 +113,17 @@ func isSlice(t types.Type) bool {
 		return true
 	case *types.Basic:
 		return u.Info()&types.IsString != 0
+	}
+	return false
+}
+
+// sliceCell reports whether v is the address of a slice or string variable
+// that is kept in the frame: one that a function literal uses.
+func sliceCell(v ssa.Value) bool {
+	switch v.(type) {
+	case *ssa.Alloc, *ssa.FreeVar:
+		p, ok := v.Type().Underlying().(*types.Pointer)
+		return ok && isSlice(p.Elem())
 	}
 	return false
 }
@@ -208,10 +221,25 @@ func (c *compiler) slices(fn *ssa.Function, pk string) *sliceInfo {
 			n++
 		}
 	}
+	// A slice variable that a function literal uses is not a value but a
+	// place in the frame (see closures.go). The literal gets its address,
+	// and the kind of what is in it comes with the kinds of the
+	// parameters. What it is a slice of is not known here, and may be an
+	// array on the stack of the function the variable belongs to.
+	for _, fv := range fn.FreeVars {
+		if sliceCell(fv) {
+			k := sMem
+			if n < len(pk) {
+				k = map[byte]skind{'m': sMem, 'p': sPkt, 'c': sCut}[pk[n]]
+			}
+			si.kinds[fv], si.roots[fv] = k, rootLocal
+			n++
+		}
+	}
 	var rets []*ssa.Return
 	for _, b := range fn.Blocks {
 		for _, ins := range b.Instrs {
-			if v, ok := ins.(ssa.Value); ok && isSlice(v.Type()) {
+			if v, ok := ins.(ssa.Value); ok && (isSlice(v.Type()) || sliceCell(v)) {
 				vals = append(vals, v)
 			}
 			if r, ok := ins.(*ssa.Return); ok {
@@ -259,8 +287,8 @@ func (c *compiler) slices(fn *ssa.Function, pk string) *sliceInfo {
 			return sNil, rootUnknown
 		}
 		var args []skind
-		for _, a := range cv.Common().Args {
-			if isSlice(a.Type()) {
+		for _, a := range callArgs(cv.Common()) {
+			if isSlice(a.Type()) || sliceCell(a) {
 				args = append(args, kindOf(a))
 			}
 		}
@@ -298,6 +326,20 @@ func (c *compiler) slices(fn *ssa.Function, pk string) *sliceInfo {
 			return k, root
 		case *ssa.ChangeType:
 			return kindOf(v.X), rootOf(v.X)
+		case *ssa.Alloc:
+			// A slice variable in the frame: everything stored in it.
+			k, root := sNil, rootUnknown
+			for _, ref := range *v.Referrers() {
+				if st, ok := ref.(*ssa.Store); ok && st.Addr == ssa.Value(v) {
+					k, _ = join(k, kindOf(st.Val))
+					root = joinRoot(root, rootOf(st.Val))
+				}
+			}
+			return k, root
+		case *ssa.UnOp:
+			if sliceCell(v.X) {
+				return kindOf(v.X), rootOf(v.X)
+			}
 		case *ssa.Convert:
 			// string(b) is b itself.
 			if isSlice(v.X.Type()) {
@@ -350,6 +392,18 @@ func (c *compiler) slices(fn *ssa.Function, pk string) *sliceInfo {
 				}
 			}
 		}
+		if a, ok := v.(*ssa.Alloc); ok {
+			k := sNil
+			for _, ref := range *a.Referrers() {
+				if st, ok := ref.(*ssa.Store); ok && st.Addr == ssa.Value(a) {
+					var same bool
+					if k, same = join(k, kindOf(st.Val)); !same {
+						c.errorf(c.posOf(fn, st.Pos()), mixed)
+						break
+					}
+				}
+			}
+		}
 	}
 	for _, r := range rets {
 		for i, res := range r.Results {
@@ -392,7 +446,7 @@ func (g *fgen) sk(v ssa.Value) skind {
 func (g *fgen) calleeVariant(args []ssa.Value) string {
 	var kinds []skind
 	for _, a := range args {
-		if isSlice(a.Type()) {
+		if isSlice(a.Type()) || sliceCell(a) {
 			kinds = append(kinds, g.sk(a))
 		}
 	}

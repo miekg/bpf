@@ -87,9 +87,6 @@ func (g *fgen) findDefers() {
 			case com.IsInvoke() || callee == nil:
 				g.errorf("defer is supported for calls of functions and methods of this package, not for function values or builtins, in BPF")
 				continue
-			case len(callee.FreeVars) > 0:
-				g.errorf("defer of a function literal that uses variables of the surrounding function is not supported in BPF; pass them as arguments")
-				continue
 			}
 			origin := callee
 			if o := callee.Origin(); o != nil {
@@ -101,7 +98,7 @@ func (g *fgen) findDefers() {
 				continue
 			}
 			size := 0
-			for _, a := range com.Args {
+			for _, a := range callArgs(com) {
 				switch g.kindOf(a.Type()) {
 				case kScalar, kSlice, kAgg:
 					size += g.slotSize(a.Type())
@@ -118,7 +115,7 @@ func (g *fgen) findDefers() {
 				s.args = g.alloc(size)
 			}
 			if s.kfunc == "" {
-				s.pk = g.calleeVariant(com.Args)
+				s.pk = g.calleeVariant(callArgs(com))
 				if g.c.resultPtr(g, callee) {
 					s.res = g.alloc(g.slotSize(callee.Signature.Results()))
 				}
@@ -144,7 +141,7 @@ func (g *fgen) deferCall(d *ssa.Defer) {
 			continue
 		}
 		off := s.args.off
-		for _, a := range d.Common().Args {
+		for _, a := range callArgs(d.Common()) {
 			size := g.slotSize(a.Type())
 			g.copyTo(loc{off: off, size: size}, a)
 			off += int16(size)
@@ -153,9 +150,9 @@ func (g *fgen) deferCall(d *ssa.Defer) {
 	}
 }
 
-// runDefers is the one exit of a function with defer statements: it makes
-// the deferred calls that are due, last one first, and returns what the
-// return statement or the panic left in retVal.
+// runDefers is where a function with defer statements makes the deferred
+// calls that are due, last one first. Every return comes here (deferPoint)
+// and is gone back to afterwards; a panic comes here and returns from here.
 func (g *fgen) runDefers() {
 	g.e.label(g.exitLabel())
 	for i := len(g.defers) - 1; i >= 0; i-- {
@@ -183,7 +180,7 @@ func (g *fgen) runDefers() {
 			words = append(words, ptr(s.res.off))
 		}
 		off := s.args.off
-		for _, a := range s.ins.Common().Args {
+		for _, a := range callArgs(s.ins.Common()) {
 			switch g.kindOf(a.Type()) {
 			case kScalar:
 				words = append(words, load(off))
@@ -221,6 +218,25 @@ func (g *fgen) runDefers() {
 		}
 		g.e.label(skip)
 	}
-	g.emit(asm.LoadMem(asm.R0, asm.R10, g.retVal.off, asm.DWord))
+	// Back to the return that came here, which works out the result now:
+	// a deferred call may have changed it. Or it was a panic.
+	g.emit(asm.LoadMem(asm.R1, asm.R10, g.retVal.off, asm.DWord))
+	for i, back := range g.backs {
+		g.emit(asm.JEq.Imm(asm.R1, int32(i+1), back))
+	}
+	g.emit(asm.Mov.Imm(asm.R0, int32(g.panicStatus())))
 	g.emit(asm.Return())
+}
+
+// deferPoint is where a return runs the deferred calls: it notes which
+// return it is, goes to runDefers, and continues when that comes back.
+func (g *fgen) deferPoint() {
+	if len(g.defers) == 0 || g.cb != nil {
+		return // in the body of a map loop: see the return there
+	}
+	back := g.e.newLabel(g.name)
+	g.backs = append(g.backs, back)
+	g.emit(storeImm(g.retVal.off, int64(len(g.backs))))
+	g.emit(asm.Ja.Label(g.exitLabel()))
+	g.e.label(back)
 }

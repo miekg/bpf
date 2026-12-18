@@ -153,7 +153,8 @@ type fgen struct {
 	si         *sliceInfo // the kind of every slice in the function
 
 	defers []*deferSite // the defer statements, in the order they can run
-	retVal loc          // with defers: what the function returns, see runDefers
+	retVal loc          // with defers: which return to go back to after them, see runDefers
+	backs  []string     // the labels of those returns
 	panics bool
 	failTo string // where a failed bounds check goes instead of panicking
 	loops  []*rangeLoop
@@ -1201,7 +1202,7 @@ func (g *fgen) run() {
 	}
 	g.viaPtr = !g.entry && g.c.resultPtr(g, f)
 	type word struct {
-		p    *ssa.Parameter
+		p    ssa.Value // a parameter, or a variable a function literal uses
 		k    kind
 		part int16 // which word of the parameter
 	}
@@ -1220,6 +1221,11 @@ func (g *fgen) run() {
 		default:
 			g.c.errorf(p.Pos(), "parameter %s: %s", p.Name(), why(p.Type()))
 		}
+	}
+	// A function literal gets the variables it uses of the functions
+	// around it as further parameters: a pointer to each. See closures.go.
+	for _, v := range f.FreeVars {
+		words = append(words, word{v, kScalar, 0})
 	}
 	inRegs := len(words)
 	var block loc
@@ -1263,10 +1269,6 @@ func (g *fgen) run() {
 			take(w, asm.R1)
 		}
 	}
-	if len(f.FreeVars) > 0 {
-		g.c.errorf(f.Pos(), "closures are not supported in BPF")
-	}
-
 	for _, s := range g.defers {
 		g.emit(storeImm(s.flag.off, 0))
 	}
@@ -1317,20 +1319,16 @@ func (g *fgen) run() {
 		// -EPERM if it is a security hook. A called
 		// function reports the panic to its caller with a non-zero R0, and
 		// the caller passes it on. Deferred calls run first, as in Go.
-		status := g.c.panicResult
-		if !g.entry {
-			if !g.c.mayPanic(g.f) {
-				g.c.errorf(g.f.Pos(), "internal error: %s can panic but was not expected to", g.name)
-			}
-			status = 1
+		if !g.entry && !g.c.mayPanic(g.f) {
+			g.c.errorf(g.f.Pos(), "internal error: %s can panic but was not expected to", g.name)
 		}
 		g.e.label(g.name + ".panic")
 		g.loopLeave(nil)
 		if len(g.defers) > 0 {
-			g.emit(storeImm(g.retVal.off, status))
+			g.emit(storeImm(g.retVal.off, 0)) // no return to go back to
 			g.emit(asm.Ja.Label(g.exitLabel()))
 		} else {
-			g.emit(asm.Mov.Imm(asm.R0, int32(status)))
+			g.emit(asm.Mov.Imm(asm.R0, int32(g.panicStatus())))
 			g.emit(asm.Return())
 		}
 	}
@@ -1382,12 +1380,17 @@ func (g *fgen) phiArrive(b *ssa.BasicBlock) {
 func (g *fgen) ret(value func()) {
 	g.loopLeave(nil)
 	value()
-	if len(g.defers) > 0 {
-		g.emit(asm.StoreMem(asm.R10, g.retVal.off, asm.R0, asm.DWord))
-		g.emit(asm.Ja.Label(g.exitLabel()))
-		return
-	}
 	g.emit(asm.Return())
+}
+
+// panicStatus is what the function returns where Go would panic: 0 from
+// the program, or -EPERM if it is a security hook, and 1 from a called
+// function, which tells its caller, who passes it on.
+func (g *fgen) panicStatus() int64 {
+	if g.entry {
+		return g.c.panicResult
+	}
+	return 1
 }
 
 // mayPanic reports whether fn contains anything that can panic at run time:
@@ -1544,6 +1547,9 @@ func (g *fgen) funcInfo() rt.Func {
 					rt.Param{Name: p.Name() + "_hi"})
 			}
 		}
+	}
+	for _, v := range g.f.FreeVars {
+		fn.Params = append(fn.Params, rt.Param{Name: v.Name(), Pointer: true})
 	}
 	if len(fn.Params) > 5 {
 		// As passed: four words in registers and a pointer to the rest.
@@ -2001,7 +2007,18 @@ func (g *fgen) instr(ins ssa.Instruction) {
 		}
 		if l := g.cb; l != nil {
 			// In the body of a map loop: the function around it returns
-			// once the helper has been told to stop.
+			// once the helper has been told to stop. Its deferred calls
+			// run then, after the result has been worked out here; a
+			// result that is read again after them would be read too
+			// early.
+			if len(g.defers) > 0 {
+				for _, res := range v.Results {
+					if ld, ok := res.(*ssa.UnOp); ok && ld.Block() == v.Block() {
+						g.errorf("a return from inside a range over a map is not supported in a function whose deferred calls can change its result")
+						break
+					}
+				}
+			}
 			value()
 			g.emit(asm.StoreMem(asm.R10, l.ret.off, asm.R0, asm.DWord))
 			l.usesRet = true
@@ -2024,9 +2041,9 @@ func (g *fgen) instr(ins ssa.Instruction) {
 	case *ssa.Defer:
 		g.deferCall(v)
 	case *ssa.RunDefers:
-		// The return that follows goes through runDefers.
+		g.deferPoint()
 	case *ssa.MakeClosure:
-		g.errorf("closures are not supported in BPF")
+		g.closure(v)
 	case *ssa.MakeMap, *ssa.MakeChan:
 		g.errorf("maps and channels must be package-level variables in BPF")
 	case *ssa.MakeSlice:
@@ -2060,6 +2077,15 @@ func (g *fgen) load(v ssa.Value, base asm.Register, off int16) {
 		g.set(v, d)
 	case kAgg:
 		g.copyMem(asm.R10, g.loc(v).off, base, off, g.memSize(v.Type()), g.alignOf(v.Type()))
+	case kSlice:
+		// From a slice variable that a function literal uses.
+		if !g.stackSlice(v) {
+			if base == asm.R0 || base == asm.R5 {
+				g.emit(asm.Mov.Reg(asm.R1, base))
+				base = asm.R1
+			}
+			g.copyMem(asm.R10, g.loc(v).off, base, off, 8*sliceWords, 8)
+		}
 	case kNone:
 	default:
 		g.errorf("%s", why(v.Type()))
@@ -2111,6 +2137,19 @@ func (g *fgen) store(s *ssa.Store) {
 	t := s.Val.Type()
 	if gl, ok := s.Addr.(*ssa.Global); ok && g.kindOf(t) == kHandle {
 		g.errorf("%s: a map or channel variable cannot be reassigned in BPF", gl.Name())
+		return
+	}
+	if g.kindOf(t) == kSlice {
+		// A slice variable that a function literal uses lives in the
+		// frame of the function it belongs to.
+		switch at := s.Addr.(type) {
+		case *ssa.Alloc:
+			g.copyTo(g.region(at), s.Val)
+		case *ssa.FreeVar:
+			g.errorf("a function literal can use a slice or string variable of the function around it, but not assign to it, in BPF")
+		default:
+			g.errorf("%s", why(t))
+		}
 		return
 	}
 	a := g.addrOf(s.Addr)

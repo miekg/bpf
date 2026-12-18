@@ -100,6 +100,12 @@ func (g *fgen) allocRegs() {
 		if g.kindOf(v.Type()) != kScalar || inMem[v] || g.elide[v] || g.fused[v] {
 			return
 		}
+		if len(g.each) > 0 && isPointer(v.Type()) {
+			// The body of a map loop stores the registers in the frame
+			// of this function when it is done, and a pointer to the
+			// stack cannot be stored from there. See each.go.
+			return
+		}
 		iv := &interval{v: v, start: defPos, end: defPos}
 		mark := func(a, b int) {
 			iv.start, iv.end = min(iv.start, a), max(iv.end, b)
