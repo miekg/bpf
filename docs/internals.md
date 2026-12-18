@@ -39,6 +39,7 @@ for each. There is no optimiser. Most of the design is about producing code the 
 | `compiler/strings.go`  | Strings: constants, comparison, searching. The rest of a string is a slice. |
 | `compiler/kernel.go`   | `go2bpf -kernel`: Go declarations of kernel structs, from the kernel's BTF. |
 | `compiler/storage.go`  | Maps keyed by a kernel object: the storage helpers, and BTF from `go/types`. |
+| `compiler/closures.go` | Function literals that use the variables around them. |
 | `compiler/each.go`     | `range` over a map: the body as a function the kernel calls for every entry. |
 | `compiler/iter.go`     | Range loops as the kernel's number iterator. |
 | `compiler/defer.go`    | `defer`: flags and saved arguments per statement, and the exit that runs what is due. |
@@ -412,16 +413,44 @@ A Go panic (index out of range, division by zero, explicit `panic`) cannot unwin
 `mayPanic` decides statically whether a function can panic. For those functions R0 is taken by the status, so
 their real results travel through a hidden pointer (next section).
 
+## Function literals
+
+A function literal that uses variables of its surroundings is a closure in Go: a function with the variables
+it captured, which can outlive the call that made it. BPF has no heap for the variables and no call of a
+function that is only known at run time. What is compiled (`closures.go`) is the closure that goes nowhere:
+called or deferred in the function that makes it.
+
+go/ssa has prepared this. A captured variable is an `Alloc` that is read and written through its address by
+everyone; the literal is a function whose `FreeVars` are such addresses; and where the literal stands there
+is a `MakeClosure` with the addresses as its `Bindings`. So:
+
+- a call of a `MakeClosure` passes the bindings after the arguments (`callArgs`), as does a `defer`;
+- the function takes its free variables after its parameters, one pointer each (`fgen.run`);
+- `MakeClosure` itself compiles to nothing, and is an error if anything but a call uses it.
+
+The variables stay in the frame of the function they belong to. A literal in a literal passes on pointers it
+was given.
+
+A captured slice is a slice variable in the frame, which there was none of before: slices are SSA values.
+For `slices.go` such a variable is a cell with a kind of its own, the join of what is stored in it, and a
+load from it has that kind. A literal gets the kind of each cell it uses with the kinds of its slice
+parameters, in the same variant string, so it is compiled once per combination like any function. It may
+not store into the cell: the kind would then depend on the callee as well.
+
 ## defer
 
 There is no list of deferred calls, because there is no heap to keep it on. A `defer` statement that is not in
 a loop runs at most once per call of its function, so each one gets a flag and room for its arguments in the
 frame (`deferSite`). The statement stores the arguments and sets the flag.
 
-A function with `defer` statements has a single exit, `name.exit` (`runDefers`). A return stores what it would
-have left in R0 in a slot and jumps there; so does the panic exit, with the panic status. The exit goes through
-the statements last one first, calls those whose flag is set, clearing the flag first, and then returns the
-saved value. A deferred call that panics jumps to the panic exit, which comes back for the rest.
+A function with `defer` statements has one piece of code that makes the deferred calls, `name.exit`
+(`runDefers`). go/ssa puts a `RunDefers` instruction before each return, and before the loads of the named
+results that the return hands back, since a deferred call may change those. At that instruction
+(`deferPoint`) the function stores a number for this return in a slot and jumps to `name.exit`, which goes
+through the statements last one first, calls those whose flag is set, clearing the flag first, and then
+jumps back to the return whose number is in the slot. The panic exit stores 0 there: no return to go back
+to, and `name.exit` returns the panic status itself. A deferred call that panics jumps to the panic exit,
+which comes back for the rest.
 
 "Last one first" needs no bookkeeping: without loops, the statements that ran did so in the order of a
 topological sort of the blocks, so the reverse of that order is the reverse of the order they ran in.

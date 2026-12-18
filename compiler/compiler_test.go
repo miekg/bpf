@@ -31,6 +31,7 @@ import (
 
 	"github.com/miekg/bpf/bpf"
 	"github.com/miekg/bpf/internal/tests/arith"
+	"github.com/miekg/bpf/internal/tests/closures"
 	"github.com/miekg/bpf/internal/tests/deferred"
 	"github.com/miekg/bpf/internal/tests/each"
 	"github.com/miekg/bpf/internal/tests/lang"
@@ -585,7 +586,6 @@ func TestUnsupported(t *testing.T) {
 	t.Logf("\n%v", err)
 	for _, want := range []string{
 		"bad.go:24:2: goroutines are not supported",
-		"bad.go:25:2: defer of a function literal that uses variables of the surrounding function",
 		"defer in a loop is not supported",
 		"builtin recover is not supported",
 		"package-level variable counter: a string cannot be stored",
@@ -602,6 +602,8 @@ func TestUnsupported(t *testing.T) {
 		"map perMM: the kernel cannot keep data with a mm_struct",
 		"map perEvent: a pointer as key must point to a //bpf:kernel struct",
 		"a range loop can make at most 8388608 rounds",
+		"a function literal that uses variables of the function around it can only be called or deferred there",
+		"a function literal can use a slice or string variable of the function around it, but not assign to it",
 		"map routes: the kernel cannot go through the entries of this kind of map",
 		"a range over a map inside a range over a map is not supported",
 		"a slice of an array of this function cannot be made or assigned in a range over a map",
@@ -1730,4 +1732,53 @@ func must(t *testing.T, err error) {
 	if err != nil {
 		t.Fatal(err)
 	}
+}
+
+// TestClosures runs function literals that use the variables around them,
+// called and deferred, in the kernel and as plain Go.
+func TestClosures(t *testing.T) {
+	r, coll := load(t, "../internal/tests/closures")
+	prog := coll.Programs["Run"]
+	v := newVars(t, r, coll)
+	counts := rt.NewMap[uint32, uint64](coll.Maps["Counts"])
+	for k := range uint32(9) {
+		closures.Counts[k] = uint64(k * 30)
+		must(t, counts.Put(k, uint64(k*30)))
+	}
+	rng := rand.New(rand.NewSource(17))
+	words := []string{"GET /", "bash", "ba", "", "POST", "GETX"}
+	panics, results := 0, map[uint32]bool{}
+	for i := range 3000 {
+		pkt := make([]byte, 64)
+		rng.Read(pkt[:8])
+		copy(pkt[8:], words[rng.Intn(len(words))])
+		if i%100 == 0 {
+			pkt[2] = 200
+		}
+		got, _, err := prog.Test(pkt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := func() (ret uint32) {
+			defer func() {
+				if recover() != nil {
+					ret = 0
+				}
+			}()
+			return closures.Run(bpf.NewXDP(bytes.Clone(pkt)))
+		}()
+		if got != want {
+			t.Fatalf("packet %x: kernel returned %#x, Go %#x", pkt[:24], got, want)
+		}
+		if want == 0 {
+			panics++
+		} else if want&1 == 0 {
+			t.Fatalf("packet %x: the deferred literal did not make %#x odd", pkt[:8], want)
+		}
+		results[want] = true
+	}
+	if panics < 50 || panics > 1500 || len(results) < 1000 {
+		t.Errorf("%d panics and %d different results in 3000 runs", panics, len(results))
+	}
+	same(t, "deferred literals run", get[uint64](v, "Calls"), closures.Calls)
 }

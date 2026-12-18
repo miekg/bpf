@@ -539,9 +539,21 @@ func (g *fgen) call(v *ssa.Call) {
 			g.emit(asm.Add.Imm(r, int32(dst.off)))
 		})
 	}
-	for _, a := range com.Args {
+	for _, a := range callArgs(com) {
 		switch g.kindOf(a.Type()) {
 		case kScalar:
+			if local(a) && isAddr(a) {
+				// A fixed place in this frame needs no scratch register,
+				// and is better not kept in the frame: the body of a map
+				// loop cannot store a pointer to the stack there.
+				if at := g.addrOf(a); at.kind == aFrame && len(at.idx) == 0 && !at.kernel {
+					words = append(words, func(r asm.Register) {
+						g.emit(asm.Mov.Reg(r, asm.R10))
+						g.emit(asm.Add.Imm(r, int32(at.off)))
+					})
+					continue
+				}
+			}
 			if isAddr(a) {
 				// Computing an address needs scratch registers that may
 				// already hold arguments, so do it up front.
@@ -600,7 +612,7 @@ func (g *fgen) call(v *ssa.Call) {
 	for i, w := range words {
 		w(asm.R1 + asm.Register(i))
 	}
-	pk := g.calleeVariant(com.Args)
+	pk := g.calleeVariant(callArgs(com))
 	g.emit(asm.Call.Label(variantName(callee, pk)))
 	if g.c.mayPanic(callee) {
 		// The callee panicked: so does this function.

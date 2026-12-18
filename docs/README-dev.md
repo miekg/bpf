@@ -283,7 +283,7 @@ between the instructions, and the function names show up in `bpftool prog` and i
 
 ## Limits
 
-Not supported yet: strings that are built or stored (comparing, slicing and searching them works), floating point, `append`, interfaces, closures, goroutines,
+Not supported yet: strings that are built or stored (comparing, slicing and searching them works), floating point, `append`, interfaces, function values (a function literal can use the variables around it, but must be called where it is made), goroutines,
 `recover`, ranging over maps, and most of the standard library. Tail calls and sleepable programs are not implemented. Kernel struct access cannot read bitfields or kernel module types, and there
 is no check for a field's existence other than failing the load.
 
