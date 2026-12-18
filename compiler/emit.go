@@ -100,6 +100,8 @@ var mapTypeNames = map[ebpf.MapType]string{
 	ebpf.DevMap:       "ebpf.DevMap",
 	ebpf.CPUMap:       "ebpf.CPUMap",
 	ebpf.XSKMap:       "ebpf.XSKMap",
+	ebpf.SockMap:      "ebpf.SockMap",
+	ebpf.SockHash:     "ebpf.SockHash",
 }
 
 var progTypeNames = map[ebpf.ProgramType]string{
@@ -113,6 +115,8 @@ var progTypeNames = map[ebpf.ProgramType]string{
 	ebpf.CGroupSockAddr: "ebpf.CGroupSockAddr",
 	ebpf.SocketFilter:   "ebpf.SocketFilter",
 	ebpf.SockOps:        "ebpf.SockOps",
+	ebpf.SkMsg:          "ebpf.SkMsg",
+	ebpf.SkLookup:       "ebpf.SkLookup",
 	ebpf.PerfEvent:      "ebpf.PerfEvent",
 	ebpf.Kprobe:         "ebpf.Kprobe",
 }
@@ -268,6 +272,12 @@ func (r *Result) Generate() ([]byte, error) {
 		case "socket_filter":
 			p("// Attach%s attaches %s to a socket, for example a *net.UDPConn or a\n// *net.IPConn: the socket then only receives what the program keeps.\n", f, pr.Name)
 			p("func (o *Objects) Attach%s(socket rt.Conn) error {\n\treturn rt.AttachSocket(o.%s, socket)\n}\n\n", f, f)
+		case "sk_msg":
+			p("// Attach%s has %s see what the sockets in %s send. Close what it\n// returns to stop.\n", f, pr.Name, pr.Attach)
+			p("func (o *Objects) Attach%s() (io.Closer, error) {\n\treturn rt.AttachSockMap(o.%s, o.coll.Maps[%q], ebpf.AttachSkMsgVerdict)\n}\n\n", f, f, pr.Attach)
+		case "sk_lookup":
+			p("// Attach%s has %s pick the socket for what comes in, in the network\n// namespace of this process.\n", f, pr.Name)
+			p("func (o *Objects) Attach%s() (link.Link, error) {\n\treturn rt.AttachNetNS(o.%s)\n}\n\n", f, f)
 		case "iter":
 			p("// Open%s starts a run of %s over every %s the kernel has. Reading\n// gives what the program writes; close it when done.\n", f, pr.Name, pr.Attach)
 			p("func (o *Objects) Open%s() (io.ReadCloser, error) {\n\treturn rt.OpenIter(o.%s)\n}\n\n", f, f)
@@ -527,6 +537,10 @@ func (r *Result) special(m *Map, errs *[]error) (doc, typ, ctor string) {
 		t := fmt.Sprintf("%s, %s, %s", r.userType(m.Key, m.Name, errs), r.userType(m.Inner.Key, m.Name, errs), r.userType(m.Inner.Value, m.Name, errs))
 		return fmt.Sprintf("is the kernel-side map of maps %s. The maps in it are put there from here.", m.Name),
 			fmt.Sprintf("*rt.MapOfMaps[%s]", t), fmt.Sprintf("rt.NewMapOfMaps[%s](%s, %s)", t, coll, r.innerSpec(m))
+	case ebpf.SockMap, ebpf.SockHash:
+		t := r.userType(m.Key, m.Name, errs)
+		return fmt.Sprintf("is the kernel-side map of sockets %s.", m.Name),
+			fmt.Sprintf("*rt.SockMap[%s]", t), fmt.Sprintf("rt.NewSockMap[%s](%s)", t, coll)
 	case ebpf.ProgramArray:
 		return fmt.Sprintf("is the kernel-side array of programs %s.", m.Name),
 			"*rt.ProgArray", fmt.Sprintf("rt.NewProgArray(%s)", coll)

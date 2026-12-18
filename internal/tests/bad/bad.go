@@ -218,3 +218,13 @@ func filter(ctx *bpf.SKB) int {
 
 //bpf:xdp.s
 func sleepy(ctx *bpf.XDP) int { return 0 }
+
+var sockets = make(map[uint32]*bpf.Sock, 4)
+
+//bpf:sk_msg nosuch
+func msgBad(ctx *bpf.SkMsg) int {
+	if sockets[1] != nil {
+		sockets[2] = nil
+	}
+	return bpf.SkAssign(nil, sockets, 1, 0)
+}

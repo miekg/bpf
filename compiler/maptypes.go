@@ -331,3 +331,129 @@ func init() {
 		intrinsics["(*"+BPFPkg+"."+name+").Redirect"] = redirect
 	}
 }
+
+// Maps of sockets
+//
+// A map[K]*bpf.Sock is a sockhash, or with //bpf:array a sockmap. A program
+// never holds a socket out of one as a value: that would be a reference the
+// verifier wants given back, and Go has no way to say so. Sockets go in with
+// m[k] = ctx.Sock() in a sockops program, and are used by key.
+
+// isSock reports whether t is *bpf.Sock.
+func isSock(t types.Type) bool {
+	p, ok := t.Underlying().(*types.Pointer)
+	if !ok {
+		return false
+	}
+	n, ok := p.Elem().(*types.Named)
+	return ok && n.Obj().Pkg() != nil && n.Obj().Pkg().Path() == BPFPkg && n.Obj().Name() == "Sock"
+}
+
+// sockMapOf returns the map of sockets that v, an argument of map type,
+// names.
+func (g *fgen) sockMapOf(v ssa.Value, fn string) *Map {
+	m := g.mapOf(v)
+	if m != nil && m.Type != ebpf.SockHash && m.Type != ebpf.SockMap {
+		g.errorf("bpf.%s takes a map of sockets, a package-level map[K]*bpf.Sock", fn)
+		return nil
+	}
+	return m
+}
+
+// theSock compiles ctx.Sock() of a sockops program. The socket is the
+// context itself, so there is nothing to compute: the assignment to a map
+// of sockets that the call is part of does the work.
+func theSock(g *fgen, v *ssa.Call, args []ssa.Value) {
+	for _, r := range *v.Referrers() {
+		if mu, ok := r.(*ssa.MapUpdate); !ok || mu.Value != v {
+			g.errorf("ctx.Sock() can only be assigned to an entry of a map of sockets: m[k] = ctx.Sock()")
+			return
+		}
+	}
+}
+
+// sockPut compiles m[k] = ctx.Sock() in a sockops program.
+func (g *fgen) sockPut(m *Map, v *ssa.MapUpdate) {
+	call, ok := v.Value.(*ssa.Call)
+	callee := (*ssa.Function)(nil)
+	if ok {
+		callee = call.Common().StaticCallee()
+	}
+	if callee == nil || callee.RelString(nil) != "(*"+BPFPkg+".SockOps).Sock" {
+		g.errorf("map %s: sockets are put in by a sockops program, as %s[k] = ctx.Sock(), or from userland", m.Name, m.Name)
+		return
+	}
+	g.ptrTo(v.Key, asm.R3)
+	g.reg(call.Common().Args[0], asm.R1)
+	g.mapPtr(m, asm.R2)
+	g.emit(asm.Mov.Imm(asm.R4, 0)) // BPF_ANY
+	if m.Type == ebpf.SockHash {
+		g.emit(asm.FnSockHashUpdate.Call())
+	} else {
+		g.emit(asm.FnSockMapUpdate.Call())
+	}
+}
+
+// sockKey puts the key of a socket in r, the way the helpers of the two
+// kinds of map want it: a pointer for a hash, the number for an array.
+func (g *fgen) sockKey(m *Map, key ssa.Value, r asm.Register) {
+	if m.Type == ebpf.SockHash {
+		g.ptrTo(key, r)
+		return
+	}
+	g.reg(key, r)
+}
+
+// msgRedirect compiles bpf.MsgRedirect(ctx, m, key, flags) of an sk_msg
+// program.
+func msgRedirect(g *fgen, v *ssa.Call, args []ssa.Value) {
+	m := g.sockMapOf(args[1], "MsgRedirect")
+	if m == nil {
+		return
+	}
+	if g.c.progType != ebpf.SkMsg {
+		g.errorf("bpf.MsgRedirect is for //bpf:sk_msg programs")
+		return
+	}
+	g.sockKey(m, args[2], asm.R3)
+	g.reg(args[3], asm.R4)
+	g.reg(args[0], asm.R1)
+	g.mapPtr(m, asm.R2)
+	if m.Type == ebpf.SockHash {
+		g.emit(asm.FnMsgRedirectHash.Call())
+	} else {
+		g.emit(asm.FnMsgRedirectMap.Call())
+	}
+	g.result(v)
+}
+
+// skAssign compiles bpf.SkAssign(ctx, m, key, flags) of an sk_lookup
+// program: look the socket up, select it, and give the reference back.
+func skAssign(g *fgen, v *ssa.Call, args []ssa.Value) {
+	m := g.sockMapOf(args[1], "SkAssign")
+	if m == nil {
+		return
+	}
+	if g.c.progType != ebpf.SkLookup {
+		g.errorf("bpf.SkAssign is for //bpf:sk_lookup programs")
+		return
+	}
+	sk, res := g.temp(8), g.temp(8)
+	done := g.e.newLabel(g.name)
+	g.ptrTo(args[2], asm.R2)
+	g.mapPtr(m, asm.R1)
+	g.emit(asm.FnMapLookupElem.Call())
+	g.emit(storeImm(res.off, -2)) // -ENOENT
+	g.emit(asm.JEq.Imm(asm.R0, 0, done))
+	g.emit(asm.StoreMem(asm.R10, sk.off, asm.R0, asm.DWord))
+	g.reg(args[3], asm.R3)
+	g.reg(args[0], asm.R1)
+	g.emit(asm.LoadMem(asm.R2, asm.R10, sk.off, asm.DWord))
+	g.emit(asm.FnSkAssign.Call())
+	g.emit(asm.StoreMem(asm.R10, res.off, asm.R0, asm.DWord))
+	g.emit(asm.LoadMem(asm.R1, asm.R10, sk.off, asm.DWord))
+	g.emit(asm.FnSkRelease.Call())
+	g.e.label(done)
+	g.emit(asm.LoadMem(asm.R0, asm.R10, res.off, asm.DWord))
+	g.result(v)
+}

@@ -131,3 +131,106 @@ func SeqPrintf(ctx *Tracing, format string, args ...any) int {
 // SeqNum returns how many objects this run of an iterator program has gone
 // through before the current one: 0 is the place for a header.
 func SeqNum(ctx *Tracing) uint64 { return 0 }
+
+// Sock stands for a socket in a map of sockets,
+//
+//	var conns = make(map[Conn]*bpf.Sock, 1024)
+//
+// which is what sk_msg and sk_lookup programs work with. With //bpf:array
+// the map is indexed by uint32 instead. A sockops program puts the socket
+// of its connection in with conns[k] = ctx.Sock(), and userland can put in
+// any socket it has. A program does not take a socket out: it names one by
+// its key, to MsgRedirect or SkAssign.
+type Sock struct{ id int }
+
+// Sock is the socket of the connection a sockops program runs for. It can
+// only be assigned to an entry of a map of sockets.
+func (s *SockOps) Sock() *Sock { return &Sock{} }
+
+// Verdicts of sk_msg and sk_lookup programs.
+const (
+	SkDrop = 0
+	SkPass = 1
+)
+
+// SkMsg is the context of a //bpf:sk_msg program (struct sk_msg_md), which
+// runs when a socket in a map of sockets sends data, before the data goes
+// to the network. Addresses and RemotePort are in network byte order.
+type SkMsg struct {
+	data, dataEnd uint64
+	Family        uint32
+	RemoteIP4     uint32
+	LocalIP4      uint32
+	RemoteIP6     [4]uint32
+	LocalIP6      [4]uint32
+	RemotePort    uint32
+	LocalPort     uint32
+	Size          uint32 // the length of the message
+	_             uint32
+	sk            uint64
+
+	msg []byte // only used when running as plain Go
+}
+
+// NewSkMsg builds a context around a copy of a message, for running a
+// program as plain Go.
+func NewSkMsg(msg []byte) *SkMsg {
+	return &SkMsg{Size: uint32(len(msg)), msg: append([]byte(nil), msg...)}
+}
+
+// Data returns the bytes being sent, or the first part of them: a long
+// message can be spread over several buffers, of which this is the first.
+// Size has the whole length. It is used like the packet of an XDP program.
+func (m *SkMsg) Data() []byte { return m.msg }
+
+// Ingress, as the flags of MsgRedirect, puts the data in the receive queue
+// of the socket instead of having that socket send it.
+const Ingress = 1
+
+// MsgRedirect hands the data an sk_msg program is looking at to another
+// socket in a map of sockets, and returns the verdict for the program to
+// return: SkPass if there is a socket for key, SkDrop if not. With flags 0
+// that socket sends the data to its peer; with Ingress the socket receives
+// it, as if its peer had sent it.
+func MsgRedirect[K comparable](ctx *SkMsg, m map[K]*Sock, key K, flags uint64) int {
+	if m[key] == nil {
+		return SkDrop
+	}
+	return SkPass
+}
+
+// SkLookup is the context of a //bpf:sk_lookup program (struct
+// bpf_sk_lookup), which runs when the kernel looks for the socket that
+// gets a new TCP connection, or a UDP datagram for an unconnected socket.
+// The program can pick one itself with SkAssign, whatever address and port
+// that socket is bound to. Addresses and RemotePort are in network byte
+// order, LocalPort is not.
+type SkLookup struct {
+	sk             uint64
+	Family         uint32
+	Protocol       uint32
+	RemoteIP4      uint32
+	RemoteIP6      [4]uint32
+	RemotePort     uint16
+	_              uint16
+	LocalIP4       uint32
+	LocalIP6       [4]uint32
+	LocalPort      uint32
+	IngressIfindex uint32
+
+	Picked *Sock // only used when running as plain Go: what SkAssign selected
+}
+
+// SkAssign selects the socket stored for key in a map of sockets as the
+// one that gets the connection or datagram an sk_lookup program runs for.
+// It returns 0, or a negative error: -2 (ENOENT) when there is no socket
+// for key, and others when the socket does not fit what came in (another
+// protocol, for example). The program then returns SkPass; with nothing
+// selected the kernel's own lookup goes on as usual.
+func SkAssign[K comparable](ctx *SkLookup, m map[K]*Sock, key K, flags uint64) int {
+	if m[key] == nil {
+		return -2
+	}
+	ctx.Picked = m[key]
+	return 0
+}

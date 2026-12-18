@@ -40,6 +40,8 @@ var ctxNames = map[ebpf.ProgramType]string{
 	ebpf.SchedCLS:       "__sk_buff",
 	ebpf.SocketFilter:   "__sk_buff",
 	ebpf.SockOps:        "bpf_sock_ops",
+	ebpf.SkMsg:          "sk_msg_md",
+	ebpf.SkLookup:       "bpf_sk_lookup",
 	ebpf.CGroupSKB:      "__sk_buff",
 	ebpf.CGroupSockAddr: "bpf_sock_addr",
 	ebpf.Kprobe:         "pt_regs",

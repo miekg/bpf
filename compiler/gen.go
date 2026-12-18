@@ -2645,6 +2645,9 @@ func (g *fgen) lookup(v *ssa.Lookup) {
 	case m.Type == ebpf.BloomFilter:
 		g.bloomHas(m, v)
 		return
+	case m.Type == ebpf.SockHash || m.Type == ebpf.SockMap:
+		g.errorf("map %s: a socket cannot be taken out of the map as a value; hand it to bpf.MsgRedirect or bpf.SkAssign by its key", m.Name)
+		return
 	case m.Object != "":
 		g.storageGet(m, v.Index, nil)
 	default:
@@ -2726,6 +2729,9 @@ func (g *fgen) mapUpdate(v *ssa.MapUpdate) {
 		return
 	case m.Type == ebpf.BloomFilter:
 		g.push(m, v.Key)
+		return
+	case m.Type == ebpf.SockHash || m.Type == ebpf.SockMap:
+		g.sockPut(m, v)
 		return
 	case m.Inner != nil:
 		g.errorf("map %s: the maps in a map of maps are put there from userland", m.Name)

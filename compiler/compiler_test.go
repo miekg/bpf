@@ -47,6 +47,7 @@ import (
 	"github.com/miekg/bpf/internal/tests/resize"
 	"github.com/miekg/bpf/internal/tests/skb"
 	"github.com/miekg/bpf/internal/tests/slices"
+	"github.com/miekg/bpf/internal/tests/socks"
 	"github.com/miekg/bpf/internal/tests/strs"
 	"github.com/miekg/bpf/rt"
 )
@@ -628,6 +629,10 @@ func TestUnsupported(t *testing.T) {
 		"stages: the call does not come back, so its result can only be returned",
 		"stages: a test of a program slot against nil must be followed at once by the call",
 		"helpers: slot 1: notAProgram is not a program",
+		"map sockets: a socket cannot be taken out of the map as a value",
+		"map sockets: sockets are put in by a sockops program, as sockets[k] = ctx.Sock(), or from userland",
+		"bpf.SkAssign is for //bpf:sk_lookup programs",
+		"//bpf:sk_msg nosuch: nosuch is not a map of sockets",
 		"this helper may sleep, which only a sleepable program can do",
 		"a socket filter cannot reach into the packet; copy what it needs out with bpf.SkbLoad",
 		"bpf.SeqWrite is for //bpf:iter programs",
@@ -2171,4 +2176,146 @@ func TestIter(t *testing.T) {
 	if rerr != nil || len(words) != 1 || words[0] != *secret {
 		t.Errorf("read %#x from this process, want %#x (error: %v)", words, *secret, rerr)
 	}
+}
+
+// tcpListen listens on a free port of the loopback interface with plain
+// TCP. Go's listeners speak multipath TCP by default, and such a socket
+// cannot be in a map of sockets.
+func tcpListen(t *testing.T) *net.TCPListener {
+	t.Helper()
+	var lc net.ListenConfig
+	lc.SetMultipathTCP(false)
+	ln, err := lc.Listen(t.Context(), "tcp4", "127.0.0.1:0")
+	must(t, err)
+	return ln.(*net.TCPListener)
+}
+
+// TestSkLookup has an sk_lookup program hand connections to a port nobody
+// listens on to a listener out of a map of sockets.
+func TestSkLookup(t *testing.T) {
+	r, coll := load(t, "../internal/tests/socks")
+	v := newVars(t, r, coll)
+	ln := tcpListen(t)
+	defer ln.Close()
+	// A port that is free: bind one and close it again.
+	probe, err := net.Listen("tcp4", "127.0.0.1:0")
+	must(t, err)
+	door := probe.Addr().(*net.TCPAddr).Port
+	probe.Close()
+	rt.NewVar[uint32](v.data, v.offset["Door"]).Store(uint32(door))
+
+	l, err := rt.AttachNetNS(coll.Programs["Steer"])
+	if err != nil {
+		t.Skip("the program loads, but cannot be attached to the network namespace:", err)
+	}
+	defer l.Close()
+
+	dial := func() error {
+		c, err := net.DialTimeout("tcp4", fmt.Sprintf("127.0.0.1:%d", door), time.Second)
+		if err != nil {
+			return err
+		}
+		defer c.Close()
+		c.SetDeadline(time.Now().Add(2 * time.Second))
+		buf := make([]byte, 5)
+		if _, err := io.ReadFull(c, buf); err != nil || string(buf) != "hello" {
+			return fmt.Errorf("read %q: %v", buf, err)
+		}
+		return nil
+	}
+	if err := dial(); err == nil {
+		t.Fatal("connected to a port nobody listens on, with no listener in the map")
+	}
+	same(t, "lookups with nothing in the map", get[uint64](v, "None"), uint64(1))
+
+	listeners := rt.NewSockMap[uint32](coll.Maps["Listeners"])
+	must(t, listeners.Put(0, ln))
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			c.Write([]byte("hello"))
+			c.Close()
+		}
+	}()
+	if err := dial(); err != nil {
+		t.Errorf("the connection to port %d was not handed to the listener on %s: %v", door, ln.Addr(), err)
+	}
+	same(t, "connections steered", get[uint64](v, "Steered"), uint64(1))
+	must(t, listeners.Delete(0))
+	if err := dial(); err == nil {
+		t.Error("still connected after the listener was taken out of the map")
+	}
+}
+
+// TestSkMsg collects connections in a map of sockets from a sockops
+// program and has an sk_msg program judge what they send.
+func TestSkMsg(t *testing.T) {
+	r, coll := load(t, "../internal/tests/socks")
+	v := newVars(t, r, coll)
+	ln := tcpListen(t)
+	defer ln.Close()
+	sport := uint32(ln.Addr().(*net.TCPAddr).Port)
+	rt.NewVar[uint32](v.data, v.offset["Watch"]).Store(sport)
+
+	cg, err := link.AttachCgroup(link.CgroupOptions{Path: cgroup2(t), Program: coll.Programs["Track"], Attach: ebpf.AttachCGroupSockOps})
+	if err != nil {
+		t.Skip("the programs load, but the sockops program cannot be attached to the cgroup:", err)
+	}
+	defer cg.Close()
+	at, err := rt.AttachSockMap(coll.Programs["Msg"], coll.Maps["Conns"], ebpf.AttachSkMsgVerdict)
+	if err != nil {
+		t.Skip("the programs load, but the sk_msg program cannot be attached to the map:", err)
+	}
+	defer at.Close()
+
+	pair := func() (client, server net.Conn) {
+		done := make(chan net.Conn)
+		go func() {
+			c, _ := ln.Accept()
+			done <- c
+		}()
+		client, err := net.Dial("tcp4", ln.Addr().String())
+		must(t, err)
+		server = <-done
+		t.Cleanup(func() { client.Close(); server.Close() })
+		return client, server
+	}
+	c1, s1 := pair()
+	_, s2 := pair()
+	read := func(c net.Conn) string {
+		c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		buf := make([]byte, 64)
+		n, err := c.Read(buf)
+		if err != nil {
+			return "error: " + err.Error()
+		}
+		return string(buf[:n])
+	}
+
+	// Passed on as usual.
+	_, err = c1.Write([]byte("plain"))
+	must(t, err)
+	same(t, "what the server read", read(s1), "plain")
+	// Redirected: it turns up at the other connection's server end.
+	to := socks.Conn{Local: sport, Remote: uint32(s2.RemoteAddr().(*net.TCPAddr).Port)}
+	rt.NewVar[socks.Conn](v.data, v.offset["To"]).Store(to)
+	_, err = c1.Write([]byte("redirected"))
+	must(t, err)
+	same(t, "what the other server read", read(s2), "redirected")
+	_, err = c1.Write([]byte("last"))
+	must(t, err)
+	same(t, "what the server read then", read(s1), "last")
+	// Refused: the write fails. The kernel then goes on refusing what
+	// this socket sends without asking the program again, so this comes
+	// last.
+	if _, err := c1.Write([]byte("x marks it")); !errors.Is(err, syscall.EACCES) {
+		t.Errorf("the write of a message the program drops: %v", err)
+	}
+
+	same(t, "messages dropped", get[uint64](v, "Dropped"), uint64(1))
+	same(t, "messages moved", get[uint64](v, "Moved"), uint64(1))
+	same(t, "bytes seen", get[uint64](v, "Bytes"), uint64(len("plain")+len("x marks it")+len("redirected")+len("last")))
 }

@@ -1,9 +1,11 @@
 package rt
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"iter"
+	"os"
 	"syscall"
 	"unsafe"
 
@@ -81,4 +83,78 @@ func Records[T any](r io.Reader, err *error) iter.Seq[T] {
 			}
 		}
 	}
+}
+
+// SockMap is the userland view of a kernel-side map of sockets, a map[K]*bpf.Sock.
+type SockMap[K any] struct {
+	m *ebpf.Map
+}
+
+// NewSockMap wraps m, checking that K has the size the map was created with.
+func NewSockMap[K any](m *ebpf.Map) *SockMap[K] {
+	var k K
+	if m != nil && uintptr(m.KeySize()) != unsafe.Sizeof(k) {
+		panic(fmt.Sprintf("rt: map %s has keys of %d bytes, but %T is %d bytes", m, m.KeySize(), k, unsafe.Sizeof(k)))
+	}
+	return &SockMap[K]{m: m}
+}
+
+// Raw returns the underlying cilium/ebpf map.
+func (s *SockMap[K]) Raw() *ebpf.Map { return s.m }
+
+// Put stores a socket for k: a *net.TCPConn, *net.TCPListener, *net.UDPConn or anything else with a
+// SyscallConn method. The map keeps the socket itself, not the descriptor.
+func (s *SockMap[K]) Put(k K, socket Conn) error {
+	raw, err := socket.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var perr error
+	if err := raw.Control(func(fd uintptr) {
+		perr = s.m.Put(unsafe.Slice((*byte)(unsafe.Pointer(&k)), unsafe.Sizeof(k)), uint32(fd))
+	}); err != nil {
+		return err
+	}
+	return perr
+}
+
+// Delete takes the socket for k out. A missing key is not an error.
+func (s *SockMap[K]) Delete(k K) error {
+	err := s.m.Delete(unsafe.Slice((*byte)(unsafe.Pointer(&k)), unsafe.Sizeof(k)))
+	if errors.Is(err, ebpf.ErrKeyNotExist) {
+		return nil
+	}
+	return err
+}
+
+type mapAttachment struct {
+	prog *ebpf.Program
+	m    *ebpf.Map
+	at   ebpf.AttachType
+}
+
+func (a *mapAttachment) Close() error {
+	return link.RawDetachProgram(link.RawDetachProgramOptions{Target: a.m.FD(), Program: a.prog, Attach: a.at})
+}
+
+// AttachSockMap attaches a program to a map of sockets: an sk_msg program then sees what the sockets in the
+// map send. Close what it returns to detach the program.
+func AttachSockMap(prog *ebpf.Program, m *ebpf.Map, at ebpf.AttachType) (io.Closer, error) {
+	if m == nil {
+		return nil, errors.New("rt: no such map of sockets")
+	}
+	if err := link.RawAttachProgram(link.RawAttachProgramOptions{Target: m.FD(), Program: prog, Attach: at}); err != nil {
+		return nil, err
+	}
+	return &mapAttachment{prog, m, at}, nil
+}
+
+// AttachNetNS attaches an sk_lookup program to the network namespace of this process.
+func AttachNetNS(prog *ebpf.Program) (link.Link, error) {
+	ns, err := os.Open("/proc/self/ns/net")
+	if err != nil {
+		return nil, err
+	}
+	defer ns.Close()
+	return link.AttachNetNs(int(ns.Fd()), prog)
 }

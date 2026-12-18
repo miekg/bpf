@@ -397,6 +397,19 @@ func Compile(dir string) (*Result, error) {
 			// the processes in a cgroup.
 			p.Type = ebpf.SockOps
 			p.AttachType = ebpf.AttachCGroupSockOps
+		case "sk_msg":
+			// Runs on what the sockets in a socket map send. The map
+			// is named in the directive.
+			p.Type = ebpf.SkMsg
+			p.AttachType = ebpf.AttachSkMsgVerdict
+			if e.attach == "" {
+				c.errorf(e.decl.Pos(), "//bpf:sk_msg needs the map of sockets whose messages it sees, for example //bpf:sk_msg conns")
+			}
+		case "sk_lookup":
+			// Picks the socket for an incoming connection or datagram
+			// that the kernel is looking up a socket for.
+			p.Type = ebpf.SkLookup
+			p.AttachType = ebpf.AttachSkLookup
 		case "iter":
 			// Runs once for every object of a kind the kernel has (every
 			// task, every open file, ...) when userland reads from it.
@@ -476,7 +489,7 @@ func Compile(dir string) (*Result, error) {
 			}
 			p.AttachType = at
 		default:
-			c.errorf(e.decl.Pos(), "unknown directive //bpf:%s (want xdp, tc, socket_filter, cgroup_skb, cgroup_sock_addr, sockops, iter, tracepoint, raw_tracepoint, tp_btf, kprobe, kretprobe, uprobe, uretprobe, fentry, fexit, lsm or perf_event)", e.kind)
+			c.errorf(e.decl.Pos(), "unknown directive //bpf:%s (want xdp, tc, socket_filter, cgroup_skb, cgroup_sock_addr, sockops, sk_msg, sk_lookup, iter, tracepoint, raw_tracepoint, tp_btf, kprobe, kretprobe, uprobe, uretprobe, fentry, fexit, lsm or perf_event)", e.kind)
 			continue
 		}
 		if e.decl.Recv != nil {
@@ -496,6 +509,18 @@ func Compile(dir string) (*Result, error) {
 		res.Progs = append(res.Progs, p)
 	}
 	c.checkProgSlots(res)
+	for _, p := range res.Progs {
+		if p.Type != ebpf.SkMsg {
+			continue
+		}
+		ok := false
+		for _, m := range res.Maps {
+			ok = ok || m.Name == p.Attach && (m.Type == ebpf.SockHash || m.Type == ebpf.SockMap)
+		}
+		if !ok && p.Attach != "" {
+			c.errorf(token.NoPos, "//bpf:sk_msg %s: %s is not a map of sockets (a package-level map[K]*bpf.Sock)", p.Attach, p.Attach)
+		}
+	}
 	if len(entries) == 0 {
 		c.errorf(token.NoPos, "%s: no function has a //bpf: directive (is the file tagged //go:build %s?)", pkg.PkgPath, Tag)
 	}
@@ -568,6 +593,19 @@ func (c *compiler) collectVars(d *ast.GenDecl, res *Result) {
 				switch {
 				case array && (lru || lpm), lpm && (lru || m.PerCPU), bloom && len(dirs) > 1, nested && (lru || lpm || bloom || m.PerCPU):
 					c.errorf(name.Pos(), "map %s: these //bpf: directives cannot be combined", m.Name)
+				case isSock(t.Elem()):
+					// map[K]*bpf.Sock: sockets, by a key or, with
+					// //bpf:array, by a number.
+					m.Type = ebpf.SockHash
+					if array {
+						m.Type = ebpf.SockMap
+						if b, ok := t.Key().Underlying().(*types.Basic); !ok || b.Info()&types.IsInteger == 0 || c.sizes.Sizeof(t.Key()) != 4 {
+							c.errorf(name.Pos(), "map %s: a //bpf:array map is indexed by uint32", m.Name)
+						}
+					}
+					if lru || lpm || bloom || m.PerCPU {
+						c.errorf(name.Pos(), "map %s: a map of sockets takes no //bpf: directive but array", m.Name)
+					}
 				case bloom:
 					c.bloomMap(m, t)
 				case nested:
@@ -625,6 +663,8 @@ func (c *compiler) collectVars(d *ast.GenDecl, res *Result) {
 					m.KeySize, m.ValueSize = 0, m.KeySize
 				case m.Inner != nil:
 					m.ValueSize = 4 // the inner map, as a file descriptor
+				case m.Type == ebpf.SockHash || m.Type == ebpf.SockMap:
+					m.ValueSize, m.ValuePtr = 4, false // the socket, as a file descriptor
 				}
 				if m.Object != "" {
 					// From userland the key is a file descriptor. There

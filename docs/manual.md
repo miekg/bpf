@@ -153,6 +153,8 @@ context, and returns an integer.
 | `//bpf:cgroup_sock_addr hook`                     | `*bpf.SockAddr`                                             | `AttachX(cgroupPath string)` |
 | `//bpf:sockops`                                   | `*bpf.SockOps`                                              | `AttachX(cgroupPath string)` |
 | `//bpf:socket_filter`                             | `*bpf.SKB`                                                  | `AttachX(socket)`            |
+| `//bpf:sk_msg map`                                | `*bpf.SkMsg`                                                | `AttachX()`                  |
+| `//bpf:sk_lookup`                                 | `*bpf.SkLookup`                                             | `AttachX()`                  |
 | `//bpf:iter what`                                 | `*bpf.Tracing`                                              | `OpenX()`                    |
 | `//bpf:tracepoint group/name`                     | `*bpf.SyscallEnter`, `*bpf.SyscallExit`, or your own struct | `AttachX()`                  |
 | `//bpf:raw_tracepoint name`                       | `*bpf.RawTracepoint`                                        | `AttachX()`                  |
@@ -339,6 +341,66 @@ func conns(ctx *bpf.SockOps) int {
 - `RemotePort` is in network byte order in the upper half of the word, as the kernel has it:
   `bits.ReverseBytes32(ctx.RemotePort)` is the port. `LocalPort` is a plain number.
 
+### Maps of sockets: sk_msg and sk_lookup
+
+A map whose values are `*bpf.Sock` holds sockets:
+
+```go
+var conns = make(map[Conn]*bpf.Sock, 1024)
+
+//bpf:array
+var listeners = make(map[uint32]*bpf.Sock, 4)  // by number instead of by key
+```
+
+Sockets get in two ways: a sockops program puts the socket of its connection in with `conns[k] =
+ctx.Sock()`, and userland puts in any socket it has with `objs.Conns.Put(k, conn)`. A program never takes a
+socket out as a value; it names one by its key. Two kinds of program use such a map.
+
+**`//bpf:sk_msg conns`** sees every message the sockets in the map `conns` send, before it reaches the
+network, and returns `bpf.SkPass` or `bpf.SkDrop`. It can also hand the message to another socket in a map,
+without the data going through the network stack at all: a proxy that splices two connections together in
+the kernel.
+
+```go
+//bpf:sk_msg conns
+func splice(ctx *bpf.SkMsg) int {
+	data := ctx.Data()                 // like a packet: check len before indexing
+	if len(data) > 0 && data[0] == '!' {
+		return bpf.SkDrop
+	}
+	return bpf.MsgRedirect(ctx, conns, peerOf(ctx), bpf.Ingress)
+}
+```
+
+- `bpf.MsgRedirect(ctx, m, key, flags)` returns the verdict to return: `SkPass` if there is a socket for
+  the key. With `bpf.Ingress` the data lands in that socket's receive queue, as if its peer had sent it;
+  with 0 that socket sends it on.
+- `ctx.Data()` is the first buffer of the message and can be shorter than `ctx.Size`.
+- `objs.AttachSplice()` attaches the program to the map; close what it returns to detach.
+- On the kernel this was tested with (6.18), a socket whose message was dropped has everything it sends
+  afterwards refused too, without the program being asked again.
+
+**`//bpf:sk_lookup`** runs when the kernel looks for the socket that gets a new TCP connection or a UDP
+datagram, and can pick one itself, whatever that socket is bound to: one listener for a thousand ports, or
+for a whole prefix.
+
+```go
+//bpf:sk_lookup
+func steer(ctx *bpf.SkLookup) int {
+	if ctx.Protocol == 6 && ctx.LocalPort >= 8000 && ctx.LocalPort < 9000 {
+		bpf.SkAssign(ctx, listeners, 0, 0)
+	}
+	return bpf.SkPass    // with nothing picked, the kernel looks as it always does
+}
+```
+
+- `bpf.SkAssign(ctx, m, key, flags)` picks the socket stored for the key and returns 0, or a negative error:
+  -2 when there is none, others when the socket does not fit (another protocol, say).
+- `objs.AttachSteer()` attaches the program to the network namespace of the process.
+- Go's `net.Listen` makes multipath TCP listeners by default since Go 1.24, and the kernel does not take
+  those in a map of sockets (`operation not supported`). Use a `net.ListenConfig` with
+  `SetMultipathTCP(false)`.
+
 ### Iterators
 
 `//bpf:iter task` is a program that userland *reads from*. Each read runs the program over the next tasks
@@ -510,6 +572,7 @@ A directive in the comment above the map selects another kind:
 | `//bpf:array` and `//bpf:percpu` | per-CPU array        |                                                                |
 | `//bpf:lpm`                      | longest prefix match | see below                                                      |
 | `//bpf:bloom`                    | bloom filter         | a set, `map[K]struct{}`; see below                             |
+| none, on a `map[K]*bpf.Sock`     | sockets              | section 2, "Maps of sockets"; `//bpf:array` indexes them by number |
 | none, on a `map[K]map[K2]V`      | map of maps          | see "Maps of maps"; `//bpf:array` makes the outer one an array |
 
 **Per-CPU maps** make counters exact without atomics: a program only touches the value of the CPU it runs on.
@@ -1391,7 +1454,7 @@ gopls, `go vet` and other tools work on the kernel side when given `-tags bpf`.
 ### Directives
 
 On a function, as listed in section 2: `xdp`, `tc`, `socket_filter`, `cgroup_skb`, `cgroup_sock_addr`,
-`sockops`, `iter`, `tracepoint`,
+`sockops`, `sk_msg`, `sk_lookup`, `iter`, `tracepoint`,
 `raw_tracepoint`, `tp_btf`, `kprobe`, `kretprobe`, `fentry`, `fexit`, `lsm`, `uprobe`, `uretprobe`,
 `perf_event`.
 
@@ -1426,6 +1489,7 @@ Anywhere in the package: `license X`.
 | `ProbeReadKernel(&dst, addr)`, `ProbeReadUser(&dst, addr)`       | copies memory into `dst`                                   |
 | `CopyFromUser(&dst, addr)`                                       | the same, waiting for the memory if need be; sleepable programs |
 | `SkbLoad(ctx, offset, &dst)`                                     | copies bytes of the packet into `dst`                      |
+| `MsgRedirect(ctx, m, key, flags)`, `SkAssign(ctx, m, key, flags)` | hand a message, or an incoming connection, to a socket in a map |
 | `SeqWrite(ctx, &v)`, `SeqPrintf(ctx, format, values…)`, `SeqNum(ctx)` | the output of an iterator program                     |
 | `ProbeReadKernelStr(&dst, addr)`, `ProbeReadUserStr(&dst, addr)` | copies a NUL-terminated string                             |
 | `StackID(ctx, &stacks, flags)`                                   | the id of the current stack trace                          |
@@ -1470,6 +1534,8 @@ helpers (pid, comm, task, probe reads, stacks) are for tracing programs; `Redire
 | `AttachProfile(prog, hz)` | attaches a perf event program to a CPU clock |
 | `AttachSocket(prog, conn)` | attaches a socket filter to a socket        |
 | `OpenIter(prog)`, `Records[T](r, &err)` | runs an iterator program and reads what it writes |
+| `SockMap[K]`              | a map of sockets: `Put(k, conn)`, `Delete(k)` |
+| `AttachSockMap(prog, m, type)`, `AttachNetNS(prog)` | attach an sk_msg and an sk_lookup program |
 
 `Raw()` gives the underlying cilium/ebpf map for anything these do not cover.
 
@@ -1486,6 +1552,7 @@ The compiler targets recent kernels. Features and the first Linux release that h
 | tcx attach (`//bpf:tc`)                                        | 6.6           |
 | `range` loops as the kernel's iterator                         | 6.4; on older kernels the program does not load |
 | `range` over a map                                             | 5.13          |
+| maps of sockets, `//bpf:sk_msg`; `//bpf:sk_lookup`             | 4.17; 5.9     |
 | `//bpf:iter`, sleepable programs (`.s`)                        | 5.8 and 5.10; sleepable uprobes 6.0 |
 | `//bpf:lsm`                                                    | 5.7, with `CONFIG_BPF_LSM` and `bpf` in `lsm=` |
 | maps keyed by a kernel object                                  | 5.11 for tasks, 6.2 for cgroups; see section 3 |

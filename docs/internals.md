@@ -550,6 +550,12 @@ The less common kinds are in `maptypes.go`, and each borrows the Go construct th
 - `bpf.DevMap`, `CPUMap` and `XSKMap` variables are found by their type (`specialMap`), like `bpf.StackMap`.
   Their `Redirect` method is an intrinsic for `bpf_redirect_map`.
 
+A `map[K]*bpf.Sock` is a sockhash or, with `//bpf:array`, a sockmap. A socket taken out of one is a
+reference that the verifier wants released, which Go has no way to express, so no Go value ever holds one:
+`m[k] = ctx.Sock()` in a sockops program is `bpf_sock_hash_update` on the context (`ctx.Sock()` itself
+compiles to nothing), `bpf.MsgRedirect` passes the key on, and `bpf.SkAssign` is lookup, `bpf_sk_assign` and
+`bpf_sk_release` in one.
+
 An array of functions is a program array (`tailcall.go`). `stages[i](ctx)` is an `IndexAddr`, a load and a
 call through the loaded value in SSA; `findTails` matches that shape, skips the first two, and the call
 becomes `bpf_tail_call` followed by a jump to the panic exit, since coming back means the slot was empty. Any

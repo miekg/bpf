@@ -36,6 +36,10 @@ var intrinsics = map[string]intrinsic{
 	BPFPkg + ".Arg":                          tracingArg,
 	"(*" + BPFPkg + ".XDP).Packet":           packet(0, 4),
 	"(*" + BPFPkg + ".SKB).Packet":           packet(76, 80),
+	"(*" + BPFPkg + ".SkMsg).Data":           packetPtrs(0, 8, asm.DWord),
+	"(*" + BPFPkg + ".SockOps).Sock":         theSock,
+	BPFPkg + ".MsgRedirect":                  msgRedirect,
+	BPFPkg + ".SkAssign":                     skAssign,
 
 	BPFPkg + ".KtimeGetBootNs":             helper(asm.FnKtimeGetBootNs),
 	BPFPkg + ".KtimeGetCoarseNs":           helper(asm.FnKtimeGetCoarseNs),
@@ -234,7 +238,11 @@ func memHelper(fn asm.BuiltinFunc) intrinsic {
 // packet compiles ctx.Packet(): the slice is the pair data, data_end.
 //
 // data and dataEnd are the offsets of those fields in the context.
-func packet(data, dataEnd int16) intrinsic {
+func packet(data, dataEnd int16) intrinsic { return packetPtrs(data, dataEnd, asm.Word) }
+
+// packetPtrs is packet for a context that holds the two pointers in fields
+// of the given size.
+func packetPtrs(data, dataEnd int16, size asm.Size) intrinsic {
 	return func(g *fgen, v *ssa.Call, args []ssa.Value) {
 		if g.c.progType == ebpf.SocketFilter {
 			g.errorf("a socket filter cannot reach into the packet; copy what it needs out with bpf.SkbLoad(ctx, offset, &dst)")
@@ -242,8 +250,8 @@ func packet(data, dataEnd int16) intrinsic {
 		}
 		dst := g.loc(v)
 		ctx := g.use(args[0], asm.R1)
-		g.emit(asm.LoadMem(asm.R2, ctx, data, asm.Word))
-		g.emit(asm.LoadMem(asm.R3, ctx, dataEnd, asm.Word))
+		g.emit(asm.LoadMem(asm.R2, ctx, data, size))
+		g.emit(asm.LoadMem(asm.R3, ctx, dataEnd, size))
 		g.emit(asm.StoreMem(asm.R10, dst.off, asm.R2, asm.DWord))
 		g.emit(asm.StoreMem(asm.R10, dst.off+8, asm.R3, asm.DWord))
 		g.emit(asm.Sub.Reg(asm.R3, asm.R2))
@@ -257,7 +265,7 @@ func isPacketCall(fn *ssa.Function) bool {
 		return false
 	}
 	switch fn.RelString(nil) {
-	case "(*" + BPFPkg + ".XDP).Packet", "(*" + BPFPkg + ".SKB).Packet":
+	case "(*" + BPFPkg + ".XDP).Packet", "(*" + BPFPkg + ".SKB).Packet", "(*" + BPFPkg + ".SkMsg).Data":
 		return true
 	}
 	return false
