@@ -128,7 +128,8 @@ type fgen struct {
 	defers []*deferSite // the defer statements, in the order they can run
 	retVal loc          // with defers: what the function returns, see runDefers
 	panics bool
-	failTo string    // where a failed bounds check goes instead of panicking
+	failTo string // where a failed bounds check goes instead of panicking
+	loops  []*rangeLoop
 	pos    token.Pos // position of the instruction being compiled
 	tooBig bool
 
@@ -1204,6 +1205,9 @@ func (g *fgen) run() {
 	for _, s := range g.defers {
 		g.emit(storeImm(s.flag.off, 0))
 	}
+	for _, r := range g.loops {
+		g.emit(storeImm(r.flag.off, 0))
+	}
 	g.stringConsts()
 
 	for i, b := range f.Blocks {
@@ -1218,8 +1222,9 @@ func (g *fgen) run() {
 		}
 		g.pktChecked = map[ssa.Value]int64{}
 		g.e.label(g.blockLabel(b))
+		g.loopLeave(b)
 		g.pktLong(b)
-		for _, ins := range b.Instrs {
+		for n, ins := range b.Instrs {
 			if p, ok := ins.(*ssa.Phi); ok {
 				if tmp, ok := g.phiTmp[p]; ok {
 					if h, ok := g.homes[p]; ok {
@@ -1234,6 +1239,9 @@ func (g *fgen) run() {
 			// moves) belong to the line before them.
 			if p := ins.Pos(); p.IsValid() {
 				g.pos = p
+			}
+			if n == len(b.Instrs)-1 {
+				g.loopEnter(b)
 			}
 			g.instr(ins)
 			g.release(ins)
@@ -1255,6 +1263,7 @@ func (g *fgen) run() {
 			status = 1
 		}
 		g.e.label(g.name + ".panic")
+		g.loopLeave(nil)
 		if len(g.defers) > 0 {
 			g.emit(storeImm(g.retVal.off, status))
 			g.emit(asm.Ja.Label(g.exitLabel()))
@@ -1280,6 +1289,13 @@ func (c *compiler) mayPanic(fn *ssa.Function) bool {
 			switch ins := ins.(type) {
 			case *ssa.Panic, *ssa.Slice:
 				p = true
+			case *ssa.If:
+				// A range loop with more rounds than the kernel allows.
+				if r := rangeLoopAt(b); r != nil {
+					if _, isConst := r.bound.(*ssa.Const); !isConst {
+						p = true
+					}
+				}
 
 			case *ssa.IndexAddr:
 				_, isConst := ins.Index.(*ssa.Const)
@@ -1423,6 +1439,7 @@ func (g *fgen) funcInfo() rt.Func {
 func (g *fgen) prepare() {
 	g.findPrintfs()
 	g.findDefers()
+	g.findLoops()
 	g.longEnough()
 	for _, b := range g.f.Blocks {
 		// Phis that read other phis of the same block must be assigned in
@@ -1844,8 +1861,15 @@ func (g *fgen) instr(ins ssa.Instruction) {
 		g.phiMoves(v.Block(), to, 0)
 		g.jump(to)
 	case *ssa.If:
+		for _, r := range g.loops {
+			if r.test == v.Block() {
+				g.loopNext(r)
+				return
+			}
+		}
 		g.branch(v)
 	case *ssa.Return:
+		g.loopLeave(nil)
 		switch {
 		case g.viaPtr:
 			g.returnViaPtr(v)

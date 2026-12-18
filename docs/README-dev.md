@@ -226,9 +226,10 @@ same code works on the test packet's memory.
 ## Loops and range
 
 `for i := range n`, `for i, v := range arr` (an array value, a pointer to an array, or a package-level table)
-and `for i, b := range pkt[a:b]` all work. The verifier must be able to bound every loop, so a loop over the
-packet needs a constant limit: `range pkt[:64]`, or `i < len(pkt) && i < 64`. A plain `range pkt` is rejected
-by the verifier.
+and `for i, b := range pkt[a:b]` all work. A `range` loop is compiled to the kernel's number iterator, which
+the verifier checks once whatever the number of rounds; a loop with three clauses it follows round by round.
+See "Loops" in the manual. A loop over the packet needs a limit: `range pkt[:n]`, or
+`i < len(pkt) && i < 64`. A plain `range pkt` is rejected by the verifier.
 
 Arrays can be sliced too, wherever they are: `buf[:]`, `buf[a:b]`, `copy`, `len`, and slices as function
 parameters and results all work. See the manual, section 4.

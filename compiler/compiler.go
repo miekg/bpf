@@ -190,15 +190,17 @@ type compiler struct {
 	errs  []error
 	seen  map[string]bool
 
-	btfProg     bool                       // the program being compiled is fentry, fexit, tp_btf or lsm
-	panicResult int64                      // what its entry function returns on a panic
-	kfuncs      map[*ssa.Function]string   // //bpf:kfunc functions and their kernel names
-	panicky     map[*ssa.Function]bool     // see mayPanic
-	sliceMemo   map[sliceKey]*sliceInfo    // see slices
-	strings     map[string]int64           // format strings placed in the data map
-	sources     map[string][]string        // source files, by line
-	kernel      map[*types.TypeName]string // //bpf:kernel structs
-	inits       map[*types.Var]ast.Expr    // initialisers of package-level variables
+	btfProg     bool                           // the program being compiled is fentry, fexit, tp_btf or lsm
+	panicResult int64                          // what its entry function returns on a panic
+	kfuncs      map[*ssa.Function]string       // //bpf:kfunc functions and their kernel names
+	loops       map[*ssa.Function][]*rangeLoop // per program
+	iterLoops   bool                           // range loops of the program being compiled use the iterator
+	panicky     map[*ssa.Function]bool         // see mayPanic
+	sliceMemo   map[sliceKey]*sliceInfo        // see slices
+	strings     map[string]int64               // format strings placed in the data map
+	sources     map[string][]string            // source files, by line
+	kernel      map[*types.TypeName]string     // //bpf:kernel structs
+	inits       map[*types.Var]ast.Expr        // initialisers of package-level variables
 	globals     map[*types.Var]*Global
 	globalsL    []*Global
 	data        []byte
@@ -260,6 +262,7 @@ func Compile(dir string) (*Result, error) {
 
 		sources:   map[string][]string{},
 		kfuncs:    map[*ssa.Function]string{},
+		loops:     map[*ssa.Function][]*rangeLoop{},
 		panicky:   map[*ssa.Function]bool{},
 		sliceMemo: map[sliceKey]*sliceInfo{},
 		strings:   map[string]int64{},
@@ -837,6 +840,16 @@ func (c *compiler) compileProgram(entry *ssa.Function, p *Program) {
 	if p.Type == ebpf.LSM {
 		c.panicResult = -1 // -EPERM
 	}
+	// Range loops become the kernel's iterator, which is a kernel
+	// function, in the program types that every kernel with the iterator
+	// lets call one. For the others that came later.
+	switch p.Type {
+	case ebpf.XDP, ebpf.SchedCLS, ebpf.CGroupSKB, ebpf.Tracing, ebpf.LSM:
+		c.iterLoops = true
+	default:
+		c.iterLoops = false
+	}
+	c.loops = map[*ssa.Function][]*rangeLoop{}
 	e := &emitter{alias: map[string]string{}}
 	// A function is compiled once for every combination of slice kinds it
 	// is called with; see slices.go.

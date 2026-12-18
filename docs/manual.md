@@ -547,14 +547,15 @@ the equivalents of `ntohs` and `ntohl`.
 
 ### Loops over the packet
 
-The verifier must be able to bound every loop and every offset. Give loops over the packet a constant limit:
+The verifier must be able to bound every offset into the packet. Give loops over the packet a limit:
 
 ```go
 for i, b := range pkt[14:54] { … }
+for i, b := range pkt[14:14+n] { … }           // n from the packet, at most 65535
 for i := 0; i < len(pkt) && i < 64; i++ { … }
 ```
 
-A plain `range pkt` is rejected by the verifier.
+A plain `range pkt` is rejected by the verifier: the whole packet has no length it knows.
 
 ### Limits
 
@@ -780,8 +781,9 @@ so, and that includes ending in a panic. Release with `defer`, right after check
 to release: deferred calls run on a panic too. Between taking the reference and the `defer` statement, do
 nothing that can panic.
 
-**Loops the verifier follows once.** The kernel's number iterator turns a loop into something the verifier
-checks without stepping through every round, so the number of rounds is not limited by its budget:
+**The number iterator by hand.** A `range` loop is compiled to the kernel's number iterator (see "Loops" in
+section 6). In the program types where that is not done, or for a range that does not start at 0, it can be
+called like any other kernel function:
 
 ```go
 type iterNum struct{ opaque uint64 } // struct bpf_iter_num
@@ -818,6 +820,7 @@ nothing in the loop that can panic.
   comparison, shifts by more than the width, division.
 - Structs, arrays, nested as you like; pointers to them; `new`.
 - `if`, `for` (all forms), `switch`, `fallthrough`, `goto`, labeled `break` and `continue`, `&&` and `||`.
+  A `range` loop and a loop with three clauses are compiled differently; see "Loops" below.
 - `range` over an integer, an array, a pointer to an array, a package-level table, a slice, and part of the
   packet.
 - Slices of arrays and of the packet, with `len`, `cap`, `copy` and `make` with a constant length; see
@@ -854,6 +857,43 @@ nothing in the loop that can panic.
 
 Each of these is reported at compile time with its source position.
 
+### Loops
+
+The verifier does not prove that a loop ends: it runs it, round by round, keeping track of every value, and
+stops after a million instructions. A loop of a few thousand rounds is too long for it, and so is a short one
+with an `if` in it, since it then follows every combination.
+
+The kernel has a second kind of loop, which the verifier checks by going round until what it knows stops
+changing. That takes a few rounds whatever the bound is. **A `range` loop is compiled to that kind:**
+
+```go
+for i := range n { … }             // n rounds, n only known at run time: checked once
+for i, b := range pkt[14:14+n] { … }
+for i := 0; i < n; i++ { … }       // an ordinary loop: checked round by round
+```
+
+So the way you write a loop says how it is checked.
+
+- **`range`** when the number of rounds is large, or not known. The verifier knows the counter is below the
+  bound, and nothing else about it.
+- **Three clauses** when the rounds are few and the verifier has to know the counter exactly, or when the loop
+  is hot: the `range` form costs a call into the kernel per round, a few nanoseconds.
+
+The details:
+
+- A `range` with a constant bound of 32 or less is left an ordinary loop: `for i := range 4`, or a `range`
+  over a small array.
+- A `range` loop makes at most 8388608 rounds, the kernel's limit. More is a compile error for a constant
+  bound, and a panic at run time otherwise.
+- In the loop the verifier forgets what it knew about variables that change from round to round: they are
+  "some number" afterwards. Indexing with one is fine, as the compiler checks every index. Should the
+  verifier reject a loop as `range` that it accepts with three clauses, this is why.
+- `break`, `continue`, labels, `return` and panics in the loop all work.
+- Each `range` loop costs 16 bytes of stack.
+- It needs Linux 6.4, and is used in XDP, tc, cgroup_skb, fentry, fexit, tp_btf and lsm programs. In the
+  other program types (kprobe, tracepoint, raw_tracepoint, uprobe, perf_event, cgroup_sock_addr) older
+  kernels do not allow the call, and a `range` loop is an ordinary loop there.
+
 ### defer
 
 `defer` works for calls of functions and methods of the package, and of kernel functions:
@@ -882,9 +922,9 @@ Each `defer` statement costs a flag and room for its arguments on the stack.
 
 - **Stack.** A function has 512 bytes of stack, and so does a chain of calls in total. Large structs belong in
   a map or a package-level variable. The compiler reports a function that does not fit.
-- **Loops.** The verifier simulates every iteration, so loops need a bound it can see, and very long loops
-  (hundreds of thousands of instructions in total) are rejected. The kernel's number iterator is the way
-  around that; see "Kernel functions" in section 5.
+- **Loops.** The verifier simulates every round of a loop with three clauses, so those need a bound it can
+  see, and long ones (hundreds of thousands of instructions in total) are rejected. A `range` loop does not
+  have that limit; see "Loops" in section 6.
 - **Code size.** The compiler keeps values in four registers and on the stack; its output is larger than
   clang's.
 
@@ -946,7 +986,7 @@ The last lines name the problem; the source line above it says where. Common cau
 | `math between pkt pointer and register with unbounded min value` | a packet index the verifier cannot bound: mask it (`i & 63`) or compare it with a constant first |
 | `invalid mem access 'scalar'` on a packet                        | a slice used after `AdjustHead` or `AdjustTail`: call `Packet()` again                           |
 | `invalid bpf_context access`                                     | writing a read-only context field                                                                |
-| `BPF program is too large` or `infinite loop detected`           | a loop without a small constant bound                                                            |
+| `BPF program is too large` or `infinite loop detected`           | a three-clause loop without a small constant bound: make it a `range` loop                      |
 | `combined stack size … Too large`                                | too much stack across a chain of calls                                                           |
 | `unknown func`                                                   | a helper this program type may not call, or a kernel too old for it                              |
 
@@ -1085,6 +1125,7 @@ The compiler targets recent kernels. Features and the first Linux release that h
 | kernel struct access, fentry, fexit, tp_btf                    | 5.5, with BTF |
 | `atomic.Swap`, `CompareAndSwap`, and `Add` used for its result | 5.12          |
 | tcx attach (`//bpf:tc`)                                        | 6.6           |
+| `range` loops as the kernel's iterator                         | 6.4; on older kernels the program does not load |
 | `//bpf:lsm`                                                    | 5.7, with `CONFIG_BPF_LSM` and `bpf` in `lsm=` |
 | maps keyed by a kernel object                                  | 5.11 for tasks, 6.2 for cgroups; see section 3 |
 | kernel functions (`//bpf:kfunc`)                               | 5.13; most of them are newer, the number iterator is 6.4 |

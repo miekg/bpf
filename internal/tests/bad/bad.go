@@ -53,6 +53,9 @@ func loops(n int) int {
 		defer work()
 	}
 	recover()
+	for range 9_000_000 {
+		n++
+	}
 	return n
 }
 

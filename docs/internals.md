@@ -39,6 +39,7 @@ for each. There is no optimiser. Most of the design is about producing code the 
 | `compiler/strings.go`  | Strings: constants, comparison, searching. The rest of a string is a slice. |
 | `compiler/kernel.go`   | `go2bpf -kernel`: Go declarations of kernel structs, from the kernel's BTF. |
 | `compiler/storage.go`  | Maps keyed by a kernel object: the storage helpers, and BTF from `go/types`. |
+| `compiler/iter.go`     | Range loops as the kernel's number iterator. |
 | `compiler/defer.go`    | `defer`: flags and saved arguments per statement, and the exit that runs what is due. |
 | `compiler/calls.go`    | Calls: builtins, the `intrinsics` table (helpers, `math/bits`, `sync/atomic`, …) and calls to other functions of the package.                                      |
 | `compiler/printf.go`   | `bpf.Printf` and `println`.                                                                                                                                        |
@@ -340,6 +341,29 @@ resolves the references to offsets.
 - Signed division divides the magnitudes and fixes the sign afterwards. BPF only has signed divide
   instructions since Linux 6.6.
 - A shift by a variable gets a check for counts of 64 or more. Go defines the result; BPF masks the count.
+
+## Range loops
+
+The verifier follows a loop round by round. `iter.go` compiles range loops to the kernel's number iterator
+instead (`bpf_iter_num_new`, `_next`, `_destroy`), which the verifier checks by going round until its state
+stops changing.
+
+go/ssa leaves no "range" in the code, but its shape is one no other loop has: a block that adds one to a
+counter, compares the *new* value with the bound and branches (a three-clause loop compares the old one).
+`rangeLoopAt` recognises that block, and finds the loop around it, the one block it is entered from, and the
+blocks outside it that it jumps to.
+
+- Where the loop is entered, the iterator is made, for the range from the first number the block would
+  produce to the bound. A bound above the kernel's 8388608 is a panic: the iterator would be empty.
+- In place of the add, the comparison and the branch comes a call of `bpf_iter_num_next`, and the counter is
+  what it points at. A comparison with the bound follows that is never true: the verifier knows nothing
+  about the number otherwise, and an index needs a bound.
+- The verifier wants the iterator destroyed on every way out. Those are many (`break`, `return`, `goto`, a
+  panic), so a flag in the frame says whether the iterator exists, and the exit blocks of the loop, every
+  `return` and the panic exit destroy it if it does (`loopLeave`).
+
+A range loop with a constant bound of at most `plainRounds` is left alone, and so are all of them in program
+types that older kernels do not let call kernel functions (`compiler.iterLoops`).
 
 ## Panics
 

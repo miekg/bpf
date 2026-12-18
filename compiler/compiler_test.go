@@ -33,6 +33,7 @@ import (
 	"github.com/miekg/bpf/internal/tests/arith"
 	"github.com/miekg/bpf/internal/tests/deferred"
 	"github.com/miekg/bpf/internal/tests/lang"
+	"github.com/miekg/bpf/internal/tests/loops"
 	"github.com/miekg/bpf/internal/tests/maps"
 	"github.com/miekg/bpf/internal/tests/maptypes"
 	"github.com/miekg/bpf/internal/tests/panics"
@@ -599,11 +600,12 @@ func TestUnsupported(t *testing.T) {
 		"map perTask: the key must be a task_struct the kernel handed to the program",
 		"map perMM: the kernel cannot keep data with a mm_struct",
 		"map perEvent: a pointer as key must point to a //bpf:kernel struct",
+		"a range loop can make at most 8388608 rounds",
 		"strings can only be compared with == and !=",
 		"a string cannot be converted to a slice",
 		"ranging over a string is not supported",
 		"strings cannot be joined",
-		"bad.go:94:4: a string cannot be stored",
+		"bad.go:97:4: a string cannot be stored",
 		"only a slice of bytes can be converted to a string",
 	} {
 		if !strings.Contains(err.Error(), want) {
@@ -1556,5 +1558,72 @@ func TestLSM(t *testing.T) {
 	rt.NewVar[uint32](v.data, v.offset["Slot"]).Store(0)
 	if err := open(); err != nil {
 		t.Errorf("open afterwards: %v", err)
+	}
+}
+
+// TestLoops runs range loops in the kernel and as plain Go. They are
+// compiled to the kernel's number iterator, so the verifier is done with a
+// loop of a million rounds as fast as with one of ten.
+func TestLoops(t *testing.T) {
+	r, coll := load(t, "../internal/tests/loops")
+	prog := coll.Programs["Run"]
+	iterators := 0
+	for _, rel := range r.Progs[0].Relos {
+		if rel.Kfunc == "bpf_iter_num_new" {
+			iterators++
+		}
+	}
+	if iterators < 15 {
+		t.Errorf("%d loops use the iterator, want most of the 20", iterators)
+	}
+	v := newVars(t, r, coll)
+	many := rt.NewVar[uint64](v.data, v.offset["Many"])
+
+	rng := rand.New(rand.NewSource(11))
+	panics, results := 0, map[uint32]bool{}
+	for i := range 2000 {
+		pkt := make([]byte, 64)
+		rng.Read(pkt)
+		n := uint64(rng.Intn(2000))
+		switch i % 50 {
+		case 7:
+			n = 1_000_000
+		case 8:
+			n = 8 << 20 // the most the kernel allows
+		case 9:
+			n = 8<<20 + 1 + uint64(rng.Intn(3))<<40 // too many: a panic
+		}
+		many.Store(n)
+		loops.Many = n
+		if n > 8<<20 {
+			// Go would make the rounds. It still has to run, for what
+			// the program does to its table before it gets there.
+			loops.Many = 0
+		}
+		got, _, err := prog.Test(pkt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := func() (ret uint32) {
+			defer func() {
+				if recover() != nil {
+					ret = 0
+				}
+			}()
+			return loops.Run(bpf.NewXDP(bytes.Clone(pkt)))
+		}()
+		if n > 8<<20 {
+			want = 0
+		}
+		if got != want {
+			t.Fatalf("packet %x, %d rounds: kernel returned %#x, Go %#x", pkt[:8], n, got, want)
+		}
+		if want == 0 {
+			panics++
+		}
+		results[want] = true
+	}
+	if panics < 40 || panics > 1000 || len(results) < 900 {
+		t.Errorf("%d panics and %d different results in 2000 runs", panics, len(results))
 	}
 }
