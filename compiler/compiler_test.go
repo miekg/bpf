@@ -1493,7 +1493,7 @@ func TestLSM(t *testing.T) {
 		t.Fatal(err)
 	}
 	coll, err := ebpf.NewCollection(spec)
-	if ve, ok := asType[*ebpf.VerifierError](err); ok {
+	if ve, ok := errors.AsType[*ebpf.VerifierError](err); ok {
 		t.Fatalf("verifier rejected the program:\n%+v", ve)
 	}
 	if err != nil {
