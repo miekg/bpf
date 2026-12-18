@@ -316,9 +316,8 @@
       </div>
       <p>
         The Go is longer here: BCC loads and attaches in two calls, and the Go
-        loader spells that out. What you get for it is that
-        <code>Hello</code> is a Go function your editor understands, and that
-        <code>Load</code> and <code>AttachHello</code> are generated from it,
+        loader you have to spell that out. But what you get for it is that
+        <code>Hello</code> is a Go function, and that <code>Load</code> and <code>AttachHello</code> are generated from it,
         with its name and its attach point.
       </p>
 
@@ -365,7 +364,7 @@
           <tr>
             <th scope="row">You write</th>
             <td>
-              Python, and C inside a Python string. The C uses BCC’s own macros
+              Python, and C inside a Python string. The C code uses BCC's own macros
               (<code>BPF_HASH</code>, <code>calls.increment</code>), which BCC
               rewrites before clang sees them.
             </td>
