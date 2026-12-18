@@ -221,7 +221,12 @@ func (g *fgen) mapArg(m *Map, v ssa.Value, r asm.Register, absent string) {
 // push compiles a send on a //bpf:queue or //bpf:stack channel, or adding
 // to a //bpf:bloom set. R0 is 0 if there was room.
 func (g *fgen) push(m *Map, x ssa.Value) {
-	g.ptrTo(x, asm.R2)
+	// The verifier treats the helper's value argument as writable.
+	tmp := g.temp(g.slotSize(x.Type()))
+	g.zero(tmp)
+	g.copyTo(tmp, x)
+	g.emit(asm.Mov.Reg(asm.R2, asm.R10))
+	g.emit(asm.Add.Imm(asm.R2, int32(tmp.off)))
 	g.mapPtr(m, asm.R1)
 	g.emit(asm.Mov.Imm(asm.R3, 0))
 	g.emit(asm.FnMapPushElem.Call())

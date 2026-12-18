@@ -1877,6 +1877,35 @@ func TestGlobal(t *testing.T) {
 	}
 }
 
+func TestQueuePushCopy(t *testing.T) {
+	r, err := Compile("../internal/tests/moremaps")
+	must(t, err)
+	for _, p := range r.Progs {
+		if p.Name != "Lifo" {
+			continue
+		}
+		for i, ins := range p.Insns {
+			if ins.OpCode != asm.Call.Op(asm.ImmSource) || ins.Constant != int64(asm.FnMapPushElem) {
+				continue
+			}
+			if i < 6 {
+				t.Fatal("missing copy before stack push")
+			}
+			load, store, mov, add := p.Insns[i-6], p.Insns[i-5], p.Insns[i-4], p.Insns[i-3]
+			if load.OpCode != asm.LoadMemOp(asm.DWord) || load.Src != asm.R10 ||
+				store.OpCode != asm.StoreMemOp(asm.DWord) || store.Dst != asm.R10 || store.Src != load.Dst ||
+				mov.OpCode != asm.Mov.Op(asm.RegSource) || mov.Dst != asm.R2 || mov.Src != asm.R10 ||
+				add.OpCode != asm.Add.Op(asm.ImmSource) || add.Dst != asm.R2 ||
+				int64(store.Offset) != add.Constant || store.Offset == load.Offset {
+				t.Fatalf("stack push does not use a separate copy:\n%v", p.Insns)
+			}
+			return
+		}
+		t.Fatal("no stack push in Lifo")
+	}
+	t.Fatal("no Lifo program")
+}
+
 // TestMoreMaps runs queues, a bloom filter, maps of maps, tail calls and
 // redirect maps in the kernel and as plain Go.
 func TestMoreMaps(t *testing.T) {
