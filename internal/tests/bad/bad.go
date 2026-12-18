@@ -31,7 +31,7 @@ func Run(ctx *bpf.XDP) int {
 	f := 1.5 * float64(ev.N)
 	buf := make([]byte, ev.N)
 	local := map[int]int{}
-	return int(f) + len(buf) + len(local) + int(either(ctx, start)) + len(dangling()) + loops(start) + text("x", start) + objects()
+	return int(f) + len(buf) + len(local) + int(either(ctx, start)) + len(dangling()) + loops(start) + text("x", start) + objects() + overMaps()
 }
 
 func either(ctx *bpf.XDP, n int) byte {
@@ -96,4 +96,32 @@ func text(s string, n int) int {
 	var v named
 	v.name = t
 	return n + len(b) + len(v.name) + len(string(rune(n)))
+}
+
+//bpf:lpm
+var routes = make(map[lpmKey]uint32, 16)
+
+type lpmKey struct {
+	Bits uint32
+	Addr [4]byte
+}
+
+var flows = make(map[uint32]uint64, 16)
+
+func overMaps() int {
+	n := 0
+	for range routes {
+		n++
+	}
+	for k := range flows {
+		for j := range flows {
+			n += int(k + j)
+		}
+	}
+	var buf [8]byte
+	for k := range flows {
+		b := buf[:]
+		n += int(b[k&7])
+	}
+	return n
 }

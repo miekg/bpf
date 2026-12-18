@@ -39,6 +39,7 @@ for each. There is no optimiser. Most of the design is about producing code the 
 | `compiler/strings.go`  | Strings: constants, comparison, searching. The rest of a string is a slice. |
 | `compiler/kernel.go`   | `go2bpf -kernel`: Go declarations of kernel structs, from the kernel's BTF. |
 | `compiler/storage.go`  | Maps keyed by a kernel object: the storage helpers, and BTF from `go/types`. |
+| `compiler/each.go`     | `range` over a map: the body as a function the kernel calls for every entry. |
 | `compiler/iter.go`     | Range loops as the kernel's number iterator. |
 | `compiler/defer.go`    | `defer`: flags and saved arguments per statement, and the exit that runs what is due. |
 | `compiler/calls.go`    | Calls: builtins, the `intrinsics` table (helpers, `math/bits`, `sync/atomic`, …) and calls to other functions of the package.                                      |
@@ -364,6 +365,39 @@ blocks outside it that it jumps to.
 
 A range loop with a constant bound of at most `plainRounds` is left alone, and so are all of them in program
 types that older kernels do not let call kernel functions (`compiler.iterLoops`).
+
+## Range over a map
+
+A program cannot ask a map for its next key. What there is, is `bpf_for_each_map_elem`, a helper that calls
+a function of the program for every entry. `each.go` compiles the body of `for k, v := range m` as that
+function.
+
+A loop body is not a function: it uses the variables around it and leaves in four ways. Go would make a
+closure. Here the body runs on the frame of the function it is in:
+
+- The helper hands the function it calls a pointer of the caller's choosing. That is the caller's frame
+  pointer, and the body keeps it in R9. Every SSA value has the same place in the frame for both, so the body
+  is compiled by the same code as any block, and `fgen.emit` replaces R10 by R9 while `g.cb` is set.
+- Values in registers are stored in the frame before the helper is called and reloaded after, and the body
+  loads them on entry and stores them on the way out (`saveHomes`, `loadHomes`). R9 is not a home in such a
+  function.
+- The body returns 0 for "next entry" and 1 for "stop". Before a stop it stores the reason in the frame. The
+  code after the helper call (`eachLeft`) jumps to the block a `break` or `goto` was aimed at, makes the
+  function's return, or goes to the panic exit. Phi assignments of an edge out of the body are made in the
+  body, into the shared frame, so the target block finds them as from any predecessor.
+- A jump to the loop's head, a `continue`, becomes "return 0" after the head's phi assignments.
+
+`fgen.blockLabel` does the redirection: while the body is compiled, the label of a block outside it is the
+label of the piece of code that returns to the helper with that block's number.
+
+A function is one run of instructions, so the body cannot stay where it is compiled, in the middle of its
+function. It has to be compiled there, between the blocks and the function's exits, because only then is it
+known which exits it uses; `emitter.toEnd` moves it behind the function afterwards.
+
+Two things are given up for this. `planReuse` is off in such a function: it frees stack space in the order
+the code is laid out, which the body is not. And the verifier refuses to store a pointer to the stack through
+a pointer to another frame, which is what a slice of a local array is; `stackSlice` reports that as an error
+at compile time.
 
 ## Panics
 

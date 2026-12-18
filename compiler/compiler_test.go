@@ -32,6 +32,7 @@ import (
 	"github.com/miekg/bpf/bpf"
 	"github.com/miekg/bpf/internal/tests/arith"
 	"github.com/miekg/bpf/internal/tests/deferred"
+	"github.com/miekg/bpf/internal/tests/each"
 	"github.com/miekg/bpf/internal/tests/lang"
 	"github.com/miekg/bpf/internal/tests/loops"
 	"github.com/miekg/bpf/internal/tests/maps"
@@ -601,6 +602,9 @@ func TestUnsupported(t *testing.T) {
 		"map perMM: the kernel cannot keep data with a mm_struct",
 		"map perEvent: a pointer as key must point to a //bpf:kernel struct",
 		"a range loop can make at most 8388608 rounds",
+		"map routes: the kernel cannot go through the entries of this kind of map",
+		"a range over a map inside a range over a map is not supported",
+		"a slice of an array of this function cannot be made or assigned in a range over a map",
 		"strings can only be compared with == and !=",
 		"a string cannot be converted to a slice",
 		"ranging over a string is not supported",
@@ -1625,5 +1629,105 @@ func TestLoops(t *testing.T) {
 	}
 	if panics < 40 || panics > 1000 || len(results) < 900 {
 		t.Errorf("%d panics and %d different results in 2000 runs", panics, len(results))
+	}
+}
+
+// TestEach runs loops over maps in the kernel and as plain Go, on maps with
+// the same entries, and compares what they return and what they leave in
+// the maps.
+func TestEach(t *testing.T) {
+	r, coll := load(t, "../internal/tests/each")
+	prog := coll.Programs["Run"]
+	counts := rt.NewMap[uint32, uint64](coll.Maps["Counts"])
+	stats := rt.NewMap[uint32, each.Stat](coll.Maps["Stats"])
+	pairs := rt.NewMap[each.Pair, uint32](coll.Maps["Pairs"])
+	slots := rt.NewMap[uint32, uint64](coll.Maps["Slots"])
+	v := newVars(t, r, coll)
+
+	rng := rand.New(rand.NewSource(13))
+	panics, results := 0, map[uint32]bool{}
+	for round := range 600 {
+		// Now and then, other entries. Values of Counts are different
+		// from each other: one of the loops looks for one.
+		if round%20 == 0 {
+			for k := range each.Counts {
+				delete(each.Counts, k)
+				counts.Delete(k)
+			}
+			for k := range each.Stats {
+				delete(each.Stats, k)
+				stats.Delete(k)
+			}
+			for k := range each.Pairs {
+				delete(each.Pairs, k)
+				pairs.Delete(k)
+			}
+			for i := range rng.Intn(24) {
+				k, v := uint32(rng.Intn(24)), uint64(3*i+3*rng.Intn(2)*100)
+				if round%40 == 0 {
+					k &= 15 // nothing to panic about
+				}
+				each.Counts[k] = v
+				must(t, counts.Put(k, v))
+			}
+			for range rng.Intn(20) {
+				k, s := uint32(rng.Intn(16)), each.Stat{Hits: uint64(rng.Intn(1000))}
+				each.Stats[k] = &s
+				must(t, stats.Put(k, s))
+				p, v := each.Pair{A: uint16(rng.Intn(300)), B: uint16(rng.Intn(9))}, rng.Uint32()
+				each.Pairs[p] = v
+				must(t, pairs.Put(p, v))
+			}
+			for i := range uint32(8) {
+				v := uint64(rng.Intn(50))
+				each.Slots[i] = v
+				must(t, slots.Put(i, v))
+			}
+		}
+		pkt := make([]byte, 64)
+		rng.Read(pkt)
+		got, _, err := prog.Test(pkt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := func() (ret uint32) {
+			defer func() {
+				if recover() != nil {
+					ret = 0
+				}
+			}()
+			return each.Run(bpf.NewXDP(bytes.Clone(pkt)))
+		}()
+		if got != want {
+			t.Fatalf("round %d, packet %x: kernel returned %#x, Go %#x, with Counts %v", round, pkt[:3], got, want, each.Counts)
+		}
+		if want == 0 {
+			panics++
+		}
+		results[want] = true
+
+		same(t, "deferred calls", get[uint64](v, "Noted"), each.Noted)
+
+		// The maps after it: entries changed and deleted in the loop.
+		n := 0
+		for k, s := range stats.All() {
+			n++
+			if w := each.Stats[k]; w == nil || *w != s {
+				t.Fatalf("round %d: Stats[%d] is %+v in the kernel and %+v in Go", round, k, s, w)
+			}
+		}
+		if n != len(each.Stats) {
+			t.Fatalf("round %d: %d entries in Stats in the kernel, %d in Go", round, n, len(each.Stats))
+		}
+	}
+	if panics < 20 || panics > 400 || len(results) < 300 {
+		t.Errorf("%d panics and %d different results in 600 runs", panics, len(results))
+	}
+}
+
+func must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
 	}
 }

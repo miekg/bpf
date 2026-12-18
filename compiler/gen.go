@@ -7,6 +7,7 @@ import (
 	"go/types"
 	"math"
 	"reflect"
+	"sort"
 	"strings"
 	"unicode"
 
@@ -75,6 +76,32 @@ func (e *emitter) emit(ins asm.Instruction) {
 	e.pos = append(e.pos, e.cur)
 }
 
+// toEnd moves the instructions from a up to b to the end. A function of a
+// BPF program is one run of instructions, so the body of a map loop, which
+// is a function of its own and is compiled in the middle of the function it
+// is part of, cannot stay there.
+func (e *emitter) toEnd(a, b int) {
+	n := len(e.insns)
+	e.insns = append(append(append(asm.Instructions(nil), e.insns[:a]...), e.insns[b:]...), e.insns[a:b]...)
+	e.pos = append(append(append([]token.Pos(nil), e.pos[:a]...), e.pos[b:]...), e.pos[a:b]...)
+	move := func(i int) int {
+		switch {
+		case i >= a && i < b:
+			return i + n - b
+		case i >= b:
+			return i - (b - a)
+		}
+		return i
+	}
+	for i := range e.relos {
+		e.relos[i].Insn = move(e.relos[i].Insn)
+	}
+	for i := range e.funcs {
+		e.funcs[i].Insn = move(e.funcs[i].Insn)
+	}
+	sort.SliceStable(e.funcs, func(i, j int) bool { return e.funcs[i].Insn < e.funcs[j].Insn })
+}
+
 func (e *emitter) finish() asm.Instructions {
 	for i, ins := range e.insns {
 		if canon, ok := e.alias[ins.Reference()]; ok {
@@ -130,7 +157,10 @@ type fgen struct {
 	panics bool
 	failTo string // where a failed bounds check goes instead of panicking
 	loops  []*rangeLoop
-	pos    token.Pos // position of the instruction being compiled
+	each   []*mapLoop // loops over maps, see each.go
+	cb     *mapLoop   // the one whose body is being compiled
+	shadow [3]loc     // where R6-R8 are kept across a call of such a body
+	pos    token.Pos  // position of the instruction being compiled
 	tooBig bool
 
 	// Frame space is reused once a value is dead. freeAfter lists the
@@ -180,6 +210,15 @@ func newFgen(c *compiler, e *emitter, f *ssa.Function, pk string, entry bool) *f
 }
 
 func (g *fgen) emit(ins asm.Instruction) {
+	if g.cb != nil {
+		// The body of a map loop has its frame in R9: see each.go.
+		if ins.Dst == asm.R10 {
+			ins.Dst = asm.R9
+		}
+		if ins.Src == asm.R10 {
+			ins.Src = asm.R9
+		}
+	}
 	g.e.cur = g.pos
 	g.e.emit(ins)
 }
@@ -192,10 +231,20 @@ func (g *fgen) errorf(format string, args ...any) {
 	g.c.errorf(pos, format, args...)
 }
 
-func (g *fgen) blockLabel(b *ssa.BasicBlock) string { return fmt.Sprintf("%s.b%d", g.name, b.Index) }
+func (g *fgen) blockLabel(b *ssa.BasicBlock) string {
+	if out, ok := g.bodyLabel(b); ok {
+		return out
+	}
+	return fmt.Sprintf("%s.b%d", g.name, b.Index)
+}
+
 func (g *fgen) panicLabel() string {
 	if g.failTo != "" {
 		return g.failTo
+	}
+	if g.cb != nil {
+		g.cb.usesBad = true
+		return g.cb.name + ".bad"
 	}
 	g.panics = true
 	return g.name + ".panic"
@@ -1096,6 +1145,9 @@ func (g *fgen) copyTo(dst loc, src ssa.Value) {
 			g.zero(dst)
 			return
 		}
+		if g.stackSlice(src) {
+			return
+		}
 		g.copyMem(asm.R10, dst.off, asm.R10, g.loc(src).off, 8*sliceWords, 8)
 	case kAgg:
 		base, off := g.mem(src)
@@ -1121,11 +1173,24 @@ func (g *fgen) run() {
 	f := g.f
 	g.prepare()
 	g.allocRegs()
-	g.planReuse()
+	if len(g.each) == 0 {
+		// The body of a map loop is compiled after the code that
+		// follows the loop, which is not the order that planReuse
+		// frees stack space in.
+		g.planReuse()
+	}
 
 	g.pos = f.Pos()
 	g.e.funcs = append(g.e.funcs, g.funcInfo())
 	g.e.label(g.name)
+	if len(g.each) > 0 {
+		// R6-R8 are stored for the body of a map loop whether a value
+		// lives in them yet or not, and the verifier wants to know
+		// what is stored.
+		for _, r := range eachRegs {
+			g.emit(asm.Mov.Imm(r, 0))
+		}
+	}
 	// Take the parameters. Each is one machine word, or three for a slice;
 	// a struct or array arrives as a pointer to the caller's copy and is
 	// copied into this frame, which gives it Go's value semantics. Up to
@@ -1210,43 +1275,40 @@ func (g *fgen) run() {
 	}
 	g.stringConsts()
 
-	for i, b := range f.Blocks {
-		if b == f.Recover {
-			// Where Go continues after recover(), which is not
-			// supported; nothing jumps here.
-			continue
+	// The blocks, without the bodies of loops over maps: those become
+	// functions of their own, after this one.
+	var blocks []*ssa.BasicBlock
+	for _, b := range f.Blocks {
+		inBody := false
+		for _, l := range g.each {
+			inBody = inBody || l.body[b]
 		}
-		g.next = nil
-		if i+1 < len(f.Blocks) && f.Blocks[i+1] != f.Recover {
-			g.next = f.Blocks[i+1]
-		}
-		g.pktChecked = map[ssa.Value]int64{}
-		g.e.label(g.blockLabel(b))
-		g.loopLeave(b)
-		g.pktLong(b)
-		for n, ins := range b.Instrs {
-			if p, ok := ins.(*ssa.Phi); ok {
-				if tmp, ok := g.phiTmp[p]; ok {
-					if h, ok := g.homes[p]; ok {
-						g.emit(asm.LoadMem(h, asm.R10, tmp.off, asm.DWord))
-					} else {
-						g.copyMem(asm.R10, g.loc(p).off, asm.R10, tmp.off, int64(tmp.size), 8)
-					}
-				}
-				continue
-			}
-			// Instructions without a position of their own (jumps, phi
-			// moves) belong to the line before them.
-			if p := ins.Pos(); p.IsValid() {
-				g.pos = p
-			}
-			if n == len(b.Instrs)-1 {
-				g.loopEnter(b)
-			}
-			g.instr(ins)
-			g.release(ins)
+		// f.Recover is where Go continues after recover(), which is not
+		// supported; nothing jumps there.
+		if b != f.Recover && !inBody {
+			blocks = append(blocks, b)
 		}
 	}
+	for i, b := range blocks {
+		g.next = nil
+		if i+1 < len(blocks) {
+			g.next = blocks[i+1]
+		}
+		g.block(b)
+	}
+	type span struct{ from, to int }
+	var bodies []span
+	for _, l := range g.each {
+		from := len(g.e.insns)
+		g.eachBody(l)
+		bodies = append(bodies, span{from, len(g.e.insns)})
+		g.eachLeft(l)
+	}
+	defer func() {
+		for i := len(bodies) - 1; i >= 0; i-- {
+			g.e.toEnd(bodies[i].from, bodies[i].to)
+		}
+	}()
 	if len(g.defers) > 0 {
 		g.runDefers() // before the panic exit: a deferred call can panic too
 	}
@@ -1274,6 +1336,60 @@ func (g *fgen) run() {
 	}
 }
 
+// block compiles one basic block. g.next is the block laid out after it.
+func (g *fgen) block(b *ssa.BasicBlock) {
+	g.pktChecked = map[ssa.Value]int64{}
+	g.e.label(fmt.Sprintf("%s.b%d", g.name, b.Index))
+	g.loopLeave(b)
+	g.pktLong(b)
+	g.phiArrive(b)
+	for n, ins := range b.Instrs {
+		if _, ok := ins.(*ssa.Phi); ok {
+			continue
+		}
+		// Instructions without a position of their own (jumps, phi
+		// moves) belong to the line before them.
+		if p := ins.Pos(); p.IsValid() {
+			g.pos = p
+		}
+		if n == len(b.Instrs)-1 {
+			g.loopEnter(b)
+		}
+		g.instr(ins)
+		g.release(ins)
+	}
+}
+
+// phiArrive finishes the phi assignments of b that went through a
+// temporary on the edge into it.
+func (g *fgen) phiArrive(b *ssa.BasicBlock) {
+	for _, ins := range b.Instrs {
+		p, ok := ins.(*ssa.Phi)
+		if !ok {
+			break
+		}
+		if tmp, ok := g.phiTmp[p]; ok {
+			if h, ok := g.homes[p]; ok {
+				g.emit(asm.LoadMem(h, asm.R10, tmp.off, asm.DWord))
+			} else {
+				g.copyMem(asm.R10, g.loc(p).off, asm.R10, tmp.off, int64(tmp.size), 8)
+			}
+		}
+	}
+}
+
+// ret is the end of the function: value puts what it returns in R0.
+func (g *fgen) ret(value func()) {
+	g.loopLeave(nil)
+	value()
+	if len(g.defers) > 0 {
+		g.emit(asm.StoreMem(asm.R10, g.retVal.off, asm.R0, asm.DWord))
+		g.emit(asm.Ja.Label(g.exitLabel()))
+		return
+	}
+	g.emit(asm.Return())
+}
+
 // mayPanic reports whether fn contains anything that can panic at run time:
 // an index or slice operation that needs a bounds check, a division by a
 // variable, an explicit panic, or a call to a function that may panic. Such
@@ -1289,6 +1405,8 @@ func (c *compiler) mayPanic(fn *ssa.Function) bool {
 			switch ins := ins.(type) {
 			case *ssa.Panic, *ssa.Slice:
 				p = true
+			case *ssa.Next:
+				p = p || !ins.IsString // a loop over a map: its body is not looked at here
 			case *ssa.If:
 				// A range loop with more rounds than the kernel allows.
 				if r := rangeLoopAt(b); r != nil {
@@ -1440,6 +1558,7 @@ func (g *fgen) prepare() {
 	g.findPrintfs()
 	g.findDefers()
 	g.findLoops()
+	g.findEach()
 	g.longEnough()
 	for _, b := range g.f.Blocks {
 		// Phis that read other phis of the same block must be assigned in
@@ -1869,22 +1988,27 @@ func (g *fgen) instr(ins ssa.Instruction) {
 		}
 		g.branch(v)
 	case *ssa.Return:
-		g.loopLeave(nil)
-		switch {
-		case g.viaPtr:
-			g.returnViaPtr(v)
-			g.emit(asm.Mov.Imm(asm.R0, 0))
-		case len(v.Results) == 0:
-			g.emit(asm.Mov.Imm(asm.R0, 0))
-		default:
-			g.reg(v.Results[0], asm.R0)
+		value := func() {
+			switch {
+			case g.viaPtr:
+				g.returnViaPtr(v)
+				g.emit(asm.Mov.Imm(asm.R0, 0))
+			case len(v.Results) == 0:
+				g.emit(asm.Mov.Imm(asm.R0, 0))
+			default:
+				g.reg(v.Results[0], asm.R0)
+			}
 		}
-		if len(g.defers) > 0 {
-			g.emit(asm.StoreMem(asm.R10, g.retVal.off, asm.R0, asm.DWord))
-			g.emit(asm.Ja.Label(g.exitLabel()))
+		if l := g.cb; l != nil {
+			// In the body of a map loop: the function around it returns
+			// once the helper has been told to stop.
+			value()
+			g.emit(asm.StoreMem(asm.R10, l.ret.off, asm.R0, asm.DWord))
+			l.usesRet = true
+			g.emit(asm.Ja.Label(l.name + ".ret"))
 			return
 		}
-		g.emit(asm.Return())
+		g.ret(value)
 	case *ssa.Panic:
 		g.emit(asm.Ja.Label(g.panicLabel()))
 	case *ssa.MakeInterface:
@@ -1910,10 +2034,13 @@ func (g *fgen) instr(ins ssa.Instruction) {
 	case *ssa.Range:
 		if isString(v.X.Type()) {
 			g.errorf("ranging over a string is not supported in BPF, as that decodes UTF-8; index its bytes")
-		} else {
-			g.errorf("ranging over a map is not supported in BPF; iterate from userland")
 		}
 	case *ssa.Next:
+		for _, l := range g.each {
+			if l.next == v {
+				g.eachCall(l)
+			}
+		}
 	case *ssa.TypeAssert, *ssa.ChangeInterface:
 		g.errorf("interfaces are not supported in BPF")
 	default:

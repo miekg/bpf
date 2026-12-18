@@ -438,6 +438,8 @@ func insLiteral(ins asm.Instruction) string {
 		f = append(f, "Src: asm.PseudoMapFD")
 	case ins.IsFunctionCall():
 		f = append(f, "Src: asm.PseudoCall")
+	case ins.IsLoadOfFunctionPointer():
+		f = append(f, "Src: asm.PseudoFunc")
 	case ins.Src != 0:
 		f = append(f, "Src: "+reg(ins.Src))
 	}
