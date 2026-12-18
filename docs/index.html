@@ -10,6 +10,7 @@
     />
     <style>
       :root {
+        color-scheme: light dark;
         --paper: #f5f6f2;
         --ink: #17201c;
         --soft: #55625c;
@@ -18,12 +19,38 @@
         --py: #2c6a9c;
         --c: #8b3d73;
         --go: #007266;
+        --string: #7a4a00;
+        --on-fill: #ffffff; /* text on a bar in a language's colour */
+        --c-wash: 6%;
+        --term: #17201c;
+        --term-ink: #e9efe9;
+        --term-soft: #9fb3aa;
         --text:
           "Iowan Old Style", "Palatino Linotype", Palatino, "Book Antiqua",
           Georgia, serif;
         --code:
           ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas,
           "DejaVu Sans Mono", monospace;
+      }
+      /* Dark, when the system is. The language colours are lighter there, so
+         that the stripes stand out and the bars can carry dark text. */
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --paper: #111614;
+          --ink: #e4eae6;
+          --soft: #9aa8a1;
+          --rule: #2d3733;
+          --sheet: #181e1c;
+          --py: #6fabdc;
+          --c: #d48cbd;
+          --go: #4cc2b2;
+          --string: #e2b46c;
+          --on-fill: #0e1311;
+          --c-wash: 10%;
+          --term: #0a0d0c;
+          --term-ink: #dfe6e1;
+          --term-soft: #8fa39a;
+        }
       }
       * {
         box-sizing: border-box;
@@ -132,7 +159,7 @@
       }
       .l.c {
         border-color: var(--c);
-        background: color-mix(in srgb, var(--c) 6%, transparent);
+        background: color-mix(in srgb, var(--c) var(--c-wash), transparent);
       }
       .l.go {
         border-color: var(--go);
@@ -143,7 +170,7 @@
       }
       .l b {
         font-weight: 400;
-        color: #7a4a00;
+        color: var(--string);
       }
       .file {
         display: block;
@@ -158,7 +185,7 @@
       .tally {
         display: flex;
         font: 0.85rem/1 var(--text);
-        color: #fff;
+        color: var(--on-fill);
       }
       .tally span {
         padding: 0.45rem 0.6rem;
@@ -211,15 +238,16 @@
       }
       .run {
         font: 0.9rem/1.7 var(--code);
-        background: var(--ink);
-        color: #e9efe9;
+        background: var(--term);
+        color: var(--term-ink);
+        border: 1px solid var(--rule);
         padding: 1.1rem 1.3rem;
         overflow-x: auto;
         max-width: 44rem;
         margin: 1.5rem 0;
       }
       .run span {
-        color: #9fb3aa;
+        color: var(--term-soft);
       }
       footer {
         margin-top: 5rem;
