@@ -16,6 +16,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -2490,5 +2491,73 @@ func TestELF(t *testing.T) {
 	}
 	if ran < 20 && !strings.Contains(flag.Lookup("test.run").Value.String(), "/") {
 		t.Errorf("only %d programs were run both ways", ran)
+	}
+}
+
+// TestStdlibDocumented checks that the manual and the website name every
+// function of the standard library that the compiler has, so that their
+// lists cannot fall behind. A function that comes in several widths
+// (bits.OnesCount32, atomic.AddUint64) may be listed without the width.
+func TestStdlibDocumented(t *testing.T) {
+	manual, err := os.ReadFile("../docs/manual.md")
+	must(t, err)
+	from := bytes.Index(manual, []byte("### The standard library"))
+	to := bytes.Index(manual, []byte("### Directives"))
+	if from < 0 || to < from {
+		t.Fatal("the manual has no section on the standard library")
+	}
+	site, err := os.ReadFile("../docs/index.html")
+	must(t, err)
+	from2 := bytes.Index(site, []byte(`<h2 id="std">`))
+	if from2 < 0 {
+		t.Fatal("the website has no section on the standard library")
+	}
+	lists := map[string]string{"manual": string(manual[from:to]), "website": string(site[from2:])}
+
+	width := strings.NewReplacer("Uintptr", "", "Uint", "", "Int", "")
+	n := 0
+	for key := range intrinsics {
+		if strings.Contains(key, BPFPkg) {
+			continue
+		}
+		n++
+		var want [][]string // of each list, one of the names must be there
+		switch {
+		case strings.HasPrefix(key, "(*"): // (*sync/atomic.Uint64).Add
+			typ, method, _ := strings.Cut(strings.TrimPrefix(key, "(*"), ").")
+			want = [][]string{{path.Base(typ)}, {method}}
+		case strings.HasPrefix(key, "("): // (encoding/binary.bigEndian).Uint16
+			typ, method, _ := strings.Cut(strings.TrimPrefix(key, "("), ").")
+			pkg, name, _ := strings.Cut(path.Base(typ), ".")
+			want = [][]string{{pkg + "." + strings.ToUpper(name[:1]) + name[1:] + "." + method}}
+		default: // strings.HasPrefix, math/rand/v2.Uint32, sync/atomic.AddUint64
+			pkg, fn, _ := strings.Cut(path.Base(key), ".")
+			if len(pkg) > 1 && pkg[0] == 'v' && pkg[1] >= '0' && pkg[1] <= '9' { // rand/v2
+				pkg = path.Base(path.Dir(key))
+			}
+			short := strings.TrimRight(fn, "0123456789")
+			if pkg == "atomic" {
+				short = width.Replace(short)
+			}
+			want = [][]string{{pkg + "." + fn, pkg + "." + short}}
+		}
+		for where, list := range lists {
+			quote := "`"
+			if where == "website" {
+				quote = "" // <code>…</code> there
+			}
+			for _, names := range want {
+				found := false
+				for _, name := range names {
+					found = found || strings.Contains(list, quote+name+quote) && (quote != "" || strings.Contains(list, ">"+name+"<"))
+				}
+				if !found {
+					t.Errorf("the compiler has %s, but the %s's list of the standard library does not mention %s", key, where, names[0])
+				}
+			}
+		}
+	}
+	if n < 100 {
+		t.Errorf("only %d functions of the standard library found in the compiler", n)
 	}
 }

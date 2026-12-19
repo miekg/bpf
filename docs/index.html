@@ -236,6 +236,12 @@
       td {
         width: 39%;
       }
+      .std td {
+        width: auto;
+      }
+      .std code {
+        white-space: nowrap;
+      }
       .run {
         font: 0.9rem/1.7 var(--code);
         background: var(--term);
@@ -483,6 +489,64 @@
         BCC is not the only way to write eBPF in C. With libbpf and CO-RE the C
         is compiled ahead of time as well, and the tool is one binary. It is
         still C for the kernel side and another language, or more C, around it.
+      </p>
+
+      <h2 id="std">What works from the standard library</h2>
+      <p>
+        The kernel side can import any package for its constants and types:
+        <code>math.MaxUint32</code>, <code>syscall.AF_INET</code> and
+        <code>time.Second</code> are numbers by the time the compiler sees
+        them. Of the functions, these exist, because the compiler turns each
+        into instructions itself. Calling anything else is a compile error.
+      </p>
+      <table class="std">
+        <tbody>
+          <tr>
+            <th scope="row">builtins</th>
+            <td><code>len</code>, <code>cap</code>, <code>copy</code>, <code>min</code>, <code>max</code>, <code>delete</code>, <code>print</code>, <code>println</code></td>
+          </tr>
+          <tr>
+            <th scope="row"><code>unsafe</code></th>
+            <td><code>unsafe.Pointer</code>, <code>unsafe.Sizeof</code>, <code>unsafe.Offsetof</code></td>
+          </tr>
+          <tr>
+            <th scope="row"><code>encoding/binary</code></th>
+            <td><code>binary.BigEndian.Uint16</code>, <code>binary.BigEndian.Uint32</code>, <code>binary.BigEndian.Uint64</code>, <code>binary.BigEndian.PutUint16</code>, <code>binary.BigEndian.PutUint32</code>, <code>binary.BigEndian.PutUint64</code>; <code>binary.LittleEndian.Uint16</code>, <code>binary.LittleEndian.Uint32</code>, <code>binary.LittleEndian.Uint64</code>, <code>binary.LittleEndian.PutUint16</code>, <code>binary.LittleEndian.PutUint32</code>, <code>binary.LittleEndian.PutUint64</code></td>
+          </tr>
+          <tr>
+            <th scope="row"><code>math/bits</code></th>
+            <td><code>bits.ReverseBytes</code> for 16, 32 and 64 bits; <code>bits.OnesCount</code>, <code>bits.Len</code>, <code>bits.LeadingZeros</code>, <code>bits.TrailingZeros</code>, <code>bits.RotateLeft</code>, each also for 8, 16, 32 and 64 bits; <code>bits.Add</code>, <code>bits.Sub</code>, also for 32 and 64 bits</td>
+          </tr>
+          <tr>
+            <th scope="row"><code>math/rand</code>, <code>math/rand/v2</code></th>
+            <td><code>rand.Uint32</code></td>
+          </tr>
+          <tr>
+            <th scope="row"><code>strings</code></th>
+            <td><code>strings.HasPrefix</code>, <code>strings.HasSuffix</code>, <code>strings.Index</code>, <code>strings.IndexByte</code>, <code>strings.LastIndexByte</code>, <code>strings.Contains</code>, <code>strings.Compare</code>, <code>strings.EqualFold</code>, <code>strings.Cut</code>, <code>strings.TrimPrefix</code>, <code>strings.TrimSuffix</code>, <code>strings.TrimSpace</code></td>
+          </tr>
+          <tr>
+            <th scope="row"><code>bytes</code></th>
+            <td><code>bytes.Equal</code>, <code>bytes.HasPrefix</code>, <code>bytes.HasSuffix</code>, <code>bytes.Index</code>, <code>bytes.IndexByte</code>, <code>bytes.LastIndexByte</code>, <code>bytes.Contains</code>, <code>bytes.Compare</code>, <code>bytes.EqualFold</code>, <code>bytes.Cut</code>, <code>bytes.TrimPrefix</code>, <code>bytes.TrimSuffix</code>, <code>bytes.TrimSpace</code></td>
+          </tr>
+          <tr>
+            <th scope="row"><code>sync/atomic</code></th>
+            <td><code>atomic.Add</code>, <code>atomic.And</code>, <code>atomic.Or</code>, <code>atomic.Load</code>, <code>atomic.Store</code>, <code>atomic.Swap</code>, <code>atomic.CompareAndSwap</code>, each for <code>Int32</code>, <code>Int64</code>, <code>Uint32</code>, <code>Uint64</code> and <code>Uintptr</code>; and the types <code>atomic.Int32</code>, <code>atomic.Int64</code>, <code>atomic.Uint32</code>, <code>atomic.Uint64</code>, <code>atomic.Uintptr</code> with the methods <code>Add</code>, <code>And</code>, <code>Or</code>, <code>Load</code>, <code>Store</code>, <code>Swap</code>, <code>CompareAndSwap</code></td>
+          </tr>
+        </tbody>
+      </table>
+      <p>
+        Not there: <code>fmt</code> (there is <code>bpf.Printf</code>),
+        anything that makes a new string such as <code>strings.Split</code>,
+        <code>strings.Builder</code> and <code>strconv</code>,
+        <code>sort</code>, <code>errors</code>, <code>time.Now</code> (there is
+        <code>bpf.KtimeGetNs</code>), <code>sync.Mutex</code>, and floating
+        point. The
+        <a
+          href="https://github.com/miekg/bpf/blob/main/docs/manual.md#the-standard-library"
+          >manual</a
+        >
+        says what to write instead.
       </p>
 
       <h2>Try it</h2>
