@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"flag"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -2350,4 +2351,112 @@ func TestSkMsg(t *testing.T) {
 	same(t, "messages dropped", get[uint64](v, "Dropped"), uint64(1))
 	same(t, "messages moved", get[uint64](v, "Moved"), uint64(1))
 	same(t, "bytes seen", get[uint64](v, "Bytes"), uint64(len("plain")+len("x marks it")+len("redirected")+len("last")))
+}
+
+// TestELF writes every test package and example as an object file, loads
+// that with cilium/ebpf's reader of such files, and runs the XDP programs
+// called Run on the same packets both ways: from the object file, and
+// directly.
+func TestELF(t *testing.T) {
+	kernel, _ := btf.LoadKernelSpec()
+	dirs, err := filepath.Glob("../internal/tests/*")
+	must(t, err)
+	examples, err := filepath.Glob("../examples/*")
+	must(t, err)
+	ran := 0
+	for _, dir := range append(dirs, examples...) {
+		name := filepath.Base(dir)
+		switch name {
+		case "bad", "reject": // do not compile, or are meant not to load
+			continue
+		}
+		t.Run(name, func(t *testing.T) {
+			var r *Result
+			var direct *ebpf.Collection
+			if name == "fentry" || name == "lsm" {
+				// Kinds of program that not every machine lets a test
+				// load: the object file is still made and read.
+				var err error
+				r, err = Compile(dir)
+				must(t, err)
+				direct = &ebpf.Collection{}
+			} else {
+				r, direct = load(t, dir)
+			}
+			// With the kernel's type information to go by, and with
+			// only the Go declarations.
+			for _, spec := range []*btf.Spec{kernel, nil} {
+				obj, err := r.ELF(spec)
+				must(t, err)
+				cs, err := ebpf.LoadCollectionSpecFromReader(bytes.NewReader(obj))
+				if err != nil {
+					t.Fatalf("reading the object file: %v", err)
+				}
+				if len(cs.Programs) != len(r.Progs) {
+					t.Fatalf("%d programs in the object file, %d in the package", len(cs.Programs), len(r.Progs))
+				}
+				for _, m := range r.Maps {
+					got := cs.Maps[m.Name]
+					if got == nil {
+						t.Fatalf("map %s is not in the object file", m.Name)
+					}
+					size := m.ValueSize
+					if m.Type == ebpf.RingBuf {
+						size = 0
+					}
+					if got.Type != m.Type || got.KeySize != m.KeySize || got.ValueSize != size || got.MaxEntries != m.MaxEntries || got.Flags != m.Flags {
+						t.Errorf("map %s: %v key %d value %d max %d flags %d in the object file, want %v %d %d %d %d",
+							m.Name, got.Type, got.KeySize, got.ValueSize, got.MaxEntries, got.Flags, m.Type, m.KeySize, size, m.MaxEntries, m.Flags)
+					}
+				}
+				coll, err := ebpf.NewCollection(cs)
+				if err != nil {
+					if errors.Is(err, syscall.EPERM) && (name == "fentry" || name == "lsm") {
+						t.Skip("the object file is fine, but this kind of program cannot be loaded here:", err)
+					}
+					t.Fatalf("loading the object file: %+v", err)
+				}
+				defer coll.Close()
+				if name == "progs" {
+					// Fields of a kernel struct, placed by the loader
+					// from what the object file says about them: this
+					// process is among the tasks, under its own name.
+					rd, err := rt.OpenIter(coll.Programs["Tasks"])
+					must(t, err)
+					me := false
+					for task := range rt.Records[progs.Task](rd, &err) {
+						if int(task.Tgid) == os.Getpid() && int(task.Pid) == os.Getpid() {
+							me = strings.HasPrefix(filepath.Base(os.Args[0]), string(bytes.TrimRight(task.Comm[:], "\x00")))
+						}
+					}
+					rd.Close()
+					if err != nil || !me {
+						t.Errorf("this process was not found among the tasks (error: %v)", err)
+					}
+				}
+				a, b := direct.Programs["Run"], coll.Programs["Run"]
+				if a == nil || a.Type() != ebpf.XDP {
+					continue
+				}
+				rng := rand.New(rand.NewSource(31))
+				for i := range 500 {
+					pkt := make([]byte, 14+rng.Intn(120))
+					rng.Read(pkt)
+					want, _, err := a.Test(pkt)
+					must(t, err)
+					got, _, err := b.Test(pkt)
+					must(t, err)
+					if got != want {
+						t.Fatalf("packet %d: %d from the object file, %d directly", i, got, want)
+					}
+				}
+				ran++
+				direct.Close()
+				_, direct = load(t, dir) // a clean slate for the second round
+			}
+		})
+	}
+	if ran < 20 && !strings.Contains(flag.Lookup("test.run").Value.String(), "/") {
+		t.Errorf("only %d programs were run both ways", ran)
+	}
 }

@@ -1,6 +1,8 @@
 package compiler
 
 import (
+	"slices"
+
 	"golang.org/x/tools/go/ssa"
 )
 
@@ -31,7 +33,7 @@ func callArgs(com *ssa.CallCommon) []ssa.Value {
 	if !ok {
 		return com.Args
 	}
-	return append(com.Args[:len(com.Args):len(com.Args)], mc.Bindings...)
+	return append(slices.Clip(com.Args), mc.Bindings...)
 }
 
 // closure compiles the function literal itself, which is nothing: it only

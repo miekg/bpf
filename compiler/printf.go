@@ -252,7 +252,8 @@ func (g *fgen) println(args []ssa.Value, newline bool) {
 			g.errorf("println: %s", why(a.Type()))
 			return
 		}
-		format.WriteString("%" + kv)
+		format.WriteString("%")
+		format.WriteString(kv)
 		vals = append(vals, a)
 	}
 	if newline {

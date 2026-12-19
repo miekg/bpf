@@ -150,6 +150,12 @@ type Result struct {
 	DataInit []byte
 
 	pkg *packages.Package
+
+	// What the object file needs to describe to a loader: the Go
+	// declarations of the kernel structs, by their kernel name, and of the
+	// kernel functions.
+	kernel map[string]*types.Struct
+	kfuncs map[string]*types.Signature
 }
 
 // CollectionSpec returns the compiled package in the form cilium/ebpf loads.
@@ -527,6 +533,15 @@ func Compile(dir string) (*Result, error) {
 
 	sort.Slice(res.Maps, func(i, j int) bool { return res.Maps[i].Pos < res.Maps[j].Pos })
 	res.Globals, res.DataInit = c.globalsL, c.data
+	res.kernel, res.kfuncs = map[string]*types.Struct{}, map[string]*types.Signature{}
+	for obj, name := range c.kernel {
+		if st, ok := obj.Type().Underlying().(*types.Struct); ok {
+			res.kernel[name] = st
+		}
+	}
+	for fn, name := range c.kfuncs {
+		res.kfuncs[name] = fn.Signature
+	}
 	for _, m := range res.Maps {
 		if m.Name == DataMap && len(c.data) > 0 {
 			c.errorf(m.Pos, "the name %s is reserved for the package-level variables", DataMap)

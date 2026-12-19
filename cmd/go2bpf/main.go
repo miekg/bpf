@@ -3,7 +3,7 @@
 //
 // Usage:
 //
-//	go2bpf [-o file] [-dump] [dir]
+//	go2bpf [-o file] [-elf file] [-dump] [dir]
 //	go2bpf -kernel [-o file] [-pkg name] [-btf file] struct[:field,field...] ...
 //
 // The first form is meant to be run from a go:generate line in a file that
@@ -33,9 +33,10 @@ func main() {
 	dump := flag.Bool("dump", false, "print the eBPF assembly instead of writing the file")
 	kernel := flag.Bool("kernel", false, "write Go declarations of the kernel structs named as arguments")
 	pkg := flag.String("pkg", "main", "with -kernel: the package the declarations are for")
-	btfFile := flag.String("btf", "", "with -kernel: read type information from this file instead of the running kernel")
+	btfFile := flag.String("btf", "", "with -kernel and -elf: read type information from this file instead of the running kernel")
+	elfOut := flag.String("elf", "", "write an ELF object file, as clang makes from C, for libbpf, bpftool and other loaders, instead of the Go file")
 	flag.Usage = func() {
-		fmt.Fprintln(os.Stderr, "usage: go2bpf [-o file] [-dump] [dir]")
+		fmt.Fprintln(os.Stderr, "usage: go2bpf [-o file] [-elf file] [-dump] [dir]")
 		fmt.Fprintln(os.Stderr, "       go2bpf -kernel [-o file] [-pkg name] [-btf file] struct[:field,field...] ...")
 		flag.PrintDefaults()
 	}
@@ -73,6 +74,30 @@ func main() {
 		for _, p := range res.Progs {
 			fmt.Printf("\nprogram %s (%s %s), %d instructions:\n%v", p.Name, p.Kind, p.Attach, len(p.Insns), p.Insns)
 		}
+		return
+	}
+	if *elfOut != "" {
+		// The kernel's type information only helps here; without it the
+		// Go declarations of kernel structs are taken at their word.
+		var spec *btf.Spec
+		if *btfFile != "" {
+			if spec, err = btf.LoadSpec(*btfFile); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+		} else {
+			spec, _ = btf.LoadKernelSpec()
+		}
+		obj, err := res.ELF(spec)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		if err := os.WriteFile(*elfOut, obj, 0o644); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Fprintf(os.Stderr, "go2bpf: wrote %s (%d programs, %d maps)\n", *elfOut, len(res.Progs), len(res.Maps))
 		return
 	}
 	src, err := res.Generate()

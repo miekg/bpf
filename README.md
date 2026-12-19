@@ -4,7 +4,7 @@
 
 See [the website](https://miekg.github.io/bpf/) also.
 
-Write the kernel side of an eBPF program in ordinary Go. `go2bpf` compiles it straight to eBPF instructions.
+Write the kernel side of an eBPF program in Go. `go2bpf` compiles it straight to eBPF instructions.
 There is no C, no LLVM, nor clang. You need "go generate" and "go build".
 
 You write a subset of Go, together with bpf annotations (ala build tags) and generate the eBPF program and
@@ -51,7 +51,7 @@ Examples in `examples/`, for instance, `examples/execsnoop`:
 The kernel side is:
 
 ```go
-/go:build bpf
+//go:build bpf
 
 package main
 
@@ -115,7 +115,7 @@ go2bpf: wrote zbpf.go (1 programs, 2 maps)
 Here `go2bpf` generates Go code that uses cilium, the pipeline is: `go/types` → `go/ssa` → `cilium/ebpf/asm`.
 Then `go build` builds everything and creates a single executable that you can run and does it all.
 
-Why not:
+Why not?
 
 - Plain [Go](https://go.dev)? Too big, has runtime, and doesn't (as of now) has eBPF as a target.
 - [TinyGo](https://tinygo.org])? This [exists](https://pkg.go.dev/github.com/kyleseneker/tinybpf), as TinyGo (just
