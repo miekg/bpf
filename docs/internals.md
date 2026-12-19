@@ -43,6 +43,8 @@ for each. There is no optimiser. Most of the design is about producing code the 
 | `compiler/global.go`   | `//bpf:global` functions, which the kernel verifies on their own. |
 | `compiler/maptypes.go` | Queues and stacks, bloom filters, maps of maps, redirect maps. |
 | `compiler/tailcall.go` | Arrays of programs and the tail calls into them. |
+| `compiler/elf.go`      | Writing the package as an ELF object file for other loaders. |
+| `compiler/elfcore.go`  | What that file says about kernel structs and kernel functions. |
 | `compiler/progs.go`    | Helpers of one kind of program: socket filters, sockops, iterators, sleepable programs. |
 | `compiler/each.go`     | `range` over a map: the body as a function the kernel calls for every entry. |
 | `compiler/iter.go`     | Range loops as the kernel's number iterator. |
@@ -575,6 +577,37 @@ code reaches a variable with one `LoadMapValue` instruction; userland maps the s
 through `rt.Var`.
 
 Format strings of `bpf.Printf` are stored in the data map as well.
+
+## Object Files
+
+`Result.ELF` (`elf.go`, `elfcore.go`) is the second way out of the compiler, next to `Generate`. Nothing in
+code generation knows about it: it takes the same `Program`s, with their symbolic references, `Relos`,
+`Funcs` and `Lines`, and spells out for a foreign loader what package `rt` otherwise does at load time.
+
+- **Code.** A program is marshalled whole, which resolves its jumps, and then cut at its `Funcs`. The
+  program's own function goes in the section named for its kind; the functions it calls go in `.text`. A
+  call becomes a relocation: against the `.text` section symbol with the callee's position in the
+  instruction for an ordinary function (this is how clang does it, and the only form cilium/ebpf takes),
+  against the function's own symbol for a `//bpf:global` one. The address of a map-loop body is a
+  relocation against `.text` too. libbpf insists on this split: it does not accept a call inside a program
+  section without one.
+- **Maps** are variables in `.maps` whose BTF type is a struct of pointers, libbpf's `__uint` and `__type`
+  convention (`mapDef`). The initial contents of a program array are relocations in `.rel.maps`.
+- **Variables.** A `LoadMapValue` on the data map becomes a relocation against `.data` with the offset in
+  the instruction.
+- **Kernel fields.** Each `rt.Relo` becomes a CO-RE record in `.BTF.ext`. The loader wants a local
+  description of the struct to match against the kernel's, so `core` collects the fields the programs use
+  and lays them out in an order and at offsets of its own; the instruction is patched to hold that made-up
+  offset, which the loader checks before it replaces it. What kind of type each field is comes from the
+  kernel's BTF when there is one at hand (`reduce`), else from the Go declaration (`fromGo`).
+- **Kernel functions** are undefined symbols with an extern `FUNC` in the `.ksyms` section of the BTF.
+- **Type information.** cilium/ebpf's `btf.Builder` writes the types. Its string table only has the names of
+  types, and `.BTF.ext` needs more strings (section names, file names, source lines, field paths), so those
+  are appended behind it afterwards and the header is patched.
+
+`TestELF` loads every test package and example from its object file with cilium/ebpf's ELF reader and runs
+the XDP programs both ways. libbpf is not a Go dependency, so that half is checked by hand with
+`bpftool prog loadall`.
 
 ## Kernel Structs
 
