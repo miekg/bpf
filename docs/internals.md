@@ -43,6 +43,7 @@ for each. There is no optimiser. Most of the design is about producing code the 
 | `compiler/global.go`   | `//bpf:global` functions, which the kernel verifies on their own. |
 | `compiler/maptypes.go` | Queues and stacks, bloom filters, maps of maps, redirect maps. |
 | `compiler/tailcall.go` | Arrays of programs and the tail calls into them. |
+| `compiler/peephole.go` | Removing loads from the frame of values a register still holds. |
 | `compiler/elf.go`      | Writing the package as an ELF object file for other loaders. |
 | `compiler/elfcore.go`  | What that file says about kernel structs and kernel functions. |
 | `compiler/progs.go`    | Helpers of one kind of program: socket filters, sockops, iterators, sleepable programs. |
@@ -246,6 +247,27 @@ so a second access to lower offsets needs no new check. Resizing the packet clea
 
 The cost of laziness: when an address _is_ needed as a value (passed to a function, say), `use` computes it on
 the spot.
+
+## Loads that were not needed
+
+Code is generated one SSA instruction at a time, and each fetches what it needs from the frame: the packet
+pointer for every access to the packet, the end of the packet for every bounds check, a value that was stored
+the instruction before. Often a register still has it.
+
+When the code of a function is complete, `emitter.forward` (`peephole.go`) goes over it once and follows, for
+every 8-byte slot of the frame, which registers hold its value and whether the value is a known number. A
+load of a slot into a register that already holds it is removed; a load of a slot that another register
+holds becomes a move, and a load of a known number becomes that number. It only ever looks at loads from the
+frame, so nothing else about the code changes.
+
+What is known is dropped wherever it could be wrong: for a register when it is written, for a slot when it
+is written through the frame pointer, and for everything at a call or a store through any other pointer,
+either of which can reach into the frame. At a label that is only jumped to from further up, what is known is
+what all of those jumps and the instruction before agree on; at a label that is jumped back to, at the start
+of a function and in the body of a map loop, nothing is.
+
+On the test programs this takes out a quarter of the loads from the frame and a little over one in a hundred
+instructions, and the verifier has slightly less to do. `GO2BPF_NOFORWARD=1` turns the pass off, to compare.
 
 ## Slices
 

@@ -1889,15 +1889,17 @@ func TestQueuePushCopy(t *testing.T) {
 			if ins.OpCode != asm.Call.Op(asm.ImmSource) || ins.Constant != int64(asm.FnMapPushElem) {
 				continue
 			}
-			if i < 6 {
+			if i < 5 {
 				t.Fatal("missing copy before stack push")
 			}
-			load, store, mov, add := p.Insns[i-6], p.Insns[i-5], p.Insns[i-4], p.Insns[i-3]
-			if load.OpCode != asm.LoadMemOp(asm.DWord) || load.Src != asm.R10 ||
-				store.OpCode != asm.StoreMemOp(asm.DWord) || store.Dst != asm.R10 || store.Src != load.Dst ||
+			// The value is stored to a slot of its own, and R2 points at
+			// that slot. Where the value comes from, the frame or a
+			// register that still has it, is up to the compiler.
+			store, mov, add := p.Insns[i-5], p.Insns[i-4], p.Insns[i-3]
+			if store.OpCode != asm.StoreMemOp(asm.DWord) || store.Dst != asm.R10 ||
 				mov.OpCode != asm.Mov.Op(asm.RegSource) || mov.Dst != asm.R2 || mov.Src != asm.R10 ||
 				add.OpCode != asm.Add.Op(asm.ImmSource) || add.Dst != asm.R2 ||
-				int64(store.Offset) != add.Constant || store.Offset == load.Offset {
+				int64(store.Offset) != add.Constant {
 				t.Fatalf("stack push does not use a separate copy:\n%v", p.Insns)
 			}
 			return
