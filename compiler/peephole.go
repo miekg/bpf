@@ -253,7 +253,12 @@ func (e *emitter) forward(start int) {
 		return
 	}
 
-	// Take the instructions out, and renumber what points at instructions.
+	e.remove(start, drop)
+}
+
+// remove takes instructions out of the code from start on, and renumbers
+// what points at instructions.
+func (e *emitter) remove(start int, drop map[int]bool) {
 	moved := make([]int, len(e.insns)+1)
 	n := start
 	for i := start; i < len(e.insns); i++ {

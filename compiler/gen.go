@@ -1188,7 +1188,10 @@ func (g *fgen) assign(dst, src ssa.Value) {
 func (g *fgen) run() {
 	f := g.f
 	start := len(g.e.insns)
-	defer func() { g.e.forward(start) }() // once the code is all there
+	defer func() { // once the code is all there
+		g.e.forward(start)
+		g.e.copies(start)
+	}()
 	g.prepare()
 	g.allocRegs()
 	if len(g.each) == 0 {

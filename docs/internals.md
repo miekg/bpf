@@ -44,6 +44,7 @@ for each. There is no optimiser. Most of the design is about producing code the 
 | `compiler/maptypes.go` | Queues and stacks, bloom filters, maps of maps, redirect maps. |
 | `compiler/tailcall.go` | Arrays of programs and the tail calls into them. |
 | `compiler/peephole.go` | Removing loads from the frame of values a register still holds. |
+| `compiler/copies.go`   | Removing moves between registers. |
 | `compiler/elf.go`      | Writing the package as an ELF object file for other loaders. |
 | `compiler/elfcore.go`  | What that file says about kernel structs and kernel functions. |
 | `compiler/progs.go`    | Helpers of one kind of program: socket filters, sockops, iterators, sleepable programs. |
@@ -266,8 +267,28 @@ either of which can reach into the frame. At a label that is only jumped to from
 what all of those jumps and the instruction before agree on; at a label that is jumped back to, at the start
 of a function and in the body of a map loop, nothing is.
 
-On the test programs this takes out a quarter of the loads from the frame and a little over one in a hundred
-instructions, and the verifier has slightly less to do. `GO2BPF_NOFORWARD=1` turns the pass off, to compare.
+## Moves that were not needed
+
+The code generator computes a value in whichever register is free and then moves it to where it is to live,
+or moves a value to a scratch register only to use it there once. `emitter.copies` (`copies.go`) runs after
+`forward`, which itself turns loads into moves, and takes such moves out in two ways:
+
+- **Forward.** After `rA = rB`, while neither register changes, `rA` can be read as `rB`. If every reader of
+  `rA` up to the point where it is dead can be rewritten so, the move goes.
+- **Backward.** If `rH = rT` is the last use of `rT`, and `rT` was computed just before in a straight line of
+  code that does not touch `rH`, that code computes in `rH` to begin with.
+
+Both only rename registers within code that has no label and no jump in it, so the verifier sees the same
+values with the same relations between them. No register becomes a copy of another that was not one before,
+which matters: `third` and the search for a byte go out of their way to make a value the verifier does *not*
+link to its source. Whether a register is dead comes from a liveness analysis over the instructions of the
+function (`liveOut`), redone after every move that is taken out. `operandsOf` is the one place that says
+which registers an instruction reads and writes; a call reads R1 to R5 and writes R0 to R5 as far as these
+passes are concerned.
+
+Together the two passes take 7% of the instructions out of the test programs (a quarter of the loads from
+the frame, a fifth of the moves), and the verifier has 2 to 8% less to do. Run time is not measurably
+different. `GO2BPF_NOFORWARD=1` turns both off, to compare.
 
 ## Slices
 
