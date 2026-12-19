@@ -280,6 +280,8 @@ func init() {
 			"Store":          atomicStore(size),
 			"Swap":           atomicSwap(size),
 			"CompareAndSwap": atomicCAS(size),
+			"And":            atomicBits(asm.AndAtomic, asm.FetchAnd, size),
+			"Or":             atomicBits(asm.OrAtomic, asm.FetchOr, size),
 		}
 		for op, in := range ops {
 			intrinsics["sync/atomic."+op+name] = in        // atomic.AddUint64(&x, n)
@@ -323,6 +325,26 @@ func atomicAdd(size int64) intrinsic {
 		base, off := g.ea(g.addrOf(args[0]), size)
 		g.emit(atomicIns(asm.FetchAdd, base, asm.R1, asmSize(size), off)) // R1 = old value
 		g.emit(asm.Add.Reg(asm.R1, asm.R2))
+		g.norm(asm.R1, v.Type())
+		g.set(v, asm.R1)
+	}
+}
+
+// atomicBits compiles atomic.AndUint32(&x, mask) and atomic.OrUint32(&x,
+// mask) to the atomic and/or instructions (Linux 5.12). Unlike Add they
+// give the value that was there before, which the fetching form of the
+// instruction leaves in the source register.
+func atomicBits(op, fetch asm.AtomicOp, size int64) intrinsic {
+	return func(g *fgen, v *ssa.Call, args []ssa.Value) {
+		if !used(v) {
+			val := g.use(args[1], asm.R1)
+			base, off := g.ea(g.addrOf(args[0]), size)
+			g.emit(atomicIns(op, base, val, asmSize(size), off))
+			return
+		}
+		g.reg(args[1], asm.R1)
+		base, off := g.ea(g.addrOf(args[0]), size)
+		g.emit(atomicIns(fetch, base, asm.R1, asmSize(size), off)) // R1 = old value
 		g.norm(asm.R1, v.Type())
 		g.set(v, asm.R1)
 	}

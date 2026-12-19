@@ -57,6 +57,11 @@ var (
 	Stored, Swapped, Cas uint32
 	CasHits              uint64
 	Typed                atomic.Int32 // an atomic type instead of functions
+
+	Mask     uint32 = 0xffff // bits are cleared and set atomically
+	Flags    uint64
+	Fresh    uint32
+	SeenBits atomic.Uint64
 )
 
 //bpf:xdp
@@ -77,6 +82,19 @@ func Run(ctx *bpf.XDP) int {
 	}
 	if Typed.Add(int32(first)-100) < -500 {
 		Typed.Store(Typed.Load() / 2)
+	}
+	// And and Or give the value from before.
+	bit := uint32(1) << (first & 31)
+	if atomic.AndUint32(&Mask, ^bit)&bit != 0 {
+		Fresh++
+	}
+	atomic.OrUint32(&Mask, uint32(proto)<<20)
+	if was := atomic.OrUint64(&Flags, uint64(bit)<<32|uint64(proto)); was&uint64(proto) == 0 {
+		Fresh += 100
+	}
+	atomic.AndUint64(&Flags, ^uint64(first&1))
+	if SeenBits.Or(uint64(port)<<40)>>40 == uint64(port) {
+		SeenBits.And(^(uint64(first) << 40))
 	}
 	Sum += uint32(first) * 3
 	if first > Limit {

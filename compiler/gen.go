@@ -741,6 +741,15 @@ func (g *fgen) ea(a addr, size int64) (asm.Register, int16) {
 		cut := g.sk(a.base) != sPkt
 		g.emit(asm.LoadMem(asm.R0, asm.R10, l.off, asm.DWord))
 		if len(a.idx) > 0 {
+			if ix := a.idx[0]; cut && ix.n < 0 && ix.scale == 1 {
+				// An index nothing is known about, the result of a
+				// search for example: held against the length before
+				// it moves the pointer, the verifier knows how far
+				// that is. Past 64k it gives up on a packet pointer.
+				i := g.use(ix.v, asm.R4)
+				g.third(asm.R5, l)
+				g.emit(asm.JGE.Reg(i, asm.R5, g.panicLabel()))
+			}
 			g.addIndexes(a, asm.R0, a.off+size)
 			if cut {
 				// How far into the slice the access ends, as a number.

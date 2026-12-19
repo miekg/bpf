@@ -37,6 +37,8 @@ for each. There is no optimiser. Most of the design is about producing code the 
 | `compiler/regalloc.go` | Decides which values live in registers R6–R9.                                                                                                                      |
 | `compiler/slices.go`   | Slices: working out which kind each one is, and the code for cutting, indexing and copying them. |
 | `compiler/strings.go`  | Strings: constants, comparison, searching. The rest of a string is a slice. |
+| `compiler/strfuncs.go` | More of `strings` and `bytes`: searching, ordering, trimming, cutting.      |
+| `compiler/bits.go`     | `math/bits`: counting bits, rotating, adding with a carry.                  |
 | `compiler/kernel.go`   | `go2bpf -kernel`: Go declarations of kernel structs, from the kernel's BTF. |
 | `compiler/storage.go`  | Maps keyed by a kernel object: the storage helpers, and BTF from `go/types`. |
 | `compiler/closures.go` | Function literals that use the variables around them. |
@@ -338,6 +340,25 @@ same code for `len`, indexing, slicing and passing around. `isSlice` is true for
 The bounds checks inside these cannot fail, since the lengths were compared first, but the verifier wants to
 see them. `quietly` compiles them with `failTo` set, so that they jump to "not equal" instead of to the panic
 exit, and comparing strings does not make a function one that can panic.
+
+Searching, ordering, trimming and cutting (`strfuncs.go`) are loops of the same kind, and the comment at the
+top of that file says what keeps them affordable for the verifier. In short:
+
+- They count up from zero. The bounds check of an element fails for the verifier once a counter it knows
+  exactly reaches the size of the array, and that is what ends the loop for it. `LastIndexByte` and the right
+  side of `TrimSpace` therefore go through the string from the start, and update what they remember with
+  arithmetic instead of a branch per byte.
+- Every result goes through `forget`: read back as part of a word on the stack, it is a number the verifier
+  knows nothing about, the same on every way out of the loop. "Not found" is made one of those numbers too
+  (the index plus one, with one taken off afterwards), so that found and not found continue as one state.
+- A part of a string (`part`) is made from such numbers, held to the length of the string by comparisons the
+  verifier can follow. The out-of-range side of each comparison is placed after the rest of the code: the
+  verifier goes straight on first, and "any number up to the limit" then covers "the limit" when it comes back
+  for the other side.
+- A part that starts where its string does keeps the packet pointer it had. A pointer that has moved by a
+  number the verifier does not know has to earn its reach again, one access at a time.
+
+The kinds of the results (`slices`, `partOfArg`) are those of the first argument, as for `bpf.CString`.
 
 ### Keeping the verifier's work down
 
@@ -723,8 +744,10 @@ real attachment (TC, cgroup, uprobe, perf event), and that the generated file ty
 **A helper.** Add a stub with a doc comment to `bpf/helpers.go`, and one line to `intrinsics` in `calls.go`.
 For a helper whose arguments are all scalars that line is `helper(asm.FnXxx)`. Add a use to a test package.
 
-**A standard library function.** If BPF has an instruction or helper with the same meaning, add it to
-`intrinsics` under its full name (`"math/bits.ReverseBytes16"`) with a function that emits the code.
+**A standard library function.** If BPF has an instruction or helper with the same meaning, or it is a
+handful of instructions (`bits.go`) or a loop over a string that makes no new one (`strfuncs.go`), add it to
+`intrinsics` under its full name (`"math/bits.ReverseBytes16"`) with a function that emits the code. A
+function that gives back a part of its argument also goes in `partOfArg`.
 
 **A program type.** Four places: the directive switch in `Compile` (program and attach type), the `Attach`
 method in `Generate`, a context type in `bpf/` if the kernel passes a new one, and the table in the manual.

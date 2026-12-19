@@ -477,6 +477,10 @@ func TestMaps(t *testing.T) {
 	same(t, "Cas", rt.NewVar[uint32](data, offset["Cas"]).Load(), maps.Cas)
 	same(t, "CasHits", rt.NewVar[uint64](data, offset["CasHits"]).Load(), maps.CasHits)
 	same(t, "Typed", rt.NewVar[int32](data, offset["Typed"]).Load(), maps.Typed.Load())
+	same(t, "Mask", rt.NewVar[uint32](data, offset["Mask"]).Load(), maps.Mask)
+	same(t, "Flags", rt.NewVar[uint64](data, offset["Flags"]).Load(), maps.Flags)
+	same(t, "Fresh", rt.NewVar[uint32](data, offset["Fresh"]).Load(), maps.Fresh)
+	same(t, "SeenBits", rt.NewVar[uint64](data, offset["SeenBits"]).Load(), maps.SeenBits.Load())
 	if maps.CasHits == 0 || maps.CasHits == 500 {
 		t.Errorf("compare-and-swap succeeded %d times out of 500; expected a mix", maps.CasHits)
 	}
@@ -1351,8 +1355,11 @@ func TestGeneratedCode(t *testing.T) {
 func TestStrings(t *testing.T) {
 	_, coll := load(t, "../internal/tests/strs")
 	prog := coll.Programs["Run"]
+	more := map[string]func(*bpf.XDP) uint32{"Search": strs.Search, "Parts": strs.Parts}
 	rng := rand.New(rand.NewSource(9))
-	words := []string{"GET", "PUT", "POST", "HEAD", "bash", "ba", "sshd", "sh", ".conf", "a.conf", "x y", "", "hello", "GETX"}
+	words := []string{"GET", "PUT", "POST", "HEAD", "bash", "ba", "sshd", "sh", ".conf", "a.conf", "x y", "", "hello", "GETX",
+		"get", "Bash", " x y ", "\tsh \r\n", "  ", "o", "=", "mode=", "a", ".", "sh.sh", "x", "\v\f", "n.n", "aXa", "AxA",
+		"shshsh", "fast", "mode=fast", "0123456789abcdef", "               x", "x               ", "sh            sh"}
 	panics, results := 0, map[uint32]bool{}
 	for range 3000 {
 		pkt := make([]byte, 64)
@@ -1364,8 +1371,31 @@ func TestStrings(t *testing.T) {
 				copy(pkt[at:], words[rng.Intn(len(words))])
 			}
 		}
-		if rng.Intn(4) == 0 {
+		switch rng.Intn(8) {
+		case 0, 1:
 			copy(pkt[24:40], pkt[8:24])
+		case 2:
+			// The second word somewhere in the first.
+			clear(pkt[24:40])
+			copy(pkt[24:24+1+rng.Intn(3)], pkt[8+rng.Intn(4):24])
+		}
+		// Go folds case and trims white space as Unicode has them, BPF
+		// as ASCII does: the programs leave those out when told that
+		// there is more than ASCII in the packet.
+		pkt[5] &^= 1
+		for _, b := range pkt[8:56] {
+			if b >= 0x80 {
+				pkt[5] |= 1
+			}
+		}
+		for name, fn := range more {
+			got, _, err := coll.Programs[name].Test(pkt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := fn(bpf.NewXDP(bytes.Clone(pkt))); got != want {
+				t.Fatalf("%s: packet %x (%q): kernel returned %#x, Go %#x", name, pkt, pkt[8:], got, want)
+			}
 		}
 		got, _, err := prog.Test(pkt)
 		if err != nil {

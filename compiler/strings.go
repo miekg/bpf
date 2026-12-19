@@ -37,7 +37,8 @@ func (g *fgen) needsConst(ins ssa.Instruction, v ssa.Value) bool {
 		}
 		if callee := ins.Common().StaticCallee(); callee != nil {
 			switch callee.RelString(nil) {
-			case "strings.HasPrefix", "bytes.Equal":
+			case "strings.HasPrefix", "bytes.Equal",
+				"strings.Index", "strings.Contains", "strings.Cut", "strings.TrimPrefix":
 				return v != ins.Common().Args[1]
 			}
 		}
@@ -122,7 +123,7 @@ func (g *fgen) bytesEqual(a, b ssa.Value, mode int) {
 		return
 	case nilSlice(a):
 		// Only the empty string is a part of the empty string.
-		g.lenInto(b)
+		g.lenOf(b)
 		bool01(asm.JEq, 0)
 		return
 	}

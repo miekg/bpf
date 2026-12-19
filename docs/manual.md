@@ -988,14 +988,20 @@ func ext(path string) string {         // strings are passed and returned like s
 
 - `==` and `!=`, `switch`, `len`, indexing (`s[i]` is a byte), slicing, `copy(dst, s)`, and named string types
   work.
-- From the standard library: `strings.HasPrefix`, `strings.HasSuffix`, `strings.IndexByte`, and `bytes.Equal`,
-  `bytes.HasPrefix`, `bytes.HasSuffix`, `bytes.IndexByte` for slices of bytes.
+- From the standard library, in `strings` and for slices of bytes in `bytes`: `HasPrefix`, `HasSuffix`,
+  `Index`, `IndexByte`, `LastIndexByte`, `Contains`, `Compare`, `EqualFold`, `Cut`, `TrimPrefix`, `TrimSuffix`
+  and `TrimSpace`, and `bytes.Equal`. None of them makes a new string: what `Cut` and the `Trim` functions
+  give back are parts of their argument, as slicing it would.
+- **`EqualFold` and `TrimSpace` know ASCII only.** Case is the case of the letters a to z, and white space is
+  space, tab, newline, vertical tab, form feed and carriage return. Go knows the letters and the spaces of
+  Unicode.
 - `bpf.CString(b)` is `b` up to its first zero byte: the kernel keeps names in fixed-size arrays padded with
   zeros.
 - **`string(b)` does not copy.** The string is `b`'s memory under another type; if `b` changes later, so does
   the string. Go copies.
 - A string cannot be made longer: there is no `+`, and no `[]byte(s)`. To change text, `copy` it into an array.
 - `<` and the other ordered comparisons, and `range` over a string (which decodes UTF-8), are not supported.
+  `strings.Compare` gives the order of two strings.
 - Like a slice, a string cannot be stored in a struct, an array, a map or a package-level variable, and a
   map cannot have string keys. Store a fixed-size byte array, and make a string of it where you need one.
 - Like a slice, a string cannot be a constant on one path and the packet on another, and a function cannot
@@ -1004,6 +1010,22 @@ func ext(path string) string {         // strings are passed and returned like s
 Comparing with a constant costs two instructions per byte and no loop. Comparing two strings that are both
 only known at run time is a loop, which the verifier follows for every length, so keep such strings short:
 cut them from arrays, or from the packet with a constant bound (`pkt[40:56]`).
+
+The same goes for searching. Looking for a constant (`strings.Index(s, "://")`, `strings.Cut(s, "=")`) is one
+loop over `s`. Looking for a string that is only known at run time is a loop in a loop, the costliest thing
+here for the verifier: on Linux 6.18, 16 bytes in 16 bytes takes about 40,000 of the million instructions it
+is willing to follow for a program, and 32 bytes in 64 about 150,000. `LastIndexByte` and `TrimSpace` read
+all of the string, from the start, where Go starts at the end: a loop that counts down from a length it does
+not know never ends for the verifier.
+
+What a search finds is a number like any other, to index and slice with:
+
+```go
+if i := strings.Index(line, ": "); i >= 0 {
+	name, value := line[:i], strings.TrimSpace(line[i+2:])
+	…
+}
+```
 
 ## 5. Kernel structs
 
@@ -1197,12 +1219,14 @@ nothing in the loop that can panic.
 - `==` and `!=` on structs and arrays.
 - `min`, `max`, `len` of arrays, constants and `iota`.
 - `println` and `bpf.Printf` for debugging.
-- From the standard library: `sync/atomic` (Add, Load, Store, Swap,
+- From the standard library: `sync/atomic` (Add, And, Or, Load, Store, Swap,
   CompareAndSwap, as functions and as the atomic types, for 32 and 64 bit
   integers), `encoding/binary` (`BigEndian` and `LittleEndian` `Uint16`,
-  `Uint32`, `Uint64` and their `Put` counterparts, on slices of bytes), `math/bits.ReverseBytes16/32/64`,
-  `math/rand.Uint32` and `math/rand/v2.Uint32`, `strings.HasPrefix`, `HasSuffix` and `IndexByte`, and
-  `bytes.Equal`, `HasPrefix`, `HasSuffix` and `IndexByte`.
+  `Uint32`, `Uint64` and their `Put` counterparts, on slices of bytes), `math/bits` (`ReverseBytes`,
+  `OnesCount`, `Len`, `LeadingZeros`, `TrailingZeros` and `RotateLeft` for every width, and `Add`, `Sub`,
+  `Add32`, `Sub32`, `Add64` and `Sub64`),
+  `math/rand.Uint32` and `math/rand/v2.Uint32`, and from `strings` and `bytes` the functions that do not make
+  a new string: section 4 lists them.
 
 ### Does not work, and what to do instead
 
@@ -1391,6 +1415,9 @@ the kernel a few things behave differently.
 - **Kernel struct reads.** A nil or bad pointer reads as zero. As plain Go, `bpf.CurrentTask` and `bpf.Arg`
   return nil.
 - **`string(b)` does not copy.** The string is the bytes of `b`, and changes with them.
+- **`strings.EqualFold` and `strings.TrimSpace`**, and the same in `bytes`, fold the case of the letters a to
+  z and trim the white space of ASCII. Bytes that are not ASCII have to be the same to be equal, and are never
+  white space.
 - **Slices cannot grow.** `cap(s)` is `len(s)`, so `s[:n]` with `n` over the length panics where Go would
   allow it up to the capacity.
 - **`println`** prints bools as 1 and 0.
@@ -1581,7 +1608,7 @@ The compiler targets recent kernels. Features and the first Linux release that h
 | ring buffers (channels)                                        | 5.8           |
 | package-level variables                                        | 5.5           |
 | kernel struct access, fentry, fexit, tp_btf                    | 5.5, with BTF |
-| `atomic.Swap`, `CompareAndSwap`, and `Add` used for its result | 5.12          |
+| `atomic.Swap`, `CompareAndSwap`, `And`, `Or`, and `Add` used for its result | 5.12 |
 | tcx attach (`//bpf:tc`)                                        | 6.6           |
 | `range` loops as the kernel's iterator                         | 6.4; on older kernels the program does not load |
 | `range` over a map                                             | 5.13          |

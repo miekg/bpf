@@ -239,7 +239,8 @@ Arrays can be sliced too, wherever they are: `buf[:]`, `buf[a:b]`, `copy`, `len`
 parameters and results all work. See the manual, section 4.
 
 Strings are slices of bytes that cannot be written to: constants, `string(b)` of a slice of the packet or of
-an array, `==`, `switch`, indexing, slicing and `strings.HasPrefix` work. Building strings does not.
+an array, `==`, `switch`, indexing, slicing, and what `strings` has for searching, comparing, trimming and
+cutting work. Building strings does not.
 
 ## Where BPF differs from Go
 
@@ -283,12 +284,13 @@ between the instructions, and the function names show up in `bpftool prog` and i
 
 ## Limits
 
-Not supported yet: strings that are built or stored (comparing, slicing and searching them works), floating
-point, `append`, interfaces, function values (a function literal can use the variables around it, but must be
-called or deferred where it is made; an array of programs is the exception), goroutines, `recover`, `defer` in
-a loop, and most of the standard library. A `range` over a map cannot be nested in another one. Kernel struct
-access cannot read bitfields or kernel module types, functions of kernel modules cannot be called, and there
-is no check for a field's existence other than failing the load.
+Not supported yet: strings that are built or stored (comparing, slicing, searching, trimming and cutting them
+works), floating point, `append`, interfaces, function values (a function literal can use the variables around
+it, but must be called or deferred where it is made; an array of programs is the exception), goroutines,
+`recover`, `defer` in a loop, and the standard library but for a short list (the manual has it, in section 6).
+A `range` over a map cannot be nested in another one. Kernel struct access cannot read bitfields or kernel
+module types, functions of kernel modules cannot be called, and there is no check for a field's existence
+other than failing the load.
 
 A function with many live values can exceed BPF's 512-byte stack; the compiler reports that. Targets are
 assumed little-endian and 64-bit. Global data needs Linux 5.5 or later.

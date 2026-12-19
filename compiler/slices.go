@@ -274,8 +274,8 @@ func (c *compiler) slices(fn *ssa.Function, pk string) *sliceInfo {
 		if isPacketCall(callee) {
 			return sPkt, rootOwn
 		}
-		if callee.RelString(nil) == BPFPkg+".CString" {
-			// The start of its argument.
+		if partOfArg[callee.RelString(nil)] {
+			// A part of its first argument.
 			a := cv.Common().Args[0]
 			if k := kindOf(a); k.packet() {
 				return sCut, rootOf(a)

@@ -1,6 +1,7 @@
 // Package strs exercises strings: constants, strings made from the packet
-// and from arrays, comparison, slicing and searching. The test runs Run both
-// in the kernel and as plain Go and compares the results, panics included.
+// and from arrays, comparison, slicing, searching, trimming and cutting. The
+// test runs its programs both in the kernel and as plain Go and compares the
+// results, panics included.
 package strs
 
 import (
@@ -106,6 +107,42 @@ func Run(ctx *bpf.XDP) uint32 {
 	h = search(h, pkt)
 	return uint32(h) ^ uint32(h>>32) | 1
 }
+
+// Search and Parts are programs of their own: each program gets its own
+// share of the verifier's patience.
+
+// Search looks for strings in strings and puts them in order.
+//
+//bpf:xdp
+func Search(ctx *bpf.XDP) uint32 {
+	pkt := ctx.Packet()
+	if len(pkt) < 64 {
+		return 1
+	}
+	h := uint64(pkt[0])
+	h = find(h, pkt)
+	h = order(h, pkt, int(pkt[2]))
+	return uint32(h) ^ uint32(h>>32) | 1
+}
+
+// Parts takes strings apart.
+//
+//bpf:xdp
+func Parts(ctx *bpf.XDP) uint32 {
+	pkt := ctx.Packet()
+	if len(pkt) < 64 {
+		return 1
+	}
+	h := uint64(pkt[0])
+	h = trim(h, pkt)
+	h = cuts(h, pkt)
+	return uint32(h) ^ uint32(h>>32) | 1
+}
+
+// ascii reports whether the test says that the words in the packet are
+// ASCII. Go folds case and trims white space as Unicode has them, BPF as
+// ASCII does, so only then do the two agree.
+func ascii(pkt []byte) bool { return pkt[5]&1 == 0 }
 
 func constants(h uint64, a, c int) uint64 {
 	const greeting = "hello, world"
@@ -217,5 +254,186 @@ func search(h uint64, pkt []byte) uint64 {
 	s := word(pkt[40:56], 16)
 	h = mix(h, uint64(strings.IndexByte(s, 'a')))
 	h = mix(h, uint64(strings.IndexByte("hello", pkt[4])))
+	return h
+}
+
+// ends says how long a string is and what it starts and ends with, which
+// tells one part of a string from another without a loop.
+func ends(s string) uint64 {
+	if len(s) == 0 {
+		return 7
+	}
+	return uint64(len(s))<<16 | uint64(s[0])<<8 | uint64(s[len(s)-1])
+}
+
+// Searching for more than a byte, and from the end.
+func find(h uint64, pkt []byte) uint64 {
+	w, x := bpf.CString(pkt[8:24]), bpf.CString(pkt[24:40])
+	h = findConst(h, w)
+	h = mix(h, uint64(strings.Index(w, x)))
+	h = findVar(h, w, bpf.CString(pkt[24:28]))
+	h = findLast(h, w, pkt[3])
+	return findBytes(h, pkt)
+}
+
+func findConst(h uint64, w string) uint64 {
+	h = mix(h, uint64(strings.Index(w, "sh")))
+	h = mix(h, uint64(strings.Index(w, ".")))
+	h = mix(h, uint64(strings.Index(w, "")))
+	h = mix(h, b2u(strings.Contains(w, ".c")))
+	// The index is a number like any other.
+	if i := strings.Index(w, "o"); i >= 0 {
+		h = mix(h, uint64(w[i])+ends(w[i:]))
+	}
+	return h
+}
+
+// The verifier follows a search for a string in a string for every place
+// in the one and every byte of the other: short ones here.
+func findVar(h uint64, w, x string) uint64 {
+	h = mix(h, uint64(strings.Index("a.conf and bash", x)))
+	h = mix(h, uint64(strings.Index("", x)))
+	h = mix(h, b2u(strings.Contains(w, x))<<1)
+	h = mix(h, b2u(strings.Contains(x, " "))<<2)
+	return h
+}
+
+func findLast(h uint64, w string, c byte) uint64 {
+	h = mix(h, uint64(strings.LastIndexByte(w, 'a')))
+	h = mix(h, uint64(strings.LastIndexByte(w, c)))
+	return h
+}
+
+func findBytes(h uint64, pkt []byte) uint64 {
+	h = mix(h, uint64(bytes.Index(pkt[8:24], pkt[24:26])))
+	h = mix(h, b2u(bytes.Contains(pkt[8:24], pkt[40:41])))
+	h = mix(h, uint64(bytes.LastIndexByte(pkt[8:24], 0)))
+	return h
+}
+
+// The order of two strings, and equality whatever the case.
+func order(h uint64, pkt []byte, c int) uint64 {
+	w, x := bpf.CString(pkt[8:24]), bpf.CString(pkt[24:40])
+	h = compare(h, w, x, pick(c))
+	h = mix(h, uint64(bytes.Compare(pkt[8:12], pkt[24:28])))
+	h = mix(h, uint64(bytes.Compare(pkt[8:10], pkt[8:12])))
+	if ascii(pkt) {
+		h = fold(h, w, x)
+		h = mix(h, b2u(bytes.EqualFold(pkt[8:12], pkt[24:28])))
+	}
+	return h
+}
+
+func compare(h uint64, w, x, p string) uint64 {
+	h = mix(h, uint64(strings.Compare(w, x)))
+	h = mix(h, uint64(strings.Compare(w, "bash")))
+	h = mix(h, uint64(strings.Compare(p, w)))
+	h = mix(h, uint64(strings.Compare(w, "")))
+	h = mix(h, uint64(strings.Compare("", x)))
+	return h
+}
+
+func fold(h uint64, w, x string) uint64 {
+	h = mix(h, b2u(strings.EqualFold(w, x)))
+	h = mix(h, b2u(strings.EqualFold(w, "GeT"))<<1)
+	h = mix(h, b2u(strings.EqualFold("BASH", x))<<2)
+	h = mix(h, b2u(strings.EqualFold(w, ""))<<3)
+	return h
+}
+
+// Parts of a string: without what is at its start or end.
+func trim(h uint64, pkt []byte) uint64 {
+	w, x := bpf.CString(pkt[8:24]), bpf.CString(pkt[24:40])
+	h = trimEnds(h, w, x)
+	h = trimBytes(h, pkt)
+	if ascii(pkt) {
+		h = trimSpaces(h, w, x)
+		h = spaceBytes(h, pkt)
+	}
+	return h
+}
+
+func trimEnds(h uint64, w, x string) uint64 {
+	h = mix(h, ends(strings.TrimPrefix(w, "GE")))
+	h = mix(h, ends(strings.TrimPrefix(w, x)))
+	h = mix(h, ends(strings.TrimPrefix(w, "")))
+	h = mix(h, ends(strings.TrimSuffix(w, ".conf")))
+	h = mix(h, ends(strings.TrimSuffix(w, x)))
+	return h
+}
+
+func trimSpaces(h uint64, w, x string) uint64 {
+	h = mix(h, hash(strings.TrimSpace(w)))
+	h = mix(h, ends(strings.TrimSpace(" \t padded\r\n")))
+	h = mix(h, ends(strings.TrimSpace(strings.TrimPrefix(x, "x"))))
+	return h
+}
+
+// The same on the packet itself, and on an array.
+func trimBytes(h uint64, pkt []byte) uint64 {
+	h = mix(h, ends(string(bytes.TrimPrefix(pkt[8:24], pkt[24:26]))))
+	h = mix(h, ends(string(bytes.TrimSuffix(pkt[8:12], pkt[26:28]))))
+	var buf [16]byte
+	copy(buf[:], pkt[40:56])
+	name := bpf.CString(buf[:])
+	h = mix(h, ends(strings.TrimPrefix(name, "sh")))
+	h = mix(h, ends(strings.TrimSuffix(name, "sh")))
+	return h
+}
+
+func spaceBytes(h uint64, pkt []byte) uint64 {
+	t := bytes.TrimSpace(pkt[40:56])
+	h = mix(h, uint64(len(t)))
+	if len(t) > 0 {
+		h = mix(h, uint64(t[0])<<8|uint64(t[len(t)-1]))
+	}
+	var buf [16]byte
+	copy(buf[:], pkt[40:56])
+	h = mix(h, ends(strings.TrimSpace(bpf.CString(buf[:]))))
+	return h
+}
+
+// A string cut in two.
+func cuts(h uint64, pkt []byte) uint64 {
+	w, x := bpf.CString(pkt[8:24]), bpf.CString(pkt[24:40])
+	h = cutConst(h, w)
+	h = cutVar(h, w, x)
+	return cutBytes(h, pkt)
+}
+
+func cutConst(h uint64, w string) uint64 {
+	before, after, ok := strings.Cut(w, ".")
+	h = mix(h, hash(before)^hash(after)<<1^b2u(ok))
+	if ok {
+		// A part of a part.
+		name, ext, n := strings.Cut(after, "n")
+		h = mix(h, ends(name)^ends(ext)<<1^b2u(n))
+	}
+	before, after, ok = strings.Cut(w, "sh")
+	h = mix(h, ends(before)^ends(after)<<1^b2u(ok))
+	return h
+}
+
+func cutVar(h uint64, w, x string) uint64 {
+	before, after, ok := strings.Cut(w, x)
+	h = mix(h, ends(before)^ends(after)<<1^b2u(ok))
+	if key, value, ok := strings.Cut("mode=fast", x); ok {
+		h = mix(h, ends(key)^ends(value))
+	}
+	// Nothing to cut, and nothing to cut with.
+	_, rest, ok := strings.Cut("", x)
+	h = mix(h, ends(rest)<<1^b2u(ok))
+	before, after, ok = strings.Cut(x, "")
+	h = mix(h, ends(before)^ends(after)<<1^b2u(ok))
+	h = mix(h, ends(strings.TrimSuffix("", x))^ends(strings.TrimSpace("")))
+	return h
+}
+
+func cutBytes(h uint64, pkt []byte) uint64 {
+	head, tail, found := bytes.Cut(pkt[8:24], pkt[24:25])
+	h = mix(h, uint64(len(head))<<8|uint64(len(tail))<<1|b2u(found))
+	if len(tail) > 1 {
+		h = mix(h, uint64(tail[1]))
+	}
 	return h
 }

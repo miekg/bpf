@@ -4,6 +4,7 @@ package arith
 
 import (
 	"encoding/binary"
+	"math/bits"
 
 	"github.com/miekg/bpf/bpf"
 )
@@ -46,6 +47,47 @@ func fill(p *pair, x uint8) {
 	}
 }
 
+// bitops exercises math/bits, with zero for some of the values every other
+// time.
+func bitops(h uint64, a uint8, b int8, w uint16, d uint32, q uint64) uint64 {
+	k := int(b)
+	if a&1 == 0 {
+		a, d = 0, 0
+	}
+	if b&1 == 0 {
+		w, q = 0, 0
+	}
+	h = mix(h, uint64(bits.OnesCount8(a)+bits.OnesCount16(w)<<8+bits.OnesCount32(d)<<16+bits.OnesCount64(q)<<24+bits.OnesCount(uint(q)>>1)<<32))
+	h = mix(h, uint64(bits.Len8(a)+bits.Len16(w)<<8+bits.Len32(d)<<16+bits.Len64(q)<<24+bits.Len(uint(q)>>1)<<32))
+	h = mix(h, uint64(bits.LeadingZeros8(a)+bits.LeadingZeros16(w)<<8+bits.LeadingZeros32(d)<<16+bits.LeadingZeros64(q)<<24+bits.LeadingZeros(uint(q)>>1)<<32))
+	h = mix(h, uint64(bits.TrailingZeros8(a)+bits.TrailingZeros16(w)<<8+bits.TrailingZeros32(d)<<16+bits.TrailingZeros64(q)<<24+bits.TrailingZeros(uint(q)<<1)<<32))
+	h = mix(h, uint64(bits.RotateLeft8(a, k))+uint64(bits.RotateLeft16(w, k))<<8+uint64(bits.RotateLeft32(d, k))<<24)
+	h = mix(h, bits.RotateLeft64(q, k)^uint64(bits.RotateLeft(uint(q), -k)))
+	h = mix(h, uint64(bits.RotateLeft8(a, 3))+uint64(bits.RotateLeft32(d, -7))<<8+bits.RotateLeft64(q, 64))
+
+	// A table indexed by a bit count: the compiler checks the index.
+	var seen [65]uint8
+	seen[bits.Len64(q)]++
+	seen[bits.TrailingZeros64(q)] += 2
+	h = mix(h, uint64(seen[64])<<8|uint64(seen[0]))
+
+	// Sums and differences with a carry, a few words long.
+	x, y := q|uint64(d), ^q>>(a&7)
+	lo, c := bits.Add64(x, y, uint64(a>>7))
+	hi, c2 := bits.Add64(y, x, c)
+	h = mix(h, lo^hi+c2)
+	lo, c = bits.Sub64(x, y, uint64(a>>7))
+	hi, c2 = bits.Sub64(y, x, c)
+	h = mix(h, lo^hi+c2)
+	s, sc := bits.Add(uint(x), uint(x), 1)
+	t, tc := bits.Sub(uint(y), uint(x), 1)
+	h = mix(h, uint64(s^t)+uint64(sc)<<1+uint64(tc))
+	l32, c32 := bits.Add32(d, uint32(q), uint32(a>>7))
+	m32, b32 := bits.Sub32(d, uint32(q), c32)
+	h = mix(h, uint64(l32)<<32|uint64(m32)+uint64(b32)<<7)
+	return h
+}
+
 //bpf:xdp
 func Run(ctx *bpf.XDP) uint32 {
 	pkt := ctx.Packet()
@@ -82,6 +124,7 @@ func Run(ctx *bpf.XDP) uint32 {
 	h = mix(h, uint64(-int32(d)))
 	h = mix(h, uint64(clamp(int32(d), -1000, int32(w))))
 	h = mix(h, uint64(sum(pkt, 12)))
+	h = bitops(h, a, b, w, d, q)
 
 	var p pair
 	fill(&p, a)
