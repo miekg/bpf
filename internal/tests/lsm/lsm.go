@@ -5,7 +5,7 @@ package lsm
 import (
 	"strings"
 
-	"github.com/miekg/bpf/bpf"
+	"github.com/miekg/bpf"
 )
 
 //bpf:kernel file

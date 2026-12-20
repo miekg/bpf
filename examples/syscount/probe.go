@@ -5,7 +5,7 @@ package main
 import (
 	"sync/atomic"
 
-	"github.com/miekg/bpf/bpf"
+	"github.com/miekg/bpf"
 )
 
 // task lists the fields of the kernel's task_struct used below.

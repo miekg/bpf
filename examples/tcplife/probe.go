@@ -6,7 +6,7 @@ import (
 	"math/bits"
 	"sync/atomic"
 
-	"github.com/miekg/bpf/bpf"
+	"github.com/miekg/bpf"
 )
 
 const (

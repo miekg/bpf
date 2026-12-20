@@ -5,7 +5,7 @@ package profile
 import (
 	"sync/atomic"
 
-	"github.com/miekg/bpf/bpf"
+	"github.com/miekg/bpf"
 )
 
 var (

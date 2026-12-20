@@ -6,7 +6,7 @@ package slices
 import (
 	"encoding/binary"
 
-	"github.com/miekg/bpf/bpf"
+	"github.com/miekg/bpf"
 )
 
 type record struct {

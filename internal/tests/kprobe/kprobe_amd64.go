@@ -4,7 +4,7 @@ package kprobe
 import (
 	"math/rand/v2"
 
-	"github.com/miekg/bpf/bpf"
+	"github.com/miekg/bpf"
 )
 
 type Open struct {

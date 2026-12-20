@@ -4,7 +4,7 @@
 // and compares the results.
 package moremaps
 
-import "github.com/miekg/bpf/bpf"
+import "github.com/miekg/bpf"
 
 type Job struct {
 	ID   uint32

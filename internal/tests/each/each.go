@@ -4,7 +4,7 @@
 // has no order, so everything Run works out is the same in any order.
 package each
 
-import "github.com/miekg/bpf/bpf"
+import "github.com/miekg/bpf"
 
 type Stat struct {
 	Hits uint64

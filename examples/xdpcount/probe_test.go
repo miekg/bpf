@@ -5,7 +5,7 @@ package main
 import (
 	"testing"
 
-	"github.com/miekg/bpf/bpf"
+	"github.com/miekg/bpf"
 )
 
 // The kernel side is ordinary Go, so it can be tested without a kernel:

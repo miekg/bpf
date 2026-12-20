@@ -32,7 +32,7 @@ Python                                          |  Go
 from bcc import BPF                             |
 import sys                                      | package main
                                                 |
-program = r"""                                  | import "github.com/miekg/bpf/bpf"
+program = r"""                                  | import "github.com/miekg/bpf"
 int hello(void *ctx) {                          |
     bpf_trace_printk("Hello World!");           | // Hello runs every time a process calls clone(2).
     return 0;                                   | //
@@ -66,7 +66,7 @@ package main
 import (
 	"sync/atomic"
 
-	"github.com/miekg/bpf/bpf"
+	"github.com/miekg/bpf"
 )
 
 // task lists the fields of the kernel's task_struct used below. Their

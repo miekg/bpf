@@ -2,7 +2,7 @@
 
 package main
 
-import "github.com/miekg/bpf/bpf"
+import "github.com/miekg/bpf"
 
 // A Go map is a BPF hash map.
 var calls = make(map[uint32]uint64, 8192)

@@ -5,7 +5,7 @@ package storage
 import (
 	"strings"
 
-	"github.com/miekg/bpf/bpf"
+	"github.com/miekg/bpf"
 )
 
 //bpf:kernel task_struct

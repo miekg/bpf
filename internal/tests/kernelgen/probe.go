@@ -2,7 +2,7 @@
 
 package kernelgen
 
-import "github.com/miekg/bpf/bpf"
+import "github.com/miekg/bpf"
 
 var (
 	Runs       uint64

@@ -4,7 +4,7 @@ package cgroup
 import (
 	"math/bits"
 
-	"github.com/miekg/bpf/bpf"
+	"github.com/miekg/bpf"
 )
 
 var (

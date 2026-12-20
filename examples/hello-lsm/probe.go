@@ -2,7 +2,7 @@
 
 package main
 
-import "github.com/miekg/bpf/bpf"
+import "github.com/miekg/bpf"
 
 //bpf:kernel file
 type file struct {

@@ -19,7 +19,7 @@ package main
 import (
 	"sync/atomic"
 
-	"github.com/miekg/bpf/bpf"
+	"github.com/miekg/bpf"
 )
 
 // The fields of the kernel's task_struct that this program reads. Offsets

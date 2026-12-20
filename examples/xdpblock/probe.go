@@ -5,7 +5,7 @@ package main
 import (
 	"encoding/binary"
 
-	"github.com/miekg/bpf/bpf"
+	"github.com/miekg/bpf"
 )
 
 var (

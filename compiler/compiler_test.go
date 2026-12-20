@@ -33,7 +33,7 @@ import (
 	"github.com/cilium/ebpf/rlimit"
 	"golang.org/x/tools/go/packages"
 
-	"github.com/miekg/bpf/bpf"
+	"github.com/miekg/bpf"
 	"github.com/miekg/bpf/internal/tests/arith"
 	"github.com/miekg/bpf/internal/tests/closures"
 	"github.com/miekg/bpf/internal/tests/deferred"

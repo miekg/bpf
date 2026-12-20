@@ -1,7 +1,7 @@
 // Package maptypes exercises the map kinds chosen with //bpf: directives.
 package maptypes
 
-import "github.com/miekg/bpf/bpf"
+import "github.com/miekg/bpf"
 
 // Prefix is the key of an LPM trie: a prefix length in bits and an address.
 type Prefix struct {

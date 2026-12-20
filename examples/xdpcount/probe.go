@@ -6,7 +6,7 @@ import (
 	"encoding/binary"
 	"sync/atomic"
 
-	"github.com/miekg/bpf/bpf"
+	"github.com/miekg/bpf"
 )
 
 var packets = make(map[Proto]*Counter, 256)

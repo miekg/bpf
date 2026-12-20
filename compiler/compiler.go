@@ -29,7 +29,7 @@ import (
 )
 
 // BPFPkg is the import path of the kernel-side API package.
-const BPFPkg = "github.com/miekg/bpf/bpf"
+const BPFPkg = "github.com/miekg/bpf"
 
 // Tag is the build tag that marks kernel-side files.
 const Tag = "bpf"

@@ -3,7 +3,7 @@
 // deferred calls ran, also when the program panics.
 package deferred
 
-import "github.com/miekg/bpf/bpf"
+import "github.com/miekg/bpf"
 
 // Order records the deferred calls of one run, four bits each.
 var Order uint64
