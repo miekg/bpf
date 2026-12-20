@@ -407,22 +407,43 @@ func TestPrintf(t *testing.T) {
 	}
 	pkt := make([]byte, 64)
 	pkt[0], pkt[1], pkt[2], pkt[3], pkt[4] = 3, 0x2a, 42, 0xfd, 9
-	if _, _, err := coll.Programs["Run"].Test(pkt); err != nil {
-		t.Fatal(err)
-	}
-	out, err := os.ReadFile(trace)
-	if err != nil {
-		t.Skip("cannot read the trace buffer:", err)
-	}
-	for _, want := range []string{
+	missing := []string{
 		"printf-test -197 2a000000beef go2bpf|",
 		"printf-test width 00042 -3  end 100%",
 		"printf-test no values",
 		"printf-test println 9 1 -7",
-	} {
-		if !strings.Contains(string(out), want) {
-			t.Errorf("the trace buffer does not contain %q", want)
+	}
+	// The trace buffer is the one the whole machine shares. A reader of
+	// trace_pipe takes lines out of it, and a busy writer pushes them out,
+	// so one run and one look is not enough: print and look again until
+	// every line has been seen once.
+	for try := 0; try < 50 && len(missing) > 0; try++ {
+		if try > 0 {
+			time.Sleep(20 * time.Millisecond)
 		}
+		if _, _, err := coll.Programs["Run"].Test(pkt); err != nil {
+			t.Fatal(err)
+		}
+		out, err := os.ReadFile(trace)
+		if err != nil {
+			t.Skip("cannot read the trace buffer:", err)
+		}
+		still := missing[:0]
+		for _, want := range missing {
+			if !strings.Contains(string(out), want) {
+				still = append(still, want)
+			}
+		}
+		missing = still
+	}
+	if len(missing) == 0 {
+		return
+	}
+	if on, err := os.ReadFile(strings.TrimSuffix(trace, "trace") + "tracing_on"); err == nil && strings.TrimSpace(string(on)) == "0" {
+		t.Skip("the program loads, but tracing is switched off (tracing_on is 0)")
+	}
+	for _, want := range missing {
+		t.Errorf("the trace buffer never contained %q; is something reading trace_pipe?", want)
 	}
 }
 
