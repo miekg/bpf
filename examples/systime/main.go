@@ -30,16 +30,10 @@ func main() {
 	}
 	defer objs.Close()
 
-	enter, err := objs.AttachEnter()
-	if err != nil {
-		log.Fatal("attach: ", err)
+	// Both programs say in their directive where they go.
+	if err := objs.Attach(); err != nil {
+		log.Fatal(err)
 	}
-	defer enter.Close()
-	exit, err := objs.AttachExit()
-	if err != nil {
-		log.Fatal("attach: ", err)
-	}
-	defer exit.Close()
 
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt)

@@ -5,6 +5,9 @@
 package main
 
 import (
+	"fmt"
+	"io"
+
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
 	"github.com/cilium/ebpf/link"
@@ -61,7 +64,28 @@ func Load() (*Objects, error) {
 	return o, nil
 }
 
-// Close unloads everything and closes the channels.
+// Attach attaches every program whose //bpf: directive says where it goes:
+// tracepoints, kernel functions, security hooks and the like. They stay
+// attached until Close. If one cannot be attached, Attach stops there and
+// says which; the ones before it stay attached until Close.
+func (o *Objects) Attach() error {
+	for _, a := range []struct {
+		name   string
+		attach func() (io.Closer, error)
+	}{
+		{"steer", func() (io.Closer, error) { return o.AttachSteer() }},
+	} {
+		l, err := a.attach()
+		if err != nil {
+			return fmt.Errorf("attach %s: %w", a.name, err)
+		}
+		o.closes = append(o.closes, l.Close)
+	}
+	return nil
+}
+
+// Close detaches what Attach attached, unloads everything and closes the
+// channels.
 func (o *Objects) Close() error {
 	for _, c := range o.closes {
 		c()
@@ -108,9 +132,9 @@ var steerLines = []rt.Line{
 	{Insn: 1, File: "probe.go", Line: 29, Text: "if ctx.Protocol != tcp || ctx.LocalPort < first || ctx.LocalPort > last {"},
 	{Insn: 3, File: "probe.go", Line: 30, Text: "return bpf.SkPass"},
 	{Insn: 5, File: "probe.go", Line: 32, Text: "if bpf.SkAssign(ctx, listeners, 0, 0) == 0 {"},
-	{Insn: 24, File: "probe.go", Line: 29, Text: "if ctx.Protocol != tcp || ctx.LocalPort < first || ctx.LocalPort > last {"},
-	{Insn: 34, File: "probe.go", Line: 33, Text: "atomic.AddUint64(&steered, 1)"},
-	{Insn: 37, File: "probe.go", Line: 35, Text: "return bpf.SkPass"},
+	{Insn: 23, File: "probe.go", Line: 29, Text: "if ctx.Protocol != tcp || ctx.LocalPort < first || ctx.LocalPort > last {"},
+	{Insn: 33, File: "probe.go", Line: 33, Text: "atomic.AddUint64(&steered, 1)"},
+	{Insn: 36, File: "probe.go", Line: 35, Text: "return bpf.SkPass"},
 }
 
 // steerInsns is func steer compiled to eBPF.
@@ -139,14 +163,13 @@ func steerInsns() asm.Instructions {
 		{OpCode: 0x7b, Dst: asm.R10, Offset: -8},                                                    // StXMemDW dst: rfp src: r0 off: -8 imm: 0
 		{OpCode: 0xb7, Dst: asm.R3},                                                                 // MovImm dst: r3 imm: 0
 		{OpCode: 0xbf, Dst: asm.R1, Src: asm.R9},                                                    // MovReg dst: r1 src: r9
-		{OpCode: 0x79, Dst: asm.R2, Src: asm.R10, Offset: -8},                                       // LdXMemDW dst: r2 src: rfp off: -8 imm: 0
+		{OpCode: 0xbf, Dst: asm.R2},                                                                 // MovReg dst: r2 src: r0
 		{OpCode: 0x85, Constant: 124},                                                               // Call FnSkAssign
 		{OpCode: 0x7b, Dst: asm.R10, Offset: -16},                                                   // StXMemDW dst: rfp src: r0 off: -16 imm: 0
 		{OpCode: 0x79, Dst: asm.R1, Src: asm.R10, Offset: -8},                                       // LdXMemDW dst: r1 src: rfp off: -8 imm: 0
 		{OpCode: 0x85, Constant: 86},                                                                // Call FnSkRelease
 		asm.Instruction{OpCode: 0x79, Src: asm.R10, Offset: -16}.WithSymbol("steer.L1"),             // LdXMemDW dst: r0 src: rfp off: -16 imm: 0
-		{OpCode: 0xbf, Dst: asm.R8},                                                                 // MovReg dst: r8 src: r0
-		asm.Instruction{OpCode: 0x15, Dst: asm.R8, Offset: -1}.WithReference("steer.b5"),            // JEqImm dst: r8 off: -1 imm: 0 <steer.b5>
+		asm.Instruction{OpCode: 0x15, Offset: -1}.WithReference("steer.b5"),                         // JEqImm dst: r0 off: -1 imm: 0 <steer.b5>
 		asm.Instruction{OpCode: 0x5, Offset: -1}.WithReference("steer.b6"),                          // Ja off: -1 <steer.b6>
 
 		// probe.go:29: if ctx.Protocol != tcp || ctx.LocalPort < first || ctx.LocalPort > last {

@@ -5,6 +5,9 @@
 package main
 
 import (
+	"fmt"
+	"io"
+
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
 	"github.com/cilium/ebpf/link"
@@ -40,7 +43,28 @@ func Load() (*Objects, error) {
 	return o, nil
 }
 
-// Close unloads everything and closes the channels.
+// Attach attaches every program whose //bpf: directive says where it goes:
+// tracepoints, kernel functions, security hooks and the like. They stay
+// attached until Close. If one cannot be attached, Attach stops there and
+// says which; the ones before it stay attached until Close.
+func (o *Objects) Attach() error {
+	for _, a := range []struct {
+		name   string
+		attach func() (io.Closer, error)
+	}{
+		{"Hello", func() (io.Closer, error) { return o.AttachHello() }},
+	} {
+		l, err := a.attach()
+		if err != nil {
+			return fmt.Errorf("attach %s: %w", a.name, err)
+		}
+		o.closes = append(o.closes, l.Close)
+	}
+	return nil
+}
+
+// Close detaches what Attach attached, unloads everything and closes the
+// channels.
 func (o *Objects) Close() error {
 	for _, c := range o.closes {
 		c()

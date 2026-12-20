@@ -30,11 +30,9 @@ func main() {
 
 	objs.Ignore.Store(uint32(os.Getpid()))
 
-	tp, err := objs.AttachEnter()
-	if err != nil {
+	if err := objs.Attach(); err != nil {
 		log.Fatal("attach: ", err)
 	}
-	defer tp.Close()
 
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt)

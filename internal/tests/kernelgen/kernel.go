@@ -5,6 +5,11 @@
 // Only the names and types of the fields matter. Where a field is in the struct
 // is looked up in the running kernel when a program is loaded, so fields that
 // are not used can be deleted.
+//
+// A pointer to a struct that was not asked for is a uint64 here, with the name
+// of the struct behind it. To follow such a pointer, add that struct to the
+// command (dentry:d_name for the fields d_name of struct dentry) and it
+// becomes a pointer to it.
 
 //go:build bpf
 

@@ -239,7 +239,35 @@ func (r *Result) Generate() ([]byte, error) {
 	}
 	p("\treturn o, nil\n}\n\n")
 
-	p("// Close unloads everything and closes the channels.\nfunc (o *Objects) Close() error {\n")
+	// Attach, for the programs whose directive says all there is to say
+	// about where they go.
+	var auto, told []string
+	for _, pr := range r.Progs {
+		f := progFields[pr]
+		switch pr.Kind {
+		case "tracepoint", "raw_tracepoint", "tp_btf", "fentry", "fexit", "lsm", "kprobe", "kretprobe", "sk_msg", "sk_lookup":
+			auto = append(auto, fmt.Sprintf("\t\t{%q, func() (io.Closer, error) { return o.Attach%s() }},\n", pr.Name, f))
+		case "uprobe", "uretprobe":
+			if path, _, found := strings.Cut(pr.Attach, ":"); found && path != "" {
+				auto = append(auto, fmt.Sprintf("\t\t{%q, func() (io.Closer, error) { return o.Attach%s(\"\") }},\n", pr.Name, f))
+			} else {
+				told = append(told, "Attach"+f)
+			}
+		case "iter":
+		default:
+			told = append(told, "Attach"+f)
+		}
+	}
+	if len(auto) > 0 {
+		p("// Attach attaches every program whose //bpf: directive says where it goes:\n// tracepoints, kernel functions, security hooks and the like. They stay\n// attached until Close. If one cannot be attached, Attach stops there and\n// says which; the ones before it stay attached until Close.\n")
+		if len(told) > 0 {
+			p("//\n// Not among them, because they have to be told where (an interface, a\n// cgroup, a socket): %s.\n", strings.Join(told, ", "))
+		}
+		p("func (o *Objects) Attach() error {\n\tfor _, a := range []struct {\n\t\tname   string\n\t\tattach func() (io.Closer, error)\n\t}{\n%s\t} {\n", strings.Join(auto, ""))
+		p("\t\tl, err := a.attach()\n\t\tif err != nil {\n\t\t\treturn fmt.Errorf(\"attach %%s: %%w\", a.name, err)\n\t\t}\n\t\to.closes = append(o.closes, l.Close)\n\t}\n\treturn nil\n}\n\n")
+	}
+
+	p("// Close detaches what Attach attached, unloads everything and closes the\n// channels.\nfunc (o *Objects) Close() error {\n")
 	p("\tfor _, c := range o.closes {\n\t\tc()\n\t}\n\to.closes = nil\n\to.coll.Close()\n\treturn nil\n}\n\n")
 
 	for _, pr := range r.Progs {

@@ -30,11 +30,9 @@ func main() {
 	// Package-level variables of the kernel side are shared memory.
 	objs.Quiet.Store(len(os.Args) > 1 && os.Args[1] == "-q")
 
-	tp, err := objs.AttachExecve()
-	if err != nil {
+	if err := objs.Attach(); err != nil {
 		log.Fatal("attach: ", err)
 	}
-	defer tp.Close()
 
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt)

@@ -51,7 +51,8 @@ func Load() (*Objects, error) {
 	return o, nil
 }
 
-// Close unloads everything and closes the channels.
+// Close detaches what Attach attached, unloads everything and closes the
+// channels.
 func (o *Objects) Close() error {
 	for _, c := range o.closes {
 		c()
@@ -223,7 +224,7 @@ func tasksInsns() asm.Instructions {
 		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R5, Offset: -24}, // StXMemDW dst: rfp src: r5 off: -24 imm: 0
 		{OpCode: 0x79, Dst: asm.R5, Src: asm.R10, Offset: -64}, // LdXMemDW dst: r5 src: rfp off: -64 imm: 0
 		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R5, Offset: -16}, // StXMemDW dst: rfp src: r5 off: -16 imm: 0
-		{OpCode: 0x79, Dst: asm.R5, Src: asm.R10, Offset: -56}, // LdXMemDW dst: r5 src: rfp off: -56 imm: 0
+		{OpCode: 0xbf, Dst: asm.R5, Src: asm.R7},               // MovReg dst: r5 src: r7
 		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R5, Offset: -8},  // StXMemDW dst: rfp src: r5 off: -8 imm: 0
 
 		// probe.go:42: bpf.SeqWrite(ctx, &rec)

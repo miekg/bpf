@@ -38,15 +38,8 @@ func main() {
 	defer objs.Close()
 	objs.Only.Store(uint32(*pid))
 
-	for _, attach := range []func() (interface{ Close() error }, error){
-		func() (interface{ Close() error }, error) { return objs.AttachRecv() },
-		func() (interface{ Close() error }, error) { return objs.AttachSend() },
-	} {
-		l, err := attach()
-		if err != nil {
-			log.Fatal("attach: ", err)
-		}
-		defer l.Close()
+	if err := objs.Attach(); err != nil {
+		log.Fatal(err)
 	}
 
 	stop := make(chan os.Signal, 1)
