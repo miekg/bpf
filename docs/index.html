@@ -182,6 +182,10 @@
         border-top: 1px solid var(--rule);
         margin-top: 0.75rem;
       }
+      .lines {
+        float: right;
+        font-variant-numeric: tabular-nums;
+      }
       .nojs {
         margin: 0;
         padding: 0.75rem 1rem;
@@ -399,7 +403,7 @@
             	}
             	defer objs.Close()
 
-            	if err := objs.AttachHello(); err != nil {
+            	if err := objs.Attach(); err != nil {
             		log.Fatal("attach: ", err)
             	}
 
@@ -774,8 +778,12 @@ sudo ./hello</pre>
       // turns each of them into the coloured lines, and counts the lines for
       // the bar underneath.
       //
-      //   data-lang="py"   Python; what is between r""" and """ is C
+      //   data-lang="py"   Python; what is between a line that ends in """
+      //                    and the line that starts with """ is C
       //   data-lang="go"   Go; a line "--- name" starts a new file
+      //
+      // The text may be indented along with the HTML around it: what all
+      // lines start with is taken off.
       (function () {
         var names = { py: "Python", c: "C", go: "Go" };
         var comment = { py: "#", c: "//", go: "//" };
@@ -803,7 +811,7 @@ sudo ./hello</pre>
             }
             if (ch === '"' || ch === "`" || (ch === "'" && lang === "py")) {
               var end = i + 1;
-              if (text.startsWith('"""', i)) end = i + 3;
+              if (text.startsWith(ch + ch + ch, i)) end = i + 3;
               else {
                 while (end < text.length && text[end] !== ch)
                   end += text[end] === "\\" ? 2 : 1;
@@ -826,24 +834,40 @@ sudo ./hello</pre>
           var code = document.createElement("code");
           var count = {};
           var inC = false;
-          src.textContent
-            .replace(/^\n|\s+$/g, "")
-            .split("\n")
+          var lines = src.textContent.replace(/^\s*\n|\s+$/g, "").split("\n");
+          // The indentation every line has: the longest run of spaces and
+          // tabs that all lines with something on them start with.
+          var indent = null;
+          lines.forEach(function (text) {
+            if (!text.trim()) return;
+            var own = text.match(/^[ \t]*/)[0];
+            if (indent === null) indent = own;
+            while (!own.startsWith(indent)) indent = indent.slice(0, -1);
+          });
+          lines
+            .map(function (text) {
+              return text.startsWith(indent)
+                ? text.slice(indent.length)
+                : text.trim();
+            })
             .forEach(function (text) {
-              if (lang === "go" && text.startsWith("--- ")) {
-                var file = document.createElement("span");
-                file.className = "file";
-                file.textContent = text.slice(4);
-                code.append(file);
+              var file = lang === "go" && text.match(/^\s*---\s*(.*?)\s*$/);
+              if (file) {
+                var head = document.createElement("span");
+                head.className = "file";
+                head.textContent = file[1];
+                code.append(head);
                 return;
               }
               var l = lang;
               if (lang === "py") {
-                if (inC && text.startsWith('"""')) inC = false;
+                var quotes = /^\s*("""|''')/.test(text);
+                if (inC && quotes) inC = false;
                 if (inC) l = "c";
-                if (/r"""\s*$/.test(text)) inC = true;
+                else if (!quotes && /("""|''')\s*$/.test(text)) inC = true;
               }
-              count[l] = (count[l] || 0) + 1;
+              // Empty lines are shown, not counted.
+              if (text.trim()) count[l] = (count[l] || 0) + 1;
               code.append(line(text, l));
             });
           var pre = document.createElement("pre");
@@ -865,6 +889,14 @@ sudo ./hello</pre>
             "aria-label",
             "Lines per language, " + total + " in total",
           );
+
+          // And in the title of the pane, all of them together: "12 lines".
+          var title = pre.parentNode.querySelector("figcaption");
+          if (!title) return;
+          var lines = document.createElement("span");
+          lines.className = "lines";
+          lines.textContent = total + " lines";
+          title.append(" ", lines);
         });
       })();
     </script>
