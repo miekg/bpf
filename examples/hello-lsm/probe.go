@@ -37,8 +37,8 @@ func file_permission(ctx *bpf.LSM) int {
 	}
 
 	f := bpf.Arg[file](ctx, 0)
-	name := *f.Path.Dentry.Name.Name
-	bpf.Printf("File %s mask %x", &name, uint32(ctx.Args[1]))
+	name := f.Path.Dentry.Name.Name
+	bpf.Printf("File %s mask %x", name, uint32(ctx.Args[1]))
 	bpf.Printf("     opened by: %s", &comm)
 	return 0
 }
