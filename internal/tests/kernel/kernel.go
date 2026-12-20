@@ -2,7 +2,7 @@
 // they come from the running kernel when the program is loaded.
 package kernel
 
-import "github.com/miekg/bpf/bpf"
+import "github.com/miekg/bpf"
 
 // Task lists the fields of the kernel's task_struct that this program uses.
 //

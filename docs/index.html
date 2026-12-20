@@ -382,7 +382,7 @@
 
             package main
 
-            import "github.com/miekg/bpf/bpf"
+            import "github.com/miekg/bpf"
 
             //bpf:tracepoint syscalls/sys_enter_clone
             func Hello(ctx *bpf.SyscallEnter) int {
@@ -478,7 +478,7 @@
 
             package main
 
-            import "github.com/miekg/bpf/bpf"
+            import "github.com/miekg/bpf"
 
             // A Go map is a BPF hash map.
             var calls = make(map[uint32]uint64, 8192)

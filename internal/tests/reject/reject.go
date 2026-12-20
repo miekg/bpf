@@ -2,7 +2,7 @@
 // refuses. The test checks that the refusal quotes the Go source line.
 package reject
 
-import "github.com/miekg/bpf/bpf"
+import "github.com/miekg/bpf"
 
 func bump(ctx *bpf.XDP) {
 	ctx.IngressIfindex++ // the XDP context is read-only

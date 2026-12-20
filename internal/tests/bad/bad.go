@@ -5,7 +5,7 @@ package bad
 import (
 	"fmt"
 
-	"github.com/miekg/bpf/bpf"
+	"github.com/miekg/bpf"
 )
 
 type Event struct{ N uint32 }

@@ -54,7 +54,7 @@ type Event struct {
 
 package main
 
-import "github.com/miekg/bpf/bpf"
+import "github.com/miekg/bpf"
 
 var (
 	execs  = make(map[uint32]uint64, 4096) // executions per uid

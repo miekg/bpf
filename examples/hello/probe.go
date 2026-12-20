@@ -2,7 +2,7 @@
 
 package main
 
-import "github.com/miekg/bpf/bpf"
+import "github.com/miekg/bpf"
 
 // Hello runs every time a process calls clone(2).
 //

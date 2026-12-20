@@ -2,7 +2,7 @@
 // result and the packet that comes out with a run as plain Go.
 package resize
 
-import "github.com/miekg/bpf/bpf"
+import "github.com/miekg/bpf"
 
 var Coarse, Boot, Jiffies uint64
 

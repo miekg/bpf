@@ -1,7 +1,7 @@
 // Package printf writes debug output to the kernel's trace buffer.
 package printf
 
-import "github.com/miekg/bpf/bpf"
+import "github.com/miekg/bpf"
 
 var name = [8]byte{'g', 'o', '2', 'b', 'p', 'f'}
 

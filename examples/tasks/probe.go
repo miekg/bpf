@@ -2,7 +2,7 @@
 
 package main
 
-import "github.com/miekg/bpf/bpf"
+import "github.com/miekg/bpf"
 
 // task lists the fields of the kernel's task_struct used below.
 //

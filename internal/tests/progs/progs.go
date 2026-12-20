@@ -6,7 +6,7 @@ package progs
 import (
 	"math/bits"
 
-	"github.com/miekg/bpf/bpf"
+	"github.com/miekg/bpf"
 )
 
 var Kept, Cut, Short uint64

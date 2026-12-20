@@ -1,7 +1,7 @@
 // Package panics checks that run-time panics end the program with result 0.
 package panics
 
-import "github.com/miekg/bpf/bpf"
+import "github.com/miekg/bpf"
 
 var Reached uint32 // counts the runs that got past the calls below
 

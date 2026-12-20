@@ -3,7 +3,7 @@
 // load instructions instead of bpf_probe_read_kernel.
 package tracing
 
-import "github.com/miekg/bpf/bpf"
+import "github.com/miekg/bpf"
 
 //bpf:kernel task_struct
 type Task struct {

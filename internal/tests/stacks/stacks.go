@@ -1,7 +1,7 @@
 // Package stacks records a kernel stack trace.
 package stacks
 
-import "github.com/miekg/bpf/bpf"
+import "github.com/miekg/bpf"
 
 var (
 	Stacks = bpf.NewStackMap(64)

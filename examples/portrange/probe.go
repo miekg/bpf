@@ -5,7 +5,7 @@ package main
 import (
 	"sync/atomic"
 
-	"github.com/miekg/bpf/bpf"
+	"github.com/miekg/bpf"
 )
 
 // A map of sockets. Userland puts its listener in slot 0.

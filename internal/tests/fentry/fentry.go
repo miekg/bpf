@@ -1,7 +1,7 @@
 // Package fentry attaches to the entry and the return of a kernel function.
 package fentry
 
-import "github.com/miekg/bpf/bpf"
+import "github.com/miekg/bpf"
 
 //bpf:kernel open_how
 type OpenHow struct {

@@ -8,7 +8,7 @@ import (
 	"bytes"
 	"strings"
 
-	"github.com/miekg/bpf/bpf"
+	"github.com/miekg/bpf"
 )
 
 type verb string

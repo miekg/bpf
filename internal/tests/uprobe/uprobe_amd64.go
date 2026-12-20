@@ -1,7 +1,7 @@
 // Package uprobe attaches to a function of a user-space program.
 package uprobe
 
-import "github.com/miekg/bpf/bpf"
+import "github.com/miekg/bpf"
 
 var (
 	Calls      uint64

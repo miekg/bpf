@@ -7,6 +7,8 @@
 // the code is executed as a normal Go program.
 package bpf
 
+import "syscall"
+
 // XDP is the context of an XDP program (struct xdp_md).
 type XDP struct {
 	data, dataEnd, dataMeta uint32
@@ -183,8 +185,8 @@ type LSM = Tracing
 // What a //bpf:lsm program returns to refuse the operation; 0 allows it. Any
 // other negative errno value will do as well.
 const (
-	EPERM  = -1  // operation not permitted
-	EACCES = -13 // permission denied
+	EPERM  = -1 * int(syscall.EPERM)  // operation not permitted
+	EACCES = -1 * int(syscall.EACCES) // permission denied
 )
 
 // Arg returns argument i of the traced function or tracepoint as a pointer

@@ -2,7 +2,7 @@
 // the kernel and as plain Go and compares the results, panics included.
 package global
 
-import "github.com/miekg/bpf/bpf"
+import "github.com/miekg/bpf"
 
 type Stat struct {
 	Sum   uint64

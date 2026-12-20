@@ -7,7 +7,7 @@ package socks
 import (
 	"math/bits"
 
-	"github.com/miekg/bpf/bpf"
+	"github.com/miekg/bpf"
 )
 
 // Conn names one end of a TCP connection by its ports, in host byte order.
