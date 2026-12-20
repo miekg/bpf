@@ -497,11 +497,9 @@
             	}
             	defer objs.Close()
 
-            	tp, err := objs.AttachEnter()
-            	if err != nil {
+                if err := objs.Attach(); err != nil {
             		log.Fatal("attach: ", err)
             	}
-            	defer tp.Close()
 
             	time.Sleep(5 * time.Second)
             	for pid, n := range objs.Calls.All() {
