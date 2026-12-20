@@ -25,6 +25,7 @@ import (
 	"golang.org/x/tools/go/ssa"
 	"golang.org/x/tools/go/ssa/ssautil"
 
+	"github.com/miekg/bpf"
 	"github.com/miekg/bpf/rt"
 )
 
@@ -1014,7 +1015,7 @@ func (c *compiler) compileProgram(entry *ssa.Function, p *Program) {
 	// cannot finish its check must not let the operation through.
 	c.panicResult = 0
 	if p.Type == ebpf.LSM {
-		c.panicResult = -1 // -EPERM
+		c.panicResult = int64(bpf.EPERM)
 	}
 	// Range loops become the kernel's iterator, which is a kernel
 	// function, in the program types that every kernel with the iterator
