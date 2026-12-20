@@ -182,6 +182,12 @@
         border-top: 1px solid var(--rule);
         margin-top: 0.75rem;
       }
+      .nojs {
+        margin: 0;
+        padding: 0.75rem 1rem;
+        border: 1px solid var(--rule);
+        color: var(--soft);
+      }
       .tally {
         display: flex;
         font: 0.85rem/1 var(--text);
@@ -338,18 +344,78 @@
           <figcaption>
             <strong>hello.py</strong> Python (kernel side as C)
           </figcaption>
-          <pre><code><span class="l py"><i>#!/usr/bin/env python3</i></span><span class="l py">from bcc import BPF</span><span class="l py"> </span><span class="l py">program = r<b>&quot;&quot;</b><b>&quot;</b></span><span class="l c">int hello(void *ctx) {</span><span class="l c">    bpf_trace_printk(<b>&quot;Hello, World!\n&quot;</b>);</span><span class="l c">    return 0;</span><span class="l c">}</span><span class="l py"><b>&quot;&quot;</b><b>&quot;</b></span><span class="l py"> </span><span class="l py">b = BPF(text=program)</span><span class="l py">clone = b.get_syscall_fnname(<b>&quot;clone&quot;</b>)</span><span class="l py">b.attach_kprobe(event=clone, fn_name=<b>&quot;hello&quot;</b>)</span><span class="l py">b.trace_print()</span></code></pre>
-          <div class="tally" aria-label="Lines per language, 14 in total">
-            <span class="py" style="flex: 10">Python, 10 lines</span
-            ><span class="c" style="flex: 4">C, 4 lines</span>
-          </div>
+          <script type="text/plain" class="code" data-lang="py">
+            #!/usr/bin/env python3
+            from bcc import BPF
+
+            program = r"""
+            int hello(void *ctx) {
+                bpf_trace_printk("Hello, World!\n");
+                return 0;
+            }
+            """
+
+            b = BPF(text=program)
+            clone = b.get_syscall_fnname("clone")
+            b.attach_kprobe(event=clone, fn_name="hello")
+            b.trace_print()
+          </script>
+          <noscript
+            ><p class="nojs">
+              The code is shown with JavaScript; it is also in
+              <a href="https://github.com/miekg/bpf/tree/main/examples"
+                >examples</a
+              >.
+            </p></noscript
+          >
+          <div class="tally"></div>
         </figure>
         <figure class="pane">
           <figcaption><strong>hello.go</strong> Go (2 files)</figcaption>
-          <pre><code><span class="file">hello.go, the kernel side</span><span class="l go"><i>//go:build bpf</i></span><span class="l go"> </span><span class="l go">package main</span><span class="l go"> </span><span class="l go">import <b>&quot;github.com/miekg/bpf/bpf&quot;</b></span><span class="l go"> </span><span class="l go"><i>//bpf:tracepoint syscalls/sys_enter_clone</i></span><span class="l go">func Hello(ctx *bpf.SyscallEnter) int {</span><span class="l go">	bpf.Printf(<b>&quot;Hello, World!&quot;</b>)</span><span class="l go">	return 0</span><span class="l go">}</span><span class="file">main.go, the loader</span><span class="l go"><i>//go:build !bpf</i></span><span class="l go"> </span><span class="l go">package main</span><span class="l go"> </span><span class="l go"><i>//go:generate go run github.com/miekg/bpf/cmd/go2bpf</i></span><span class="l go"> </span><span class="l go">func main() {</span><span class="l go">	objs, err := Load()</span><span class="l go">	if err != nil {</span><span class="l go">		log.Fatalf(<b>&quot;load: %+v&quot;</b>, err)</span><span class="l go">	}</span><span class="l go">	defer objs.Close()</span><span class="l go"> </span><span class="l go">	tp, err := objs.AttachHello()</span><span class="l go">	if err != nil {</span><span class="l go">		log.Fatal(<b>&quot;attach: &quot;</b>, err)</span><span class="l go">	}</span><span class="l go">	defer tp.Close()</span><span class="l go"> </span><span class="l go">	trace, _ := rt.Trace()</span><span class="l go">	io.Copy(os.Stdout, trace)</span><span class="l go">}</span></code></pre>
-          <div class="tally" aria-label="Lines per language, 33 in total">
-            <span class="go" style="flex: 33">Go, 33 lines</span>
-          </div>
+          <script type="text/plain" class="code" data-lang="go">
+            --- hello.go, the kernel side
+            //go:build bpf
+
+            package main
+
+            import "github.com/miekg/bpf/bpf"
+
+            //bpf:tracepoint syscalls/sys_enter_clone
+            func Hello(ctx *bpf.SyscallEnter) int {
+            	bpf.Printf("Hello, World!")
+            	return 0
+            }
+            --- main.go, the loader
+            //go:build !bpf
+
+            package main
+
+            //go:generate go run github.com/miekg/bpf/cmd/go2bpf
+
+            func main() {
+            	objs, err := Load()
+            	if err != nil {
+            		log.Fatalf("load: %+v", err)
+            	}
+            	defer objs.Close()
+
+            	if err := objs.AttachHello(); err != nil {
+            		log.Fatal("attach: ", err)
+            	}
+
+            	trace, _ := rt.Trace()
+            	io.Copy(os.Stdout, trace)
+            }
+          </script>
+          <noscript
+            ><p class="nojs">
+              The code is shown with JavaScript; it is also in
+              <a href="https://github.com/miekg/bpf/tree/main/examples"
+                >examples</a
+              >.
+            </p></noscript
+          >
+          <div class="tally"></div>
         </figure>
       </div>
       <p>
@@ -370,18 +436,84 @@
           <figcaption>
             <strong>count.py</strong> Python and C, plus BCC’s macros
           </figcaption>
-          <pre><code><span class="l py"><i>#!/usr/bin/env python3</i></span><span class="l py">from bcc import BPF</span><span class="l py">from time import sleep</span><span class="l py"> </span><span class="l py">program = r<b>&quot;&quot;</b><b>&quot;</b></span><span class="l c">BPF_HASH(calls, u32, u64);</span><span class="l c"> </span><span class="l c">TRACEPOINT_PROBE(raw_syscalls, sys_enter) {</span><span class="l c">    u32 pid = bpf_get_current_pid_tgid() &gt;&gt; 32;</span><span class="l c">    calls.increment(pid);</span><span class="l c">    return 0;</span><span class="l c">}</span><span class="l py"><b>&quot;&quot;</b><b>&quot;</b></span><span class="l py"> </span><span class="l py">b = BPF(text=program)</span><span class="l py">sleep(5)</span><span class="l py">for pid, n in b[<b>&quot;calls&quot;</b>].items():</span><span class="l py">    print(pid.value, n.value)</span></code></pre>
-          <div class="tally" aria-label="Lines per language, 18 in total">
-            <span class="py" style="flex: 11">Python, 11 lines</span
-            ><span class="c" style="flex: 7">C, 7 lines</span>
-          </div>
+          <script type="text/plain" class="code" data-lang="py">
+            #!/usr/bin/env python3
+            from bcc import BPF
+            from time import sleep
+
+            program = r"""
+            BPF_HASH(calls, u32, u64);
+
+            TRACEPOINT_PROBE(raw_syscalls, sys_enter) {
+                u32 pid = bpf_get_current_pid_tgid() >> 32;
+                calls.increment(pid);
+                return 0;
+            }
+            """
+
+            b = BPF(text=program)
+            sleep(5)
+            for pid, n in b["calls"].items():
+                print(pid.value, n.value)
+          </script>
+          <noscript
+            ><p class="nojs">
+              The code is shown with JavaScript; it is also in
+              <a href="https://github.com/miekg/bpf/tree/main/examples"
+                >examples</a
+              >.
+            </p></noscript
+          >
+          <div class="tally"></div>
         </figure>
         <figure class="pane">
           <figcaption><strong>count.go</strong> Go</figcaption>
-          <pre><code><span class="file">count.go, the kernel side</span><span class="l go"><i>//go:build bpf</i></span><span class="l go"> </span><span class="l go">package main</span><span class="l go"> </span><span class="l go">import <b>&quot;github.com/miekg/bpf/bpf&quot;</b></span><span class="l go"> </span><span class="l go"><i>// A Go map is a BPF hash map.</i></span><span class="l go">var calls = make(map[uint32]uint64, 8192)</span><span class="l go"> </span><span class="l go"><i>//bpf:tracepoint raw_syscalls/sys_enter</i></span><span class="l go">func enter(ctx *bpf.SyscallEnter) int {</span><span class="l go">	pid := uint32(bpf.GetCurrentPidTgid() &gt;&gt; 32)</span><span class="l go">	calls[pid]++</span><span class="l go">	return 0</span><span class="l go">}</span><span class="file">main.go, the loader</span><span class="l go">func main() {</span><span class="l go">	objs, err := Load()</span><span class="l go">	if err != nil {</span><span class="l go">		log.Fatalf(<b>&quot;load: %+v&quot;</b>, err)</span><span class="l go">	}</span><span class="l go">	defer objs.Close()</span><span class="l go"> </span><span class="l go">	tp, err := objs.AttachEnter()</span><span class="l go">	if err != nil {</span><span class="l go">		log.Fatal(<b>&quot;attach: &quot;</b>, err)</span><span class="l go">	}</span><span class="l go">	defer tp.Close()</span><span class="l go"> </span><span class="l go">	time.Sleep(5 * time.Second)</span><span class="l go">	for pid, n := range objs.Calls.All() {</span><span class="l go">		fmt.Println(pid, n)</span><span class="l go">	}</span><span class="l go">}</span></code></pre>
-          <div class="tally" aria-label="Lines per language, 33 in total">
-            <span class="go" style="flex: 33">Go, 33 lines</span>
-          </div>
+          <script type="text/plain" class="code" data-lang="go">
+            --- count.go, the kernel side
+            //go:build bpf
+
+            package main
+
+            import "github.com/miekg/bpf/bpf"
+
+            // A Go map is a BPF hash map.
+            var calls = make(map[uint32]uint64, 8192)
+
+            //bpf:tracepoint raw_syscalls/sys_enter
+            func enter(ctx *bpf.SyscallEnter) int {
+            	pid := uint32(bpf.GetCurrentPidTgid() >> 32)
+            	calls[pid]++
+            	return 0
+            }
+            --- main.go, the loader
+            func main() {
+            	objs, err := Load()
+            	if err != nil {
+            		log.Fatalf("load: %+v", err)
+            	}
+            	defer objs.Close()
+
+            	tp, err := objs.AttachEnter()
+            	if err != nil {
+            		log.Fatal("attach: ", err)
+            	}
+            	defer tp.Close()
+
+            	time.Sleep(5 * time.Second)
+            	for pid, n := range objs.Calls.All() {
+            		fmt.Println(pid, n)
+            	}
+            }
+          </script>
+          <noscript
+            ><p class="nojs">
+              The code is shown with JavaScript; it is also in
+              <a href="https://github.com/miekg/bpf/tree/main/examples"
+                >examples</a
+              >.
+            </p></noscript
+          >
+          <div class="tally"></div>
         </figure>
       </div>
       <p>
@@ -495,49 +627,105 @@
       <p>
         The kernel side can import any package for its constants and types:
         <code>math.MaxUint32</code>, <code>syscall.AF_INET</code> and
-        <code>time.Second</code> are numbers by the time the compiler sees
-        them. Of the functions, these exist, because the compiler turns each
-        into instructions itself. Calling anything else is a compile error.
+        <code>time.Second</code> are numbers by the time the compiler sees them.
+        Of the functions, these exist, because the compiler turns each into
+        instructions itself. Calling anything else is a compile error.
       </p>
       <table class="std">
         <tbody>
           <tr>
             <th scope="row">builtins</th>
-            <td><code>len</code>, <code>cap</code>, <code>copy</code>, <code>min</code>, <code>max</code>, <code>delete</code>, <code>print</code>, <code>println</code></td>
+            <td>
+              <code>len</code>, <code>cap</code>, <code>copy</code>,
+              <code>min</code>, <code>max</code>, <code>delete</code>,
+              <code>print</code>, <code>println</code>
+            </td>
           </tr>
           <tr>
             <th scope="row"><code>unsafe</code></th>
-            <td><code>unsafe.Pointer</code>, <code>unsafe.Sizeof</code>, <code>unsafe.Offsetof</code></td>
+            <td>
+              <code>unsafe.Pointer</code>, <code>unsafe.Sizeof</code>,
+              <code>unsafe.Offsetof</code>
+            </td>
           </tr>
           <tr>
             <th scope="row"><code>encoding/binary</code></th>
-            <td><code>binary.BigEndian.Uint16</code>, <code>binary.BigEndian.Uint32</code>, <code>binary.BigEndian.Uint64</code>, <code>binary.BigEndian.PutUint16</code>, <code>binary.BigEndian.PutUint32</code>, <code>binary.BigEndian.PutUint64</code>; <code>binary.LittleEndian.Uint16</code>, <code>binary.LittleEndian.Uint32</code>, <code>binary.LittleEndian.Uint64</code>, <code>binary.LittleEndian.PutUint16</code>, <code>binary.LittleEndian.PutUint32</code>, <code>binary.LittleEndian.PutUint64</code></td>
+            <td>
+              <code>binary.BigEndian.Uint16</code>,
+              <code>binary.BigEndian.Uint32</code>,
+              <code>binary.BigEndian.Uint64</code>,
+              <code>binary.BigEndian.PutUint16</code>,
+              <code>binary.BigEndian.PutUint32</code>,
+              <code>binary.BigEndian.PutUint64</code>;
+              <code>binary.LittleEndian.Uint16</code>,
+              <code>binary.LittleEndian.Uint32</code>,
+              <code>binary.LittleEndian.Uint64</code>,
+              <code>binary.LittleEndian.PutUint16</code>,
+              <code>binary.LittleEndian.PutUint32</code>,
+              <code>binary.LittleEndian.PutUint64</code>
+            </td>
           </tr>
           <tr>
             <th scope="row"><code>math/bits</code></th>
-            <td><code>bits.ReverseBytes</code> for 16, 32 and 64 bits; <code>bits.OnesCount</code>, <code>bits.Len</code>, <code>bits.LeadingZeros</code>, <code>bits.TrailingZeros</code>, <code>bits.RotateLeft</code>, each also for 8, 16, 32 and 64 bits; <code>bits.Add</code>, <code>bits.Sub</code>, also for 32 and 64 bits</td>
+            <td>
+              <code>bits.ReverseBytes</code> for 16, 32 and 64 bits;
+              <code>bits.OnesCount</code>, <code>bits.Len</code>,
+              <code>bits.LeadingZeros</code>, <code>bits.TrailingZeros</code>,
+              <code>bits.RotateLeft</code>, each also for 8, 16, 32 and 64 bits;
+              <code>bits.Add</code>, <code>bits.Sub</code>, also for 32 and 64
+              bits
+            </td>
           </tr>
           <tr>
-            <th scope="row"><code>math/rand</code>, <code>math/rand/v2</code></th>
+            <th scope="row">
+              <code>math/rand</code>, <code>math/rand/v2</code>
+            </th>
             <td><code>rand.Uint32</code></td>
           </tr>
           <tr>
             <th scope="row"><code>strings</code></th>
-            <td><code>strings.HasPrefix</code>, <code>strings.HasSuffix</code>, <code>strings.Index</code>, <code>strings.IndexByte</code>, <code>strings.LastIndexByte</code>, <code>strings.Contains</code>, <code>strings.Compare</code>, <code>strings.EqualFold</code>, <code>strings.Cut</code>, <code>strings.TrimPrefix</code>, <code>strings.TrimSuffix</code>, <code>strings.TrimSpace</code></td>
+            <td>
+              <code>strings.HasPrefix</code>, <code>strings.HasSuffix</code>,
+              <code>strings.Index</code>, <code>strings.IndexByte</code>,
+              <code>strings.LastIndexByte</code>, <code>strings.Contains</code>,
+              <code>strings.Compare</code>, <code>strings.EqualFold</code>,
+              <code>strings.Cut</code>, <code>strings.TrimPrefix</code>,
+              <code>strings.TrimSuffix</code>, <code>strings.TrimSpace</code>
+            </td>
           </tr>
           <tr>
             <th scope="row"><code>bytes</code></th>
-            <td><code>bytes.Equal</code>, <code>bytes.HasPrefix</code>, <code>bytes.HasSuffix</code>, <code>bytes.Index</code>, <code>bytes.IndexByte</code>, <code>bytes.LastIndexByte</code>, <code>bytes.Contains</code>, <code>bytes.Compare</code>, <code>bytes.EqualFold</code>, <code>bytes.Cut</code>, <code>bytes.TrimPrefix</code>, <code>bytes.TrimSuffix</code>, <code>bytes.TrimSpace</code></td>
+            <td>
+              <code>bytes.Equal</code>, <code>bytes.HasPrefix</code>,
+              <code>bytes.HasSuffix</code>, <code>bytes.Index</code>,
+              <code>bytes.IndexByte</code>, <code>bytes.LastIndexByte</code>,
+              <code>bytes.Contains</code>, <code>bytes.Compare</code>,
+              <code>bytes.EqualFold</code>, <code>bytes.Cut</code>,
+              <code>bytes.TrimPrefix</code>, <code>bytes.TrimSuffix</code>,
+              <code>bytes.TrimSpace</code>
+            </td>
           </tr>
           <tr>
             <th scope="row"><code>sync/atomic</code></th>
-            <td><code>atomic.Add</code>, <code>atomic.And</code>, <code>atomic.Or</code>, <code>atomic.Load</code>, <code>atomic.Store</code>, <code>atomic.Swap</code>, <code>atomic.CompareAndSwap</code>, each for <code>Int32</code>, <code>Int64</code>, <code>Uint32</code>, <code>Uint64</code> and <code>Uintptr</code>; and the types <code>atomic.Int32</code>, <code>atomic.Int64</code>, <code>atomic.Uint32</code>, <code>atomic.Uint64</code>, <code>atomic.Uintptr</code> with the methods <code>Add</code>, <code>And</code>, <code>Or</code>, <code>Load</code>, <code>Store</code>, <code>Swap</code>, <code>CompareAndSwap</code></td>
+            <td>
+              <code>atomic.Add</code>, <code>atomic.And</code>,
+              <code>atomic.Or</code>, <code>atomic.Load</code>,
+              <code>atomic.Store</code>, <code>atomic.Swap</code>,
+              <code>atomic.CompareAndSwap</code>, each for <code>Int32</code>,
+              <code>Int64</code>, <code>Uint32</code>, <code>Uint64</code> and
+              <code>Uintptr</code>; and the types <code>atomic.Int32</code>,
+              <code>atomic.Int64</code>, <code>atomic.Uint32</code>,
+              <code>atomic.Uint64</code>, <code>atomic.Uintptr</code> with the
+              methods <code>Add</code>, <code>And</code>, <code>Or</code>,
+              <code>Load</code>, <code>Store</code>, <code>Swap</code>,
+              <code>CompareAndSwap</code>
+            </td>
           </tr>
         </tbody>
       </table>
       <p>
-        Not there: <code>fmt</code> (there is <code>bpf.Printf</code>),
-        anything that makes a new string such as <code>strings.Split</code>,
+        Not there: <code>fmt</code> (there is <code>bpf.Printf</code>), anything
+        that makes a new string such as <code>strings.Split</code>,
         <code>strings.Builder</code> and <code>strconv</code>,
         <code>sort</code>, <code>errors</code>, <code>time.Now</code> (there is
         <code>bpf.KtimeGetNs</code>), <code>sync.Mutex</code>, and floating
@@ -580,5 +768,105 @@ sudo ./hello</pre>
         <a href="https://miek.nl/tags/bpf/">miek.nl</a>.
       </p>
     </footer>
+    <script>
+      // The code on this page is plain text, in the <script type="text/plain"
+      // class="code"> elements: edit it there as you would in a file. This
+      // turns each of them into the coloured lines, and counts the lines for
+      // the bar underneath.
+      //
+      //   data-lang="py"   Python; what is between r""" and """ is C
+      //   data-lang="go"   Go; a line "--- name" starts a new file
+      (function () {
+        var names = { py: "Python", c: "C", go: "Go" };
+        var comment = { py: "#", c: "//", go: "//" };
+
+        // line puts the text in a span, comments in <i> and strings in <b>.
+        function line(text, lang) {
+          var span = document.createElement("span");
+          span.className = "l " + lang;
+          var plain = "";
+          function flush() {
+            if (plain) span.append(plain);
+            plain = "";
+          }
+          function mark(tag, s) {
+            flush();
+            var el = document.createElement(tag);
+            el.textContent = s;
+            span.append(el);
+          }
+          for (var i = 0; i < text.length;) {
+            var ch = text[i];
+            if (text.startsWith(comment[lang], i)) {
+              mark("i", text.slice(i));
+              break;
+            }
+            if (ch === '"' || ch === "`" || (ch === "'" && lang === "py")) {
+              var end = i + 1;
+              if (text.startsWith('"""', i)) end = i + 3;
+              else {
+                while (end < text.length && text[end] !== ch)
+                  end += text[end] === "\\" ? 2 : 1;
+                end++;
+              }
+              mark("b", text.slice(i, end));
+              i = end;
+              continue;
+            }
+            plain += ch;
+            i++;
+          }
+          flush();
+          if (!text) span.textContent = " "; // an empty line keeps its height
+          return span;
+        }
+
+        document.querySelectorAll("script.code").forEach(function (src) {
+          var lang = src.dataset.lang;
+          var code = document.createElement("code");
+          var count = {};
+          var inC = false;
+          src.textContent
+            .replace(/^\n|\s+$/g, "")
+            .split("\n")
+            .forEach(function (text) {
+              if (lang === "go" && text.startsWith("--- ")) {
+                var file = document.createElement("span");
+                file.className = "file";
+                file.textContent = text.slice(4);
+                code.append(file);
+                return;
+              }
+              var l = lang;
+              if (lang === "py") {
+                if (inC && text.startsWith('"""')) inC = false;
+                if (inC) l = "c";
+                if (/r"""\s*$/.test(text)) inC = true;
+              }
+              count[l] = (count[l] || 0) + 1;
+              code.append(line(text, l));
+            });
+          var pre = document.createElement("pre");
+          pre.append(code);
+          src.replaceWith(pre);
+
+          var tally = pre.parentNode.querySelector(".tally");
+          if (!tally) return;
+          var total = 0;
+          Object.keys(count).forEach(function (l) {
+            var part = document.createElement("span");
+            part.className = l;
+            part.style.flex = count[l];
+            part.textContent = names[l] + ", " + count[l] + " lines";
+            tally.append(part);
+            total += count[l];
+          });
+          tally.setAttribute(
+            "aria-label",
+            "Lines per language, " + total + " in total",
+          );
+        });
+      })();
+    </script>
   </body>
 </html>

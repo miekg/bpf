@@ -6,6 +6,7 @@ package main
 
 import (
 	"fmt"
+	"io"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
@@ -75,7 +76,28 @@ func Load() (*Objects, error) {
 	return o, nil
 }
 
-// Close unloads everything and closes the channels.
+// Attach attaches every program whose //bpf: directive says where it goes:
+// tracepoints, kernel functions, security hooks and the like. They stay
+// attached until Close. If one cannot be attached, Attach stops there and
+// says which; the ones before it stay attached until Close.
+func (o *Objects) Attach() error {
+	for _, a := range []struct {
+		name   string
+		attach func() (io.Closer, error)
+	}{
+		{"execve", func() (io.Closer, error) { return o.AttachExecve() }},
+	} {
+		l, err := a.attach()
+		if err != nil {
+			return fmt.Errorf("attach %s: %w", a.name, err)
+		}
+		o.closes = append(o.closes, l.Close)
+	}
+	return nil
+}
+
+// Close detaches what Attach attached, unloads everything and closes the
+// channels.
 func (o *Objects) Close() error {
 	for _, c := range o.closes {
 		c()
@@ -119,8 +141,8 @@ func bpfSpec() (*ebpf.CollectionSpec, error) {
 // execveRelos lists the instructions of execve that add the offset of a kernel
 // struct field or call a kernel function.
 var execveRelos = []rt.Relo{
-	{Insn: 53, Fields: []rt.FieldRef{{Struct: "task_struct", Member: "real_parent", Size: 8}}},
-	{Insn: 61, Fields: []rt.FieldRef{{Struct: "task_struct", Member: "tgid", Size: 4}}},
+	{Insn: 50, Fields: []rt.FieldRef{{Struct: "task_struct", Member: "real_parent", Size: 8}}},
+	{Insn: 57, Fields: []rt.FieldRef{{Struct: "task_struct", Member: "tgid", Size: 4}}},
 }
 
 // execveFuncs names the functions in execveInsns, by instruction index.
@@ -134,18 +156,18 @@ var execveLines = []rt.Line{
 	{Insn: 0, File: "probe.go", Line: 30, Text: "func execve(ctx *bpf.SyscallEnter) int {"},
 	{Insn: 1, File: "probe.go", Line: 31, Text: "atomic.AddUint64(&total, 1)"},
 	{Insn: 4, File: "probe.go", Line: 32, Text: "uid := uint32(bpf.GetCurrentUidGid())"},
-	{Insn: 9, File: "probe.go", Line: 33, Text: "execs[uid]++"},
-	{Insn: 27, File: "probe.go", Line: 34, Text: "if quiet {"},
-	{Insn: 30, File: "probe.go", Line: 35, Text: "return 0"},
-	{Insn: 32, File: "probe.go", Line: 38, Text: "var ev Event"},
-	{Insn: 44, File: "probe.go", Line: 39, Text: "ev.Pid = uint32(bpf.GetCurrentPidTgid() >> 32)"},
-	{Insn: 49, File: "probe.go", Line: 40, Text: "ev.PPid = uint32(bpf.CurrentTask[task]().RealParent.Tgid)"},
-	{Insn: 71, File: "probe.go", Line: 41, Text: "ev.Uid = uid"},
-	{Insn: 73, File: "probe.go", Line: 42, Text: "bpf.GetCurrentComm(&ev.Comm)"},
-	{Insn: 78, File: "probe.go", Line: 43, Text: "bpf.ProbeReadUserStr(&ev.File, ctx.Args[0])"},
-	{Insn: 85, File: "probe.go", Line: 44, Text: "select {"},
-	{Insn: 97, File: "probe.go", Line: 49, Text: "return 0"},
-	{Insn: 99, File: "probe.go", Line: 47, Text: "atomic.AddUint64(&lost, 1)"},
+	{Insn: 7, File: "probe.go", Line: 33, Text: "execs[uid]++"},
+	{Insn: 25, File: "probe.go", Line: 34, Text: "if quiet {"},
+	{Insn: 28, File: "probe.go", Line: 35, Text: "return 0"},
+	{Insn: 30, File: "probe.go", Line: 38, Text: "var ev Event"},
+	{Insn: 42, File: "probe.go", Line: 39, Text: "ev.Pid = uint32(bpf.GetCurrentPidTgid() >> 32)"},
+	{Insn: 47, File: "probe.go", Line: 40, Text: "ev.PPid = uint32(bpf.CurrentTask[task]().RealParent.Tgid)"},
+	{Insn: 67, File: "probe.go", Line: 41, Text: "ev.Uid = uid"},
+	{Insn: 69, File: "probe.go", Line: 42, Text: "bpf.GetCurrentComm(&ev.Comm)"},
+	{Insn: 74, File: "probe.go", Line: 43, Text: "bpf.ProbeReadUserStr(&ev.File, ctx.Args[0])"},
+	{Insn: 80, File: "probe.go", Line: 44, Text: "select {"},
+	{Insn: 91, File: "probe.go", Line: 49, Text: "return 0"},
+	{Insn: 93, File: "probe.go", Line: 47, Text: "atomic.AddUint64(&lost, 1)"},
 }
 
 // execveInsns is func execve compiled to eBPF.
@@ -162,9 +184,7 @@ func execveInsns() asm.Instructions {
 
 		// probe.go:32: uid := uint32(bpf.GetCurrentUidGid())
 		{OpCode: 0x85, Constant: 15},                          // Call FnGetCurrentUidGid
-		{OpCode: 0xbf, Dst: asm.R8},                           // MovReg dst: r8 src: r0
-		{OpCode: 0xbf, Dst: asm.R1, Src: asm.R8},              // MovReg dst: r1 src: r8
-		{OpCode: 0xbc, Dst: asm.R1, Src: asm.R1},              // MovReg32 dst: r1 src: r1
+		{OpCode: 0xbc, Dst: asm.R1},                           // MovReg32 dst: r1 src: r0
 		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R1, Offset: -8}, // StXMemDW dst: rfp src: r1 off: -8 imm: 0
 
 		// probe.go:33: execs[uid]++
@@ -219,17 +239,15 @@ func execveInsns() asm.Instructions {
 
 		// probe.go:40: ev.PPid = uint32(bpf.CurrentTask[task]().RealParent.Tgid)
 		{OpCode: 0x85, Constant: 35},                            // Call FnGetCurrentTask
-		{OpCode: 0xbf, Dst: asm.R8},                             // MovReg dst: r8 src: r0
 		{OpCode: 0x7a, Dst: asm.R10, Offset: -16},               // StMemDW dst: rfp src: r0 off: -16 imm: 0
-		{OpCode: 0xbf, Dst: asm.R3, Src: asm.R8},                // MovReg dst: r3 src: r8
+		{OpCode: 0xbf, Dst: asm.R3},                             // MovReg dst: r3 src: r0
 		{OpCode: 0x7, Dst: asm.R3},                              // AddImm dst: r3 imm: 0
 		{OpCode: 0xbf, Dst: asm.R1, Src: asm.R10},               // MovReg dst: r1 src: rfp
 		{OpCode: 0x7, Dst: asm.R1, Constant: -16},               // AddImm dst: r1 imm: -16
 		{OpCode: 0xb7, Dst: asm.R2, Constant: 8},                // MovImm dst: r2 imm: 8
 		{OpCode: 0x85, Constant: 113},                           // Call FnProbeReadKernel
-		{OpCode: 0x79, Dst: asm.R8, Src: asm.R10, Offset: -16},  // LdXMemDW dst: r8 src: rfp off: -16 imm: 0
+		{OpCode: 0x79, Dst: asm.R3, Src: asm.R10, Offset: -16},  // LdXMemDW dst: r3 src: rfp off: -16 imm: 0
 		{OpCode: 0x7a, Dst: asm.R10, Offset: -16},               // StMemDW dst: rfp src: r0 off: -16 imm: 0
-		{OpCode: 0xbf, Dst: asm.R3, Src: asm.R8},                // MovReg dst: r3 src: r8
 		{OpCode: 0x7, Dst: asm.R3},                              // AddImm dst: r3 imm: 0
 		{OpCode: 0xbf, Dst: asm.R1, Src: asm.R10},               // MovReg dst: r1 src: rfp
 		{OpCode: 0x7, Dst: asm.R1, Constant: -16},               // AddImm dst: r1 imm: -16
@@ -253,11 +271,10 @@ func execveInsns() asm.Instructions {
 		{OpCode: 0x7b, Dst: asm.R10, Offset: -16},  // StXMemDW dst: rfp src: r0 off: -16 imm: 0
 
 		// probe.go:43: bpf.ProbeReadUserStr(&ev.File, ctx.Args[0])
-		{OpCode: 0x79, Dst: asm.R8, Src: asm.R9, Offset: 16}, // LdXMemDW dst: r8 src: r9 off: 16 imm: 0
+		{OpCode: 0x79, Dst: asm.R3, Src: asm.R9, Offset: 16}, // LdXMemDW dst: r3 src: r9 off: 16 imm: 0
 		{OpCode: 0xbf, Dst: asm.R1, Src: asm.R10},            // MovReg dst: r1 src: rfp
 		{OpCode: 0x7, Dst: asm.R1, Constant: -84},            // AddImm dst: r1 imm: -84
 		{OpCode: 0xb7, Dst: asm.R2, Constant: 64},            // MovImm dst: r2 imm: 64
-		{OpCode: 0xbf, Dst: asm.R3, Src: asm.R8},             // MovReg dst: r3 src: r8
 		{OpCode: 0x85, Constant: 114},                        // Call FnProbeReadUserStr
 		{OpCode: 0x7b, Dst: asm.R10, Offset: -16},            // StXMemDW dst: rfp src: r0 off: -16 imm: 0
 
@@ -272,8 +289,7 @@ func execveInsns() asm.Instructions {
 		{OpCode: 0xb7, Constant: -1},                                                             // MovImm dst: r0 imm: -1
 		asm.Instruction{OpCode: 0x7b, Dst: asm.R10, Offset: -16}.WithSymbol("execve.L3"),         // StXMemDW dst: rfp src: r0 off: -16 imm: 0
 		{OpCode: 0x7a, Dst: asm.R10, Offset: -8},                                                 // StMemDW dst: rfp src: r0 off: -8 imm: 0
-		{OpCode: 0x79, Dst: asm.R1, Src: asm.R10, Offset: -16},                                   // LdXMemDW dst: r1 src: rfp off: -16 imm: 0
-		asm.Instruction{OpCode: 0x55, Dst: asm.R1, Offset: -1}.WithReference("execve.b4"),        // JNEImm dst: r1 off: -1 imm: 0 <execve.b4>
+		asm.Instruction{OpCode: 0x55, Offset: -1}.WithReference("execve.b4"),                     // JNEImm dst: r0 off: -1 imm: 0 <execve.b4>
 
 		// probe.go:49: return 0
 		asm.Instruction{OpCode: 0xb7}.WithSymbol("execve.b3"), // MovImm dst: r0 imm: 0

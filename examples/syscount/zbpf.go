@@ -6,6 +6,7 @@ package main
 
 import (
 	"fmt"
+	"io"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
@@ -59,7 +60,28 @@ func Load() (*Objects, error) {
 	return o, nil
 }
 
-// Close unloads everything and closes the channels.
+// Attach attaches every program whose //bpf: directive says where it goes:
+// tracepoints, kernel functions, security hooks and the like. They stay
+// attached until Close. If one cannot be attached, Attach stops there and
+// says which; the ones before it stay attached until Close.
+func (o *Objects) Attach() error {
+	for _, a := range []struct {
+		name   string
+		attach func() (io.Closer, error)
+	}{
+		{"enter", func() (io.Closer, error) { return o.AttachEnter() }},
+	} {
+		l, err := a.attach()
+		if err != nil {
+			return fmt.Errorf("attach %s: %w", a.name, err)
+		}
+		o.closes = append(o.closes, l.Close)
+	}
+	return nil
+}
+
+// Close detaches what Attach attached, unloads everything and closes the
+// channels.
 func (o *Objects) Close() error {
 	for _, c := range o.closes {
 		c()
@@ -102,7 +124,7 @@ func bpfSpec() (*ebpf.CollectionSpec, error) {
 // struct field or call a kernel function.
 var enterRelos = []rt.Relo{
 	{Insn: 3, Fields: []rt.FieldRef{{Struct: "task_struct", Member: "tgid", Size: 4}}, Offset: true},
-	{Insn: 35, Fields: []rt.FieldRef{{Struct: "task_struct", Member: "comm", Size: 16}}},
+	{Insn: 33, Fields: []rt.FieldRef{{Struct: "task_struct", Member: "comm", Size: 16}}},
 }
 
 // enterFuncs names the functions in enterInsns, by instruction index.
@@ -116,14 +138,14 @@ var enterLines = []rt.Line{
 	{Insn: 0, File: "probe.go", Line: 35, Text: "func enter(ctx *bpf.Tracing) int {"},
 	{Insn: 1, File: "probe.go", Line: 36, Text: "t := bpf.CurrentTask[task]()"},
 	{Insn: 3, File: "probe.go", Line: 37, Text: "pid := uint32(t.Tgid)"},
-	{Insn: 9, File: "probe.go", Line: 38, Text: "if pid == ignore {"},
-	{Insn: 13, File: "probe.go", Line: 39, Text: "return 0"},
-	{Insn: 15, File: "probe.go", Line: 41, Text: "atomic.AddUint64(&total, 1)"},
-	{Insn: 18, File: "probe.go", Line: 43, Text: "if s := calls[pid]; s != nil {"},
-	{Insn: 25, File: "probe.go", Line: 44, Text: "s.Calls++"},
-	{Insn: 28, File: "probe.go", Line: 45, Text: "return 0"},
-	{Insn: 30, File: "probe.go", Line: 47, Text: "calls[pid] = &Stat{Calls: 1, Comm: t.Comm}"},
-	{Insn: 51, File: "probe.go", Line: 48, Text: "return 0"},
+	{Insn: 8, File: "probe.go", Line: 38, Text: "if pid == ignore {"},
+	{Insn: 11, File: "probe.go", Line: 39, Text: "return 0"},
+	{Insn: 13, File: "probe.go", Line: 41, Text: "atomic.AddUint64(&total, 1)"},
+	{Insn: 16, File: "probe.go", Line: 43, Text: "if s := calls[pid]; s != nil {"},
+	{Insn: 23, File: "probe.go", Line: 44, Text: "s.Calls++"},
+	{Insn: 26, File: "probe.go", Line: 45, Text: "return 0"},
+	{Insn: 28, File: "probe.go", Line: 47, Text: "calls[pid] = &Stat{Calls: 1, Comm: t.Comm}"},
+	{Insn: 49, File: "probe.go", Line: 48, Text: "return 0"},
 }
 
 // enterInsns is func enter compiled to eBPF.
@@ -141,14 +163,12 @@ func enterInsns() asm.Instructions {
 		{OpCode: 0x61, Dst: asm.R8, Src: asm.R9},              // LdXMemW dst: r8 src: r9 off: 0 imm: 0
 		{OpCode: 0x67, Dst: asm.R8, Constant: 32},             // LShImm dst: r8 imm: 32
 		{OpCode: 0xc7, Dst: asm.R8, Constant: 32},             // ArShImm dst: r8 imm: 32
-		{OpCode: 0xbf, Dst: asm.R1, Src: asm.R8},              // MovReg dst: r1 src: r8
-		{OpCode: 0xbc, Dst: asm.R1, Src: asm.R1},              // MovReg32 dst: r1 src: r1
+		{OpCode: 0xbc, Dst: asm.R1, Src: asm.R8},              // MovReg32 dst: r1 src: r8
 		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R1, Offset: -8}, // StXMemDW dst: rfp src: r1 off: -8 imm: 0
 
 		// probe.go:38: if pid == ignore {
 		asm.Instruction{OpCode: 0x18, Src: asm.PseudoMapValue}.WithReference("pkgdata"), // LoadMapValue dst: r0, fd: 0 off: 0 <pkgdata>
-		{OpCode: 0x61, Dst: asm.R8},                                                                   // LdXMemW dst: r8 src: r0 off: 0 imm: 0
-		{OpCode: 0x79, Dst: asm.R1, Src: asm.R10, Offset: -8},                                         // LdXMemDW dst: r1 src: rfp off: -8 imm: 0
+		{OpCode: 0x61, Dst: asm.R8}, // LdXMemW dst: r8 src: r0 off: 0 imm: 0
 		asm.Instruction{OpCode: 0x5d, Dst: asm.R1, Src: asm.R8, Offset: -1}.WithReference("enter.b2"), // JNEReg dst: r1 off: -1 src: r8 <enter.b2>
 
 		// probe.go:39: return 0

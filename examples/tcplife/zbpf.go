@@ -65,7 +65,8 @@ func Load() (*Objects, error) {
 	return o, nil
 }
 
-// Close unloads everything and closes the channels.
+// Close detaches what Attach attached, unloads everything and closes the
+// channels.
 func (o *Objects) Close() error {
 	for _, c := range o.closes {
 		c()
@@ -105,7 +106,7 @@ func bpfSpec() (*ebpf.CollectionSpec, error) {
 // lifeFuncs names the functions in lifeInsns, by instruction index.
 var lifeFuncs = []rt.Func{
 	{Insn: 0, Name: "life", Params: []rt.Param{{Name: "ctx", Pointer: true}}},
-	{Insn: 102, Name: "key", Params: []rt.Param{{Name: "results", Pointer: true, Size: 48}, {Name: "ctx", Pointer: true}}},
+	{Insn: 101, Name: "key", Params: []rt.Param{{Name: "results", Pointer: true, Size: 48}, {Name: "ctx", Pointer: true}}},
 }
 
 // lifeLines maps the instructions of lifeInsns to source lines. The kernel
@@ -131,17 +132,17 @@ var lifeLines = []rt.Line{
 	{Insn: 79, File: "probe.go", Line: 67, Text: "Received: ctx.BytesReceived,"},
 	{Insn: 81, File: "probe.go", Line: 68, Text: "Ns:       bpf.KtimeGetNs() - start,"},
 	{Insn: 86, File: "probe.go", Line: 70, Text: "select {"},
-	{Insn: 98, File: "probe.go", Line: 73, Text: "atomic.AddUint64(&lost, 1)"},
-	{Insn: 102, File: "probe.go", Line: 29, Text: "func key(ctx *bpf.SockOps) Conn {"},
-	{Insn: 104, File: "probe.go", Line: 30, Text: "c := Conn{"},
-	{Insn: 116, File: "probe.go", Line: 31, Text: "Family:     ctx.Family,"},
-	{Insn: 118, File: "probe.go", Line: 32, Text: "LocalPort:  ctx.LocalPort,"},
-	{Insn: 120, File: "probe.go", Line: 33, Text: "RemotePort: bits.ReverseBytes32(ctx.RemotePort), // the kernel has it in network byte order"},
-	{Insn: 123, File: "probe.go", Line: 30, Text: "c := Conn{"},
-	{Insn: 135, File: "probe.go", Line: 35, Text: "if c.Family == afInet {"},
-	{Insn: 137, File: "probe.go", Line: 36, Text: "c.Local[0], c.Remote[0] = ctx.LocalIP4, ctx.RemoteIP4"},
-	{Insn: 141, File: "probe.go", Line: 40, Text: "return c"},
-	{Insn: 178, File: "probe.go", Line: 38, Text: "c.Local, c.Remote = ctx.LocalIP6, ctx.RemoteIP6"},
+	{Insn: 97, File: "probe.go", Line: 73, Text: "atomic.AddUint64(&lost, 1)"},
+	{Insn: 101, File: "probe.go", Line: 29, Text: "func key(ctx *bpf.SockOps) Conn {"},
+	{Insn: 103, File: "probe.go", Line: 30, Text: "c := Conn{"},
+	{Insn: 115, File: "probe.go", Line: 31, Text: "Family:     ctx.Family,"},
+	{Insn: 117, File: "probe.go", Line: 32, Text: "LocalPort:  ctx.LocalPort,"},
+	{Insn: 119, File: "probe.go", Line: 33, Text: "RemotePort: bits.ReverseBytes32(ctx.RemotePort), // the kernel has it in network byte order"},
+	{Insn: 122, File: "probe.go", Line: 30, Text: "c := Conn{"},
+	{Insn: 134, File: "probe.go", Line: 35, Text: "if c.Family == afInet {"},
+	{Insn: 136, File: "probe.go", Line: 36, Text: "c.Local[0], c.Remote[0] = ctx.LocalIP4, ctx.RemoteIP4"},
+	{Insn: 140, File: "probe.go", Line: 40, Text: "return c"},
+	{Insn: 177, File: "probe.go", Line: 38, Text: "c.Local, c.Remote = ctx.LocalIP6, ctx.RemoteIP6"},
 }
 
 // lifeInsns is func life compiled to eBPF.
@@ -283,8 +284,7 @@ func lifeInsns() asm.Instructions {
 		{OpCode: 0xb7, Constant: -1},                                                             // MovImm dst: r0 imm: -1
 		asm.Instruction{OpCode: 0x7b, Dst: asm.R10, Offset: -72}.WithSymbol("life.L5"),           // StXMemDW dst: rfp src: r0 off: -72 imm: 0
 		{OpCode: 0x7a, Dst: asm.R10, Offset: -64},                                                // StMemDW dst: rfp src: r0 off: -64 imm: 0
-		{OpCode: 0x79, Dst: asm.R1, Src: asm.R10, Offset: -72},                                   // LdXMemDW dst: r1 src: rfp off: -72 imm: 0
-		asm.Instruction{OpCode: 0x15, Dst: asm.R1, Offset: -1}.WithReference("life.b1"),          // JEqImm dst: r1 off: -1 imm: 0 <life.b1>
+		asm.Instruction{OpCode: 0x15, Offset: -1}.WithReference("life.b1"),                       // JEqImm dst: r0 off: -1 imm: 0 <life.b1>
 
 		// probe.go:73: atomic.AddUint64(&lost, 1)
 		asm.Instruction{OpCode: 0xb7, Dst: asm.R1, Constant: 1}.WithSymbol("life.b10"),  // MovImm dst: r1 imm: 1
@@ -328,11 +328,11 @@ func lifeInsns() asm.Instructions {
 		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R5, Offset: -56},  // StXMemDW dst: rfp src: r5 off: -56 imm: 0
 		{OpCode: 0x79, Dst: asm.R5, Src: asm.R10, Offset: -96},  // LdXMemDW dst: r5 src: rfp off: -96 imm: 0
 		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R5, Offset: -48},  // StXMemDW dst: rfp src: r5 off: -48 imm: 0
-		{OpCode: 0x79, Dst: asm.R5, Src: asm.R10, Offset: -88},  // LdXMemDW dst: r5 src: rfp off: -88 imm: 0
+		{OpCode: 0xb7, Dst: asm.R5},                             // MovImm dst: r5 imm: 0
 		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R5, Offset: -40},  // StXMemDW dst: rfp src: r5 off: -40 imm: 0
-		{OpCode: 0x79, Dst: asm.R5, Src: asm.R10, Offset: -80},  // LdXMemDW dst: r5 src: rfp off: -80 imm: 0
+		{OpCode: 0xb7, Dst: asm.R5},                             // MovImm dst: r5 imm: 0
 		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R5, Offset: -32},  // StXMemDW dst: rfp src: r5 off: -32 imm: 0
-		{OpCode: 0x79, Dst: asm.R5, Src: asm.R10, Offset: -72},  // LdXMemDW dst: r5 src: rfp off: -72 imm: 0
+		{OpCode: 0xb7, Dst: asm.R5},                             // MovImm dst: r5 imm: 0
 		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R5, Offset: -24},  // StXMemDW dst: rfp src: r5 off: -24 imm: 0
 		{OpCode: 0x61, Dst: asm.R5, Src: asm.R10, Offset: -64},  // LdXMemW dst: r5 src: rfp off: -64 imm: 0
 		{OpCode: 0x63, Dst: asm.R10, Src: asm.R5, Offset: -16},  // StXMemW dst: rfp src: r5 off: -16 imm: 0

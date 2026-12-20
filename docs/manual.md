@@ -95,11 +95,9 @@ func main() {
 	}
 	defer objs.Close()
 
-	tp, err := objs.AttachExecve()
-	if err != nil {
+	if err := objs.Attach(); err != nil { // the directive says where
 		log.Fatal(err)
 	}
-	defer tp.Close()
 
 	for ev := range objs.Events {
 		fmt.Println(ev.Pid, string(ev.Comm[:]))
@@ -122,9 +120,14 @@ its instructions, and:
 - `Load() (*Objects, error)` loads everything into the kernel.
 - `Objects` has one field per kernel-side map, channel, variable and program, named after it with the first
   letter capitalised.
-- `Objects.Close()` unloads everything.
-- An `AttachX` method for each program `x`. Its parameters depend on the program type; see section 2. Close
-  the returned link to detach.
+- `Objects.Attach()` attaches every program whose directive already says where it goes: tracepoints, kernel
+  functions, security hooks, kprobes, and the others whose method in section 2 is `AttachX()` without
+  parameters. In a package with twenty such programs this is the one call to make. It stops at the first
+  program that cannot be attached and says which.
+- An `AttachX` method for each program `x`, for attaching one at a time, and for the programs that have to
+  be told where: an XDP program an interface, a cgroup program a cgroup, a socket filter a socket. Its
+  parameters depend on the program type; see section 2. Close the returned link to detach.
+- `Objects.Close()` detaches what `Attach` attached and unloads everything.
 
 Regenerate after every change to the kernel side.
 

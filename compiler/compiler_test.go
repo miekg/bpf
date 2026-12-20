@@ -849,7 +849,8 @@ func TestKernelGen(t *testing.T) {
 	for _, bad := range []struct{ want, msg string }{
 		{"no_such_struct", "no struct or union named no_such_struct"},
 		{"task_struct:nope", "has no field nope"},
-		{"task_struct:thread", "ask for it too"},
+		{"task_struct:thread", "is a struct thread_struct, which has to be declared as well"},
+		{"task_struct:thread", "go2bpf -kernel task_struct:thread thread_struct:"},
 		{"task_struct:", "no fields after the colon"},
 	} {
 		if _, err := KernelStructs(spec, "p", []string{bad.want}); err == nil || !strings.Contains(err.Error(), bad.msg) {

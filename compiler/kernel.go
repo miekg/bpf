@@ -170,7 +170,11 @@ func KernelStructs(spec *btf.Spec, pkg string, want []string) ([]byte, error) {
 	fmt.Fprintf(&b, "//\tgo2bpf -kernel %s\n//\n", strings.Join(want, " "))
 	fmt.Fprintf(&b, "// Only the names and types of the fields matter. Where a field is in the struct\n")
 	fmt.Fprintf(&b, "// is looked up in the running kernel when a program is loaded, so fields that\n")
-	fmt.Fprintf(&b, "// are not used can be deleted.\n\n")
+	fmt.Fprintf(&b, "// are not used can be deleted.\n//\n")
+	fmt.Fprintf(&b, "// A pointer to a struct that was not asked for is a uint64 here, with the name\n")
+	fmt.Fprintf(&b, "// of the struct behind it. To follow such a pointer, add that struct to the\n")
+	fmt.Fprintf(&b, "// command (dentry:d_name for the fields d_name of struct dentry) and it\n")
+	fmt.Fprintf(&b, "// becomes a pointer to it.\n\n")
 	fmt.Fprintf(&b, "//go:build bpf\n\npackage %s\n", pkg)
 	for _, r := range reqs {
 		all := flatten(r.members, nil)
@@ -214,6 +218,9 @@ func KernelStructs(spec *btf.Spec, pkg string, want []string) ([]byte, error) {
 			}
 			if !ok {
 				if r.fields != nil {
+					if next := nextStruct(m.Type, want); next != "" {
+						return nil, fmt.Errorf("kernel field %s.%s is %s", r.kernel, m.Name, next)
+					}
 					return nil, fmt.Errorf("kernel field %s.%s cannot be read: it is %s", r.kernel, m.Name, note)
 				}
 				skipped++
@@ -288,4 +295,79 @@ func unique(name string, used map[string]bool) string {
 	}
 	used[name] = true
 	return name
+}
+
+// nextStruct says what to ask for when a field that was asked for is itself
+// a struct or union: its name, what is in it, and the command to run. It
+// returns "" for a field that is neither, or one without a name.
+func nextStruct(t btf.Type, asked []string) string {
+	var kind, name string
+	switch u := btf.UnderlyingType(t).(type) {
+	case *btf.Struct:
+		kind, name = "struct", u.Name
+	case *btf.Union:
+		kind, name = "union", u.Name
+	}
+	if td, ok := t.(*btf.Typedef); ok && name == "" {
+		name = td.Name // typedef struct { ... } kuid_t
+	}
+	if name == "" {
+		return ""
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "a %s %s, which has to be declared as well. Add it to the command with the\nfields of it that you need, for example:\n\n", kind, name)
+	var first string
+	var lines []string
+	for _, m := range members(t) {
+		if m.Name == "" {
+			continue // the fields of an anonymous struct or union
+		}
+		if first == "" && m.BitfieldSize == 0 {
+			first = m.Name
+		}
+		lines = append(lines, fmt.Sprintf("\t%-20s %s", m.Name, cType(m.Type)))
+	}
+	if first == "" {
+		first = "field"
+	}
+	fmt.Fprintf(&b, "\tgo2bpf -kernel %s %s:%s\n\n%s %s has these fields:\n\n%s", strings.Join(asked, " "), name, first, kind, name, strings.Join(lines, "\n"))
+	return b.String()
+}
+
+// cType writes a kernel type the way C does, briefly: enough to see whether
+// a field is a number, a pointer or another struct.
+func cType(t btf.Type) string {
+	switch u := t.(type) {
+	case *btf.Pointer:
+		return cType(u.Target) + " *"
+	case *btf.Struct:
+		return "struct " + u.Name
+	case *btf.Union:
+		return "union " + u.Name
+	case *btf.Enum:
+		return "enum " + u.Name
+	case *btf.Fwd:
+		return "struct " + u.Name
+	case *btf.Array:
+		return fmt.Sprintf("%s[%d]", cType(u.Type), u.Nelems)
+	case *btf.Typedef:
+		return u.Name
+	case *btf.Int:
+		return u.Name
+	case *btf.Float:
+		return u.Name
+	case *btf.Void:
+		return "void"
+	case *btf.FuncProto:
+		return "a function"
+	case *btf.Const:
+		return cType(u.Type)
+	case *btf.Volatile:
+		return cType(u.Type)
+	case *btf.Restrict:
+		return cType(u.Type)
+	case *btf.TypeTag:
+		return cType(u.Type)
+	}
+	return "?"
 }

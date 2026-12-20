@@ -23,11 +23,9 @@ func main() {
 	}
 	defer objs.Close()
 
-	tp, err := objs.AttachHello()
-	if err != nil {
+	if err := objs.Attach(); err != nil {
 		log.Fatal("attach: ", err)
 	}
-	defer tp.Close()
 
 	trace, err := rt.Trace()
 	if err != nil {

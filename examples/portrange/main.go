@@ -49,11 +49,9 @@ func main() {
 	objs.Last.Store(uint32(last))
 
 	// From here on connections to the range arrive at ln.
-	l, err := objs.AttachSteer()
-	if err != nil {
+	if err := objs.Attach(); err != nil {
 		log.Fatal("attach: ", err)
 	}
-	defer l.Close()
 	fmt.Printf("listening on %s, and answering on ports %d to %d\n", ln.Addr(), first, last)
 
 	go func() {
