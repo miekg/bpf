@@ -101,8 +101,8 @@ func bpfSpec() (*ebpf.CollectionSpec, error) {
 // file_permissionRelos lists the instructions of file_permission that add the offset of a kernel
 // struct field or call a kernel function.
 var file_permissionRelos = []rt.Relo{
-	{Insn: 19, Fields: []rt.FieldRef{{Struct: "file", Member: "f_path", Size: 0}, {Struct: "path", Member: "dentry", Size: 8}}, Offset: true},
-	{Insn: 20, Fields: []rt.FieldRef{{Struct: "dentry", Member: "d_shortname", Size: 0}, {Struct: "shortname_store", Member: "string", Size: 40}}},
+	{Insn: 14, Fields: []rt.FieldRef{{Struct: "file", Member: "f_path", Size: 0}, {Struct: "path", Member: "dentry", Size: 8}}, Offset: true},
+	{Insn: 15, Fields: []rt.FieldRef{{Struct: "dentry", Member: "d_name", Size: 0}, {Struct: "qstr", Member: "name", Size: 8}}, Offset: true},
 }
 
 // file_permissionFuncs names the functions in file_permissionInsns, by instruction index.
@@ -120,10 +120,10 @@ var file_permissionLines = []rt.Line{
 	{Insn: 10, File: "probe.go", Line: 35, Text: "if uid != 1000 {"},
 	{Insn: 11, File: "probe.go", Line: 36, Text: "return 0"},
 	{Insn: 13, File: "probe.go", Line: 39, Text: "f := bpf.Arg[file](ctx, 0)"},
-	{Insn: 14, File: "probe.go", Line: 40, Text: "name := f.Path.Dentry.Short.String"},
-	{Insn: 35, File: "probe.go", Line: 41, Text: "bpf.Printf(\"File %s mask %x\", &name, uint32(ctx.Args[1]))"},
-	{Insn: 43, File: "probe.go", Line: 42, Text: "bpf.Printf(\"     opened by: %s\", &comm)"},
-	{Insn: 49, File: "probe.go", Line: 43, Text: "return 0"},
+	{Insn: 14, File: "probe.go", Line: 40, Text: "name := f.Path.Dentry.Name.Name"},
+	{Insn: 16, File: "probe.go", Line: 41, Text: "bpf.Printf(\"File %s mask %x\", name, uint32(ctx.Args[1]))"},
+	{Insn: 22, File: "probe.go", Line: 42, Text: "bpf.Printf(\"     opened by: %s\", &comm)"},
+	{Insn: 28, File: "probe.go", Line: 43, Text: "return 0"},
 }
 
 // file_permissionInsns is func file_permission compiled to eBPF.
@@ -158,43 +158,22 @@ func file_permissionInsns() asm.Instructions {
 		// probe.go:39: f := bpf.Arg[file](ctx, 0)
 		asm.Instruction{OpCode: 0x79, Dst: asm.R3, Src: asm.R9}.WithSymbol("file_permission.b2"), // LdXMemDW dst: r3 src: r9 off: 0 imm: 0
 
-		// probe.go:40: name := f.Path.Dentry.Short.String
-		{OpCode: 0x7a, Dst: asm.R10, Offset: -64},               // StMemDW dst: rfp src: r0 off: -64 imm: 0
-		{OpCode: 0x7a, Dst: asm.R10, Offset: -56},               // StMemDW dst: rfp src: r0 off: -56 imm: 0
-		{OpCode: 0x7a, Dst: asm.R10, Offset: -48},               // StMemDW dst: rfp src: r0 off: -48 imm: 0
-		{OpCode: 0x7a, Dst: asm.R10, Offset: -40},               // StMemDW dst: rfp src: r0 off: -40 imm: 0
-		{OpCode: 0x7a, Dst: asm.R10, Offset: -32},               // StMemDW dst: rfp src: r0 off: -32 imm: 0
-		{OpCode: 0x79, Dst: asm.R3, Src: asm.R3},                // LdXMemDW dst: r3 src: r3 off: 0 imm: 0
-		{OpCode: 0x7, Dst: asm.R3},                              // AddImm dst: r3 imm: 0
-		{OpCode: 0xbf, Dst: asm.R1, Src: asm.R10},               // MovReg dst: r1 src: rfp
-		{OpCode: 0x7, Dst: asm.R1, Constant: -104},              // AddImm dst: r1 imm: -104
-		{OpCode: 0xb7, Dst: asm.R2, Constant: 40},               // MovImm dst: r2 imm: 40
-		{OpCode: 0x85, Constant: 113},                           // Call FnProbeReadKernel
-		{OpCode: 0x79, Dst: asm.R5, Src: asm.R10, Offset: -104}, // LdXMemDW dst: r5 src: rfp off: -104 imm: 0
-		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R5, Offset: -64},  // StXMemDW dst: rfp src: r5 off: -64 imm: 0
-		{OpCode: 0x79, Dst: asm.R5, Src: asm.R10, Offset: -96},  // LdXMemDW dst: r5 src: rfp off: -96 imm: 0
-		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R5, Offset: -56},  // StXMemDW dst: rfp src: r5 off: -56 imm: 0
-		{OpCode: 0x79, Dst: asm.R5, Src: asm.R10, Offset: -88},  // LdXMemDW dst: r5 src: rfp off: -88 imm: 0
-		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R5, Offset: -48},  // StXMemDW dst: rfp src: r5 off: -48 imm: 0
-		{OpCode: 0x79, Dst: asm.R5, Src: asm.R10, Offset: -80},  // LdXMemDW dst: r5 src: rfp off: -80 imm: 0
-		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R5, Offset: -40},  // StXMemDW dst: rfp src: r5 off: -40 imm: 0
-		{OpCode: 0x79, Dst: asm.R5, Src: asm.R10, Offset: -72},  // LdXMemDW dst: r5 src: rfp off: -72 imm: 0
-		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R5, Offset: -32},  // StXMemDW dst: rfp src: r5 off: -32 imm: 0
+		// probe.go:40: name := f.Path.Dentry.Name.Name
+		{OpCode: 0x79, Dst: asm.R3, Src: asm.R3}, // LdXMemDW dst: r3 src: r3 off: 0 imm: 0
+		{OpCode: 0x79, Dst: asm.R3, Src: asm.R3}, // LdXMemDW dst: r3 src: r3 off: 0 imm: 0
 
-		// probe.go:41: bpf.Printf("File %s mask %x", &name, uint32(ctx.Args[1]))
-		{OpCode: 0x79, Dst: asm.R4, Src: asm.R9, Offset: 8},                                          // LdXMemDW dst: r4 src: r9 off: 8 imm: 0
-		{OpCode: 0xbc, Dst: asm.R4, Src: asm.R4},                                                     // MovReg32 dst: r4 src: r4
-		{OpCode: 0xbf, Dst: asm.R3, Src: asm.R10},                                                    // MovReg dst: r3 src: rfp
-		{OpCode: 0x7, Dst: asm.R3, Constant: -64},                                                    // AddImm dst: r3 imm: -64
-		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R3, Offset: -24},                                       // StXMemDW dst: rfp src: r3 off: -24 imm: 0
+		// probe.go:41: bpf.Printf("File %s mask %x", name, uint32(ctx.Args[1]))
+		{OpCode: 0x79, Dst: asm.R9, Src: asm.R9, Offset: 8},                                          // LdXMemDW dst: r9 src: r9 off: 8 imm: 0
+		{OpCode: 0xbc, Dst: asm.R9, Src: asm.R9},                                                     // MovReg32 dst: r9 src: r9
+		{OpCode: 0xbf, Dst: asm.R4, Src: asm.R9},                                                     // MovReg dst: r4 src: r9
 		asm.Instruction{OpCode: 0x18, Dst: asm.R1, Src: asm.PseudoMapValue}.WithReference("pkgdata"), // LoadMapValue dst: r1, fd: 0 off: 0 <pkgdata>
 		{OpCode: 0xb7, Dst: asm.R2, Constant: 18},                                                    // MovImm dst: r2 imm: 18
 		{OpCode: 0x85, Constant: 6},                                                                  // Call FnTracePrintk
 
 		// probe.go:42: bpf.Printf("     opened by: %s", &comm)
-		{OpCode: 0xbf, Dst: asm.R3, Src: asm.R10},               // MovReg dst: r3 src: rfp
-		{OpCode: 0x7, Dst: asm.R3, Constant: -16},               // AddImm dst: r3 imm: -16
-		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R3, Offset: -104}, // StXMemDW dst: rfp src: r3 off: -104 imm: 0
+		{OpCode: 0xbf, Dst: asm.R3, Src: asm.R10},              // MovReg dst: r3 src: rfp
+		{OpCode: 0x7, Dst: asm.R3, Constant: -16},              // AddImm dst: r3 imm: -16
+		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R3, Offset: -24}, // StXMemDW dst: rfp src: r3 off: -24 imm: 0
 		asm.Instruction{OpCode: 0x18, Dst: asm.R1, Src: asm.PseudoMapValue, Constant: 77309411328}.WithReference("pkgdata"), // LoadMapValue dst: r1, fd: 0 off: 18 <pkgdata>
 		{OpCode: 0xb7, Dst: asm.R2, Constant: 19}, // MovImm dst: r2 imm: 19
 		{OpCode: 0x85, Constant: 6},               // Call FnTracePrintk
