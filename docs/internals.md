@@ -1,6 +1,6 @@
 # Internals
 
-How does the compiler work?. For how to _use_ it, see [manual.md](manual.md).
+How does the compiler work? For how to _use_ it, see [manual.md](manual.md).
 
 ## The pipeline
 
@@ -20,12 +20,12 @@ asm.Instructions (cilium/ebpf)   one stream per //bpf: program
 zbpf.go (//go:build !bpf)        instruction literals, Load(), Attach methods
 ```
 
-There is no C, clang or LLVM step, and no ELF file (could be generated though). The generated Go file holds
-the instructions as Go literals and hands them to cilium/ebpf, which talks to the kernel.
+There is no C, clang or LLVM step, and no ELF file (`gobpf -elf` generates it though). The generated Go file holds
+the instructions as Go literals and hands them to _cilium/ebpf_, which is loaded into the kernel.
 
 The compiler does very little analysis of its own. Go's SSA package has already turned the source into simple
 instructions (`t5 = t4 + 1`), and the code generator walks them one by one and emits a few BPF instructions
-for each. There is no optimiser. Most of the design is about producing code the kernel verifier accepts.
+for each. There is little optimisations. Most of the code is about producing something the kernel verifier accepts.
 
 ## Where things are
 
@@ -35,28 +35,28 @@ for each. There is no optimiser. Most of the design is about producing code the 
 | `compiler/compiler.go` | `Compile`: loads the package, reads the `//bpf:` directives, collects maps and kernel types, lays out package-level variables, drives code generation per program. |
 | `compiler/gen.go`      | The code generator: one `fgen` per function. Most of the compiler lives here.                                                                                      |
 | `compiler/regalloc.go` | Decides which values live in registers R6–R9.                                                                                                                      |
-| `compiler/slices.go`   | Slices: working out which kind each one is, and the code for cutting, indexing and copying them. |
-| `compiler/strings.go`  | Strings: constants, comparison, searching. The rest of a string is a slice. |
-| `compiler/strfuncs.go` | More of `strings` and `bytes`: searching, ordering, trimming, cutting.      |
-| `compiler/bits.go`     | `math/bits`: counting bits, rotating, adding with a carry.                  |
-| `compiler/kernel.go`   | `go2bpf -kernel`: Go declarations of kernel structs, from the kernel's BTF. |
-| `compiler/storage.go`  | Maps keyed by a kernel object: the storage helpers, and BTF from `go/types`. |
-| `compiler/closures.go` | Function literals that use the variables around them. |
-| `compiler/global.go`   | `//bpf:global` functions, which the kernel verifies on their own. |
-| `compiler/maptypes.go` | Queues and stacks, bloom filters, maps of maps, redirect maps. |
-| `compiler/tailcall.go` | Arrays of programs and the tail calls into them. |
-| `compiler/peephole.go` | Removing loads from the frame of values a register still holds. |
-| `compiler/copies.go`   | Removing moves between registers. |
-| `compiler/elf.go`      | Writing the package as an ELF object file for other loaders. |
-| `compiler/elfcore.go`  | What that file says about kernel structs and kernel functions. |
-| `compiler/progs.go`    | Helpers of one kind of program: socket filters, sockops, iterators, sleepable programs. |
-| `compiler/each.go`     | `range` over a map: the body as a function the kernel calls for every entry. |
-| `compiler/iter.go`     | Range loops as the kernel's number iterator. |
-| `compiler/defer.go`    | `defer`: flags and saved arguments per statement, and the exit that runs what is due. |
+| `compiler/slices.go`   | Slices: working out which kind each one is, and the code for cutting, indexing and copying them.                                                                   |
+| `compiler/strings.go`  | Strings: constants, comparison, searching. The rest of a string is a slice.                                                                                        |
+| `compiler/strfuncs.go` | More of `strings` and `bytes`: searching, ordering, trimming, cutting.                                                                                             |
+| `compiler/bits.go`     | `math/bits`: counting bits, rotating, adding with a carry.                                                                                                         |
+| `compiler/kernel.go`   | `go2bpf -kernel`: Go declarations of kernel structs, from the kernel's BTF.                                                                                        |
+| `compiler/storage.go`  | Maps keyed by a kernel object: the storage helpers, and BTF from `go/types`.                                                                                       |
+| `compiler/closures.go` | Function literals that use the variables around them.                                                                                                              |
+| `compiler/global.go`   | `//bpf:global` functions, which the kernel verifies on their own.                                                                                                  |
+| `compiler/maptypes.go` | Queues and stacks, bloom filters, maps of maps, redirect maps.                                                                                                     |
+| `compiler/tailcall.go` | Arrays of programs and the tail calls into them.                                                                                                                   |
+| `compiler/peephole.go` | Removing loads from the frame of values a register still holds.                                                                                                    |
+| `compiler/copies.go`   | Removing moves between registers.                                                                                                                                  |
+| `compiler/elf.go`      | Writing the package as an ELF object file for other loaders.                                                                                                       |
+| `compiler/elfcore.go`  | What that file says about kernel structs and kernel functions.                                                                                                     |
+| `compiler/progs.go`    | Helpers of one kind of program: socket filters, sockops, iterators, sleepable programs.                                                                            |
+| `compiler/each.go`     | `range` over a map: the body as a function the kernel calls for every entry.                                                                                       |
+| `compiler/iter.go`     | Range loops as the kernel's number iterator.                                                                                                                       |
+| `compiler/defer.go`    | `defer`: flags and saved arguments per statement, and the exit that runs what is due.                                                                              |
 | `compiler/calls.go`    | Calls: builtins, the `intrinsics` table (helpers, `math/bits`, `sync/atomic`, …) and calls to other functions of the package.                                      |
 | `compiler/printf.go`   | `bpf.Printf` and `println`.                                                                                                                                        |
 | `compiler/emit.go`     | `Generate`: writes `zbpf.go`.                                                                                                                                      |
-| `bpf/`                 | What kernel-side code imports: context types, helper stubs, constants. The functions have ordinary Go bodies so the same code also runs natively in tests.         |
+| `./`                   | What kernel-side code imports: context types, helper stubs, constants. The functions have ordinary Go bodies so the same code also runs natively in tests.         |
 | `rt/`                  | What the generated file imports at run time ("runtime"): typed map and channel wrappers, package-variable access, kernel struct relocation, line info.             |
 | `internal/tests/`      | One small package per feature, compiled and run by `compiler/compiler_test.go`.                                                                                    |
 
@@ -192,7 +192,7 @@ results a callee writes through a pointer.
 
 ### The stack
 
-BPF allows 512 bytes of stack per function. `alloc` hands out frame space and reports an error when the
+BPF allows 512 bytes (7.4 ups this to 2K) of stack per function. `alloc` hands out frame space and reports an error when the
 function goes over. Two things keep usage down:
 
 - `planReuse` works out the last instruction at which each value on the stack can still be needed: its last
@@ -282,7 +282,7 @@ or moves a value to a scratch register only to use it there once. `emitter.copie
 
 Both only rename registers within code that has no label and no jump in it, so the verifier sees the same
 values with the same relations between them. No register becomes a copy of another that was not one before,
-which matters: `third` and the search for a byte go out of their way to make a value the verifier does *not*
+which matters: `third` and the search for a byte go out of their way to make a value the verifier does _not_
 link to its source. Whether a register is dead comes from a liveness analysis over the instructions of the
 function (`liveOut`), redone after every move that is taken out. `operandsOf` is the one place that says
 which registers an instruction reads and writes; a call reads R1 to R5 and writes R0 to R5 as far as these
@@ -421,7 +421,7 @@ instead (`bpf_iter_num_new`, `_next`, `_destroy`), which the verifier checks by 
 stops changing.
 
 go/ssa leaves no "range" in the code, but its shape is one no other loop has: a block that adds one to a
-counter, compares the *new* value with the bound and branches (a three-clause loop compares the old one).
+counter, compares the _new_ value with the bound and branches (a three-clause loop compares the old one).
 `rangeLoopAt` recognises that block, and finds the loop around it, the one block it is entered from, and the
 blocks outside it that it jumps to.
 
