@@ -109,27 +109,27 @@ var enterFuncs = []rt.Func{
 // enterLines maps the instructions of enterInsns to source lines. The kernel
 // quotes them in verifier errors.
 var enterLines = []rt.Line{
-	{Insn: 0, File: "probe.go", Line: 11, Text: "func enter(ctx *bpf.SyscallEnter) int {"},
-	{Insn: 1, File: "probe.go", Line: 12, Text: "pid := uint32(bpf.GetCurrentPidTgid() >> 32)"},
-	{Insn: 6, File: "probe.go", Line: 13, Text: "calls[pid]++"},
-	{Insn: 24, File: "probe.go", Line: 14, Text: "return 0"},
+	{Insn: 0, File: "count.go", Line: 11, Text: "func enter(ctx *bpf.SyscallEnter) int {"},
+	{Insn: 1, File: "count.go", Line: 12, Text: "pid := uint32(bpf.GetCurrentPidTgid() >> 32)"},
+	{Insn: 6, File: "count.go", Line: 13, Text: "calls[pid]++"},
+	{Insn: 24, File: "count.go", Line: 14, Text: "return 0"},
 }
 
 // enterInsns is func enter compiled to eBPF.
 func enterInsns() asm.Instructions {
 	return asm.Instructions{
 
-		// probe.go:11: func enter(ctx *bpf.SyscallEnter) int {
+		// count.go:11: func enter(ctx *bpf.SyscallEnter) int {
 		asm.Instruction{OpCode: 0x7b, Dst: asm.R10, Src: asm.R1, Offset: -8}.WithSymbol("enter"), // StXMemDW dst: rfp src: r1 off: -8 imm: 0
 
-		// probe.go:12: pid := uint32(bpf.GetCurrentPidTgid() >> 32)
+		// count.go:12: pid := uint32(bpf.GetCurrentPidTgid() >> 32)
 		asm.Instruction{OpCode: 0x85, Constant: 14}.WithSymbol("enter.b0"), // Call FnGetCurrentPidTgid
 		{OpCode: 0xbf, Dst: asm.R9},                                        // MovReg dst: r9 src: r0
 		{OpCode: 0x77, Dst: asm.R9, Constant: 32},                          // RShImm dst: r9 imm: 32
 		{OpCode: 0xbc, Dst: asm.R1, Src: asm.R9},                           // MovReg32 dst: r1 src: r9
 		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R1, Offset: -8},              // StXMemDW dst: rfp src: r1 off: -8 imm: 0
 
-		// probe.go:13: calls[pid]++
+		// count.go:13: calls[pid]++
 		{OpCode: 0xbf, Dst: asm.R2, Src: asm.R10}, // MovReg dst: r2 src: rfp
 		{OpCode: 0x7, Dst: asm.R2, Constant: -8},  // AddImm dst: r2 imm: -8
 		{OpCode: 0xb7},                            // MovImm dst: r0 imm: 0
@@ -149,7 +149,7 @@ func enterInsns() asm.Instructions {
 		{OpCode: 0xb7, Dst: asm.R4},                                                             // MovImm dst: r4 imm: 0
 		{OpCode: 0x85, Constant: 2},                                                             // Call FnMapUpdateElem
 
-		// probe.go:14: return 0
+		// count.go:14: return 0
 		{OpCode: 0xb7}, // MovImm dst: r0 imm: 0
 		{OpCode: 0x95}, // Exit
 	}

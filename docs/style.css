@@ -15,8 +15,8 @@
   --term-ink: #e9efe9;
   --term-soft: #9fb3aa;
   --text:
-    "Iowan Old Style", "Palatino Linotype", Palatino, "Book Antiqua",
-    Georgia, serif;
+    "Iowan Old Style", "Palatino Linotype", Palatino, "Book Antiqua", Georgia,
+    serif;
   --code:
     ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas,
     "DejaVu Sans Mono", monospace;
@@ -166,6 +166,10 @@ code {
   font: 0.9rem/1.4 var(--text);
   color: var(--soft);
   padding: 0.6rem 1rem 0.35rem 1.3rem;
+}
+.file a {
+  color: var(--ink);
+  font-weight: 600;
 }
 .file:not(:first-child) {
   border-top: 1px solid var(--rule);

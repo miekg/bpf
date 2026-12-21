@@ -102,24 +102,24 @@ var HelloFuncs = []rt.Func{
 // HelloLines maps the instructions of HelloInsns to source lines. The kernel
 // quotes them in verifier errors.
 var HelloLines = []rt.Line{
-	{Insn: 0, File: "probe.go", Line: 10, Text: "func Hello(ctx *bpf.SyscallEnter) int {"},
-	{Insn: 1, File: "probe.go", Line: 11, Text: "bpf.Printf(\"Hello, World!\")"},
-	{Insn: 4, File: "probe.go", Line: 12, Text: "return 0"},
+	{Insn: 0, File: "hello.go", Line: 10, Text: "func Hello(ctx *bpf.SyscallEnter) int {"},
+	{Insn: 1, File: "hello.go", Line: 11, Text: "bpf.Printf(\"Hello, World!\")"},
+	{Insn: 4, File: "hello.go", Line: 12, Text: "return 0"},
 }
 
 // HelloInsns is func Hello compiled to eBPF.
 func HelloInsns() asm.Instructions {
 	return asm.Instructions{
 
-		// probe.go:10: func Hello(ctx *bpf.SyscallEnter) int {
+		// hello.go:10: func Hello(ctx *bpf.SyscallEnter) int {
 		asm.Instruction{OpCode: 0x7b, Dst: asm.R10, Src: asm.R1, Offset: -8}.WithSymbol("Hello"), // StXMemDW dst: rfp src: r1 off: -8 imm: 0
 
-		// probe.go:11: bpf.Printf("Hello, World!")
+		// hello.go:11: bpf.Printf("Hello, World!")
 		asm.Instruction{OpCode: 0x18, Dst: asm.R1, Src: asm.PseudoMapValue}.WithSymbol("Hello.b0").WithReference("pkgdata"), // LoadMapValue dst: r1, fd: 0 off: 0 <pkgdata>
 		{OpCode: 0xb7, Dst: asm.R2, Constant: 14}, // MovImm dst: r2 imm: 14
 		{OpCode: 0x85, Constant: 6},               // Call FnTracePrintk
 
-		// probe.go:12: return 0
+		// hello.go:12: return 0
 		{OpCode: 0xb7}, // MovImm dst: r0 imm: 0
 		{OpCode: 0x95}, // Exit
 	}

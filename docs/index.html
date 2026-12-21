@@ -94,7 +94,7 @@
         <figure class="pane">
           <figcaption><strong>hello.go</strong> Go (2 files)</figcaption>
           <script type="text/plain" class="code" data-lang="go">
-            --- hello.go, the kernel side
+            --- hello.go, the kernel side | examples/hello/hello.go
             //go:build bpf
 
             package main
@@ -106,7 +106,7 @@
             	bpf.Printf("Hello, World!")
             	return 0
             }
-            --- main.go, the loader
+            --- main.go, the loader | examples/hello/main.go
             //go:build !bpf
 
             package main
@@ -190,7 +190,7 @@
         <figure class="pane">
           <figcaption><strong>count.go</strong> Go</figcaption>
           <script type="text/plain" class="code" data-lang="go">
-            --- count.go, the kernel side
+            --- count.go, the kernel side | examples/count/count.go
             //go:build bpf
 
             package main
@@ -206,7 +206,7 @@
             	calls[pid]++
             	return 0
             }
-            --- main.go, the loader
+            --- main.go, the loader | examples/count/main.go
             func main() {
             	objs, err := Load()
             	if err != nil {
@@ -495,12 +495,15 @@ sudo ./hello</pre>
       //
       //   data-lang="py"   Python; what is between a line that ends in """
       //                    and the line that starts with """ is C
-      //   data-lang="go"   Go; a line "--- name" starts a new file
+      //   data-lang="go"   Go; a line "--- name" starts a new file. With
+      //                    "--- name, what it is | path" the name links to
+      //                    that path in the repository.
       //
       // The text may be indented along with the HTML around it: what all
       // lines start with is taken off.
       (function () {
         var names = { py: "Python", c: "C", go: "Go" };
+        var repo = "https://github.com/miekg/bpf/blob/main/";
         var comment = { py: "#", c: "//", go: "//" };
 
         // line puts the text in a span, comments in <i> and strings in <b>.
@@ -566,7 +569,21 @@ sudo ./hello</pre>
                 : text.trim();
             })
             .forEach(function (text) {
-              var file = lang === "go" && text.match(/^\s*---\s*(.*?)\s*$/);
+              var file =
+                lang === "go" &&
+                text.match(/^\s*---\s*(.*?)\s*(?:\|\s*(\S+)\s*)?$/);
+              if (file && file[2]) {
+                // The file name, up to the comma, is the link.
+                var head = document.createElement("span");
+                head.className = "file";
+                var name = file[1].match(/^([^,]*)(.*)$/);
+                var link = document.createElement("a");
+                link.href = repo + file[2];
+                link.textContent = name[1];
+                head.append(link, name[2]);
+                code.append(head);
+                return;
+              }
               if (file) {
                 var head = document.createElement("span");
                 head.className = "file";
