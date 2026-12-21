@@ -1,0 +1,307 @@
+:root {
+  color-scheme: light dark;
+  --paper: #f5f6f2;
+  --ink: #17201c;
+  --soft: #55625c;
+  --rule: #cdd4cd;
+  --sheet: #ffffff;
+  --py: #2c6a9c;
+  --c: #8b3d73;
+  --go: #007266;
+  --string: #7a4a00;
+  --on-fill: #ffffff; /* text on a bar in a language's colour */
+  --c-wash: 6%;
+  --term: #17201c;
+  --term-ink: #e9efe9;
+  --term-soft: #9fb3aa;
+  --text:
+    "Iowan Old Style", "Palatino Linotype", Palatino, "Book Antiqua",
+    Georgia, serif;
+  --code:
+    ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas,
+    "DejaVu Sans Mono", monospace;
+}
+/* Dark, when the system is. The language colours are lighter there, so
+   that the stripes stand out and the bars can carry dark text. */
+@media (prefers-color-scheme: dark) {
+  :root {
+    --paper: #111614;
+    --ink: #e4eae6;
+    --soft: #9aa8a1;
+    --rule: #2d3733;
+    --sheet: #181e1c;
+    --py: #6fabdc;
+    --c: #d48cbd;
+    --go: #4cc2b2;
+    --string: #e2b46c;
+    --on-fill: #0e1311;
+    --c-wash: 10%;
+    --term: #0a0d0c;
+    --term-ink: #dfe6e1;
+    --term-soft: #8fa39a;
+  }
+}
+* {
+  box-sizing: border-box;
+}
+html {
+  -webkit-text-size-adjust: 100%;
+}
+body {
+  margin: 0;
+  background: var(--paper);
+  color: var(--ink);
+  font: 1.125rem/1.6 var(--text);
+}
+main,
+header,
+footer {
+  max-width: 74rem;
+  margin: 0 auto;
+  padding: 0 1.5rem;
+}
+header {
+  padding-top: 4.5rem;
+}
+h1 {
+  font-size: clamp(2.6rem, 7vw, 5rem);
+  line-height: 1.02;
+  letter-spacing: -0.02em;
+  font-weight: 600;
+  margin: 0 0 1.5rem;
+  max-width: 12em;
+}
+h2 {
+  font-size: 1.9rem;
+  line-height: 1.2;
+  font-weight: 600;
+  margin: 5rem 0 0.75rem;
+  max-width: 24em;
+}
+p {
+  max-width: 38em;
+  margin: 0 0 1em;
+}
+.lead {
+  font-size: 1.35rem;
+  line-height: 1.5;
+  max-width: 32em;
+}
+a {
+  color: var(--go);
+  text-underline-offset: 0.15em;
+}
+a:hover {
+  color: var(--ink);
+}
+a:focus-visible,
+pre:focus-visible {
+  outline: 3px solid var(--go);
+  outline-offset: 3px;
+}
+code {
+  font: 0.86em/1.5 var(--code);
+}
+
+.pair {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1.5rem;
+  align-items: start;
+  margin: 2rem 0 1.5rem;
+}
+.pane {
+  margin: 0;
+  min-width: 0;
+}
+.pane figcaption {
+  color: var(--soft);
+  margin-bottom: 0.5rem;
+}
+.pane figcaption strong {
+  color: var(--ink);
+  font-weight: 600;
+}
+.pane pre {
+  margin: 0;
+  background: var(--sheet);
+  border: 1px solid var(--rule);
+  border-bottom: 0;
+  overflow-x: auto;
+  padding: 0.75rem 0;
+  tab-size: 4;
+}
+.pane code {
+  display: block;
+  font: 0.8125rem/1.55 var(--code);
+  min-width: max-content;
+}
+/* Every line carries the colour of the language it is written in. */
+.l {
+  display: block;
+  padding: 0 1rem 0 0.9rem;
+  border-left: 0.4rem solid;
+  white-space: pre;
+}
+.l.py {
+  border-color: var(--py);
+}
+.l.c {
+  border-color: var(--c);
+  background: color-mix(in srgb, var(--c) var(--c-wash), transparent);
+}
+.l.go {
+  border-color: var(--go);
+}
+.l i {
+  color: var(--soft);
+  font-style: italic;
+}
+.l b {
+  font-weight: 400;
+  color: var(--string);
+}
+.file {
+  display: block;
+  font: 0.9rem/1.4 var(--text);
+  color: var(--soft);
+  padding: 0.6rem 1rem 0.35rem 1.3rem;
+}
+.file:not(:first-child) {
+  border-top: 1px solid var(--rule);
+  margin-top: 0.75rem;
+}
+.lines {
+  float: right;
+  font-variant-numeric: tabular-nums;
+}
+.nojs {
+  margin: 0;
+  padding: 0.75rem 1rem;
+  border: 1px solid var(--rule);
+  color: var(--soft);
+}
+.tally {
+  display: flex;
+  font: 0.85rem/1 var(--text);
+  color: var(--on-fill);
+}
+.tally span {
+  padding: 0.45rem 0.6rem;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+.tally .py {
+  background: var(--py);
+}
+.tally .c {
+  background: var(--c);
+}
+.tally .go {
+  background: var(--go);
+}
+
+table {
+  border-collapse: collapse;
+  width: 100%;
+  margin: 2rem 0;
+  font-size: 1rem;
+  line-height: 1.5;
+}
+th,
+td {
+  text-align: left;
+  vertical-align: top;
+  padding: 0.9rem 1.25rem 0.9rem 0;
+  border-top: 1px solid var(--rule);
+}
+thead th {
+  border-top: 0;
+  font-weight: 600;
+  padding-bottom: 0.5rem;
+}
+thead .py {
+  box-shadow: inset 0 -0.3rem var(--py);
+}
+thead .go {
+  box-shadow: inset 0 -0.3rem var(--go);
+}
+tbody th {
+  font-weight: 600;
+  width: 22%;
+}
+td {
+  width: 39%;
+}
+.std td {
+  width: auto;
+}
+.std code {
+  white-space: nowrap;
+}
+.run {
+  font: 0.9rem/1.7 var(--code);
+  background: var(--term);
+  color: var(--term-ink);
+  border: 1px solid var(--rule);
+  padding: 1.1rem 1.3rem;
+  overflow-x: auto;
+  max-width: 44rem;
+  margin: 1.5rem 0;
+}
+.run span {
+  color: var(--term-soft);
+}
+footer {
+  margin-top: 5rem;
+  padding-top: 1.5rem;
+  padding-bottom: 4rem;
+  border-top: 1px solid var(--rule);
+  color: var(--soft);
+  font-size: 1rem;
+}
+footer p {
+  max-width: none;
+}
+
+@media (max-width: 54rem) {
+  body {
+    font-size: 1.0625rem;
+  }
+  header {
+    padding-top: 2.5rem;
+  }
+  .pair {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  h2 {
+    margin-top: 3.5rem;
+  }
+  table,
+  tbody,
+  tr,
+  th,
+  td {
+    display: block;
+    width: auto;
+  }
+  thead {
+    display: none;
+  }
+  tbody th {
+    border-top: 1px solid var(--rule);
+    padding-bottom: 0.2rem;
+  }
+  td {
+    border-top: 0;
+    padding: 0.3rem 0 0.6rem 0.9rem;
+    border-left: 0.3rem solid var(--py);
+    margin-bottom: 0.5rem;
+  }
+  td:last-child {
+    border-left-color: var(--go);
+    margin-bottom: 1rem;
+  }
+}
