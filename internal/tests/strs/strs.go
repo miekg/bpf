@@ -69,11 +69,10 @@ func pick(i int) string {
 // word returns the start of a slice as a string of the same kind.
 func word(b []byte, n int) string { return string(b[:n]) }
 
-// field returns the text before the first space. Written with IndexByte on
-// purpose: strings.Cut, which go fix suggests here, is not available in BPF.
+// field returns the text before the first space.
 func field(s string) string {
-	if i := strings.IndexByte(s, ' '); i >= 0 { //nolint:modernize
-		return s[:i]
+	if before, _, ok := strings.Cut(s, " "); ok {
+		return before
 	}
 	return s
 }
