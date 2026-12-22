@@ -5,6 +5,7 @@ package arith
 import (
 	"encoding/binary"
 	"math/bits"
+	"time"
 
 	"github.com/miekg/bpf"
 )
@@ -99,6 +100,19 @@ func bitops(h uint64, a uint8, b int8, w uint16, d uint32, q uint64) uint64 {
 	h = mix(h, uint64(uh)^uint64(ul))
 	p32, q32 := bits.Mul32(d, uint32(q))
 	h = mix(h, uint64(p32)<<32|uint64(q32))
+
+	// A duration in larger units, above and below zero.
+	for _, t := range [...]time.Duration{time.Duration(q), time.Duration(d), -time.Duration(w) * time.Millisecond, 1500 * time.Microsecond} {
+		h = mix(h, uint64(t.Milliseconds())^uint64(t.Microseconds())<<1^uint64(t.Nanoseconds())<<2)
+	}
+
+	// The byte order of the machine.
+	var buf [16]byte
+	binary.NativeEndian.PutUint64(buf[:], q)
+	binary.NativeEndian.PutUint32(buf[8:], d)
+	binary.NativeEndian.PutUint16(buf[12:], w)
+	h = mix(h, binary.LittleEndian.Uint64(buf[:])^binary.BigEndian.Uint64(buf[8:]))
+	h = mix(h, binary.NativeEndian.Uint64(buf[8:])^uint64(binary.NativeEndian.Uint32(buf[4:]))^uint64(binary.NativeEndian.Uint16(buf[14:]))<<40)
 	return h
 }
 

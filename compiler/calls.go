@@ -74,6 +74,40 @@ var intrinsics = map[string]intrinsic{
 	"(encoding/binary.littleEndian).PutUint16": putByteOrder(2, false),
 	"(encoding/binary.littleEndian).PutUint32": putByteOrder(4, false),
 	"(encoding/binary.littleEndian).PutUint64": putByteOrder(8, false),
+
+	// The order of the machine: no swapping at all.
+	"(encoding/binary.nativeEndian).Uint16":    byteOrder(2, false),
+	"(encoding/binary.nativeEndian).Uint32":    byteOrder(4, false),
+	"(encoding/binary.nativeEndian).Uint64":    byteOrder(8, false),
+	"(encoding/binary.nativeEndian).PutUint16": putByteOrder(2, false),
+	"(encoding/binary.nativeEndian).PutUint32": putByteOrder(4, false),
+	"(encoding/binary.nativeEndian).PutUint64": putByteOrder(8, false),
+
+	"(time.Duration).Nanoseconds":  durationIn(1),
+	"(time.Duration).Microseconds": durationIn(1e3),
+	"(time.Duration).Milliseconds": durationIn(1e6),
+}
+
+// durationIn compiles d.Milliseconds() and the like: a duration, which is a
+// number of nanoseconds, as a whole number of a larger unit. The division is
+// signed and rounds towards zero; see the division in binop for why it is
+// done on the magnitude.
+func durationIn(unit int32) intrinsic {
+	return func(g *fgen, v *ssa.Call, args []ssa.Value) {
+		g.reg(args[0], asm.R0)
+		if unit > 1 {
+			pos, done := g.e.newLabel(g.name), g.e.newLabel(g.name)
+			g.emit(asm.JSGE.Imm(asm.R0, 0, pos))
+			g.emit(asm.Neg.Imm(asm.R0, 0))
+			g.emit(asm.Div.Imm(asm.R0, unit))
+			g.emit(asm.Neg.Imm(asm.R0, 0))
+			g.emit(asm.Ja.Label(done))
+			g.e.label(pos)
+			g.emit(asm.Div.Imm(asm.R0, unit))
+			g.e.label(done)
+		}
+		g.set(v, asm.R0)
+	}
 }
 
 func (g *fgen) result(v *ssa.Call) {
