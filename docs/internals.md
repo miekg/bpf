@@ -41,6 +41,8 @@ for each. There is little optimisations. Most of the code is about producing som
 | `compiler/strmore.go`  | The rest of them: the last place, counting, sets of characters.                                                                                                    |
 | `compiler/slicefuncs.go`| Package `slices`: searching, comparing, turning round, smallest and largest.                                                                                       |
 | `compiler/mutex.go`     | `sync.Mutex` in a map value: the kernel's spin lock, and what may happen under it.                                                                                 |
+| `compiler/strconv.go`   | Errors as a word that is nil or not, and package `strconv`.                                                                                                        |
+| `compiler/recover.go`   | `recover`: the panic state of a function, and the way back from a panic.                                                                                           |
 | `compiler/bits.go`     | `math/bits`: counting bits, rotating, adding with a carry.                                                                                                         |
 | `compiler/kernel.go`   | `go2bpf -kernel`: Go declarations of kernel structs, from the kernel's BTF.                                                                                        |
 | `compiler/storage.go`  | Maps keyed by a kernel object: the storage helpers, and BTF from `go/types`.                                                                                       |
@@ -516,6 +518,17 @@ A Go panic (index out of range, division by zero, explicit `panic`) cannot unwin
 
 `mayPanic` decides statically whether a function can panic. For those functions R0 is taken by the status, so
 their real results travel through a hidden pointer (next section).
+
+### recover
+
+A function that can be recovered keeps a word in its frame that is 1 while it is panicking. A function that
+calls `recover` gets a pointer to such a word as one more parameter: where it is deferred, the word of the
+function deferring it, and where it is called like any other function a pointer to a zero, so that `recover`
+gives nil. `recover` reads the word and sets it to zero. When the deferred calls are done, a panicking
+function whose word is zero does not tell its caller that it panicked: it goes to the block go/ssa makes for
+this (`Function.Recover`), which loads the named results and returns them. That block is only reached from
+there, so a jump to it that is never taken stands at the start of the function, to give the verifier a path
+to it in a function that turns out not to panic at all.
 
 ## Function literals
 

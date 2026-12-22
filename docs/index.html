@@ -357,7 +357,8 @@
             <td>
               <code>len</code>, <code>cap</code>, <code>copy</code>,
               <code>min</code>, <code>max</code>, <code>delete</code>,
-              <code>clear</code>, <code>print</code>, <code>println</code>
+              <code>clear</code>, <code>recover</code>, <code>print</code>,
+              <code>println</code>
             </td>
           </tr>
           <tr>
@@ -450,8 +451,9 @@
             <td>
               <code>slices.Index</code>, <code>slices.Contains</code>,
               <code>slices.Equal</code>, <code>slices.Reverse</code>,
-              <code>slices.Min</code>, <code>slices.Max</code>, on slices of
-              integers
+              <code>slices.Min</code>, <code>slices.Max</code>,
+              <code>slices.Sort</code>, <code>slices.BinarySearch</code>, on
+              slices of integers
             </td>
           </tr>
           <tr>
@@ -468,6 +470,14 @@
               methods <code>Add</code>, <code>And</code>, <code>Or</code>,
               <code>Load</code>, <code>Store</code>, <code>Swap</code>,
               <code>CompareAndSwap</code>
+            </td>
+          </tr>
+          <tr>
+            <th scope="row"><code>errors</code>, <code>strconv</code></th>
+            <td>
+              <code>errors.New</code>; <code>strconv.Atoi</code>,
+              <code>strconv.ParseInt</code>, <code>strconv.ParseUint</code>. An
+              <code>error</code> is nil or not
             </td>
           </tr>
           <tr>

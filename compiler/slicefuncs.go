@@ -277,7 +277,129 @@ func slicesMinMax(fn string, max bool) intrinsic {
 	}
 }
 
+// slicesSort compiles slices.Sort(s): the elements in rising order, in
+// place. It is the simplest way there is: go through the slice as often as
+// it has elements, and let neighbours that are the wrong way round change
+// places. That is a number of steps the verifier follows one by one, the
+// square of the length, which is why this is for small arrays; and a step
+// does not branch on what it reads, so that there is one way through them.
+func slicesSort(g *fgen, v *ssa.Call, args []ssa.Value) {
+	s := args[0]
+	es, signed, ok := g.intSlice("slices.Sort", s)
+	if !ok || nilSlice(s) {
+		return
+	}
+	elem := elemOf(s.Type())
+	n, i, j := g.temp(8), g.temp(8), g.temp(8)
+	g.lenInto(s)
+	g.st(n, asm.R0)
+	g.emit(storeImm(i.off, 0))
+	outer, inner, next, out := g.e.newLabel(g.name), g.e.newLabel(g.name), g.e.newLabel(g.name), g.e.newLabel(g.name)
+	g.e.label(outer)
+	g.ld(asm.R4, i)
+	g.bound(asm.R1, n)
+	g.emit(asm.JGE.Reg(asm.R4, asm.R1, out))
+	// The round ends for the verifier where the element behind j is not in
+	// the slice; this check ends the rounds.
+	g.quietly(out, func() { g.elemPtr(s, es) })
+	g.emit(storeImm(j.off, 0))
+	g.e.label(inner)
+	g.quietly(next, func() {
+		g.ld(asm.R4, j)
+		g.elemPtr(s, es)
+		g.emit(asm.LoadMem(asm.R1, asm.R0, 0, asmSize(es)))
+		g.norm(asm.R1, elem)
+		g.ld(asm.R4, j)
+		g.emit(asm.Add.Imm(asm.R4, 1))
+		g.elemPtr(s, es)
+		g.emit(asm.LoadMem(asm.R2, asm.R0, 0, asmSize(es)))
+		g.norm(asm.R2, elem)
+		// If the second is below the first, each becomes the other.
+		g.less(asm.R2, asm.R1, es, signed)
+		g.emit(asm.Neg.Imm(asm.R3, 0))
+		g.emit(asm.Mov.Reg(asm.R4, asm.R1))
+		g.emit(asm.Xor.Reg(asm.R4, asm.R2))
+		g.emit(asm.And.Reg(asm.R4, asm.R3))
+		g.emit(asm.Xor.Reg(asm.R1, asm.R4))
+		g.emit(asm.Xor.Reg(asm.R2, asm.R4))
+		g.ld(asm.R4, j)
+		g.elemPtr(s, es)
+		g.emit(asm.StoreMem(asm.R0, 0, asm.R1, asmSize(es)))
+		g.ld(asm.R4, j)
+		g.emit(asm.Add.Imm(asm.R4, 1))
+		g.elemPtr(s, es)
+		g.emit(asm.StoreMem(asm.R0, 0, asm.R2, asmSize(es)))
+	})
+	g.ld(asm.R4, j)
+	g.emit(asm.Add.Imm(asm.R4, 1))
+	g.st(j, asm.R4)
+	g.emit(asm.Ja.Label(inner))
+	g.e.label(next)
+	g.ld(asm.R4, i)
+	g.emit(asm.Add.Imm(asm.R4, 1))
+	g.st(i, asm.R4)
+	g.emit(asm.Ja.Label(outer))
+	g.e.label(out)
+}
+
+// slicesBinarySearch compiles i, found := slices.BinarySearch(s, v) for a
+// sorted s: where v is or would be, which is how many elements are below
+// it, and whether one is equal to it. It does not halve: it looks at every
+// element, which is a loop the verifier can follow and, for the small
+// arrays of a BPF program, as good.
+func slicesBinarySearch(g *fgen, v *ssa.Call, args []ssa.Value) {
+	s := args[0]
+	es, signed, ok := g.intSlice("slices.BinarySearch", s)
+	if !ok {
+		return
+	}
+	dst := g.loc(v)
+	below, found := g.temp(8), g.temp(8)
+	g.emit(storeImm(below.off, 0))
+	g.emit(storeImm(found.off, 0))
+	if !nilSlice(s) {
+		elem := elemOf(s.Type())
+		n, i, want := g.temp(8), g.temp(8), g.temp(8)
+		g.reg(args[1], asm.R1)
+		g.st(want, asm.R1)
+		g.lenInto(s)
+		g.st(n, asm.R0)
+		g.emit(storeImm(i.off, 0))
+		loop, out := g.e.newLabel(g.name), g.e.newLabel(g.name)
+		g.e.label(loop)
+		g.ld(asm.R4, i)
+		g.bound(asm.R1, n)
+		g.emit(asm.JGE.Reg(asm.R4, asm.R1, out))
+		g.quietly(out, func() { g.elemPtr(s, es) })
+		g.emit(asm.LoadMem(asm.R1, asm.R0, 0, asmSize(es)))
+		g.norm(asm.R1, elem)
+		g.ld(asm.R2, want)
+		g.less(asm.R1, asm.R2, es, signed)
+		g.ld(asm.R4, below)
+		g.emit(asm.Add.Reg(asm.R4, asm.R3))
+		g.st(below, asm.R4)
+		g.emit(asm.Xor.Reg(asm.R1, asm.R2))
+		g.differ()
+		g.emit(asm.Xor.Imm(asm.R1, 1))
+		g.ld(asm.R4, found)
+		g.emit(asm.Or.Reg(asm.R4, asm.R1))
+		g.st(found, asm.R4)
+		g.ld(asm.R4, i)
+		g.emit(asm.Add.Imm(asm.R4, 1))
+		g.st(i, asm.R4)
+		g.emit(asm.Ja.Label(loop))
+		g.e.label(out)
+	}
+	g.ld(asm.R0, found)
+	g.forgetBool()
+	g.emit(asm.StoreMem(asm.R10, dst.off+8, asm.R0, asm.DWord))
+	g.forget(asm.R0, below)
+	g.emit(asm.StoreMem(asm.R10, dst.off, asm.R0, asm.DWord))
+}
+
 func init() {
+	intrinsics["slices.Sort"] = slicesSort
+	intrinsics["slices.BinarySearch"] = slicesBinarySearch
 	intrinsics["slices.Index"] = slicesIndex("slices.Index", false)
 	intrinsics["slices.Contains"] = slicesIndex("slices.Contains", true)
 	intrinsics["slices.Equal"] = slicesEqual

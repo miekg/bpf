@@ -195,6 +195,9 @@ func (g *fgen) runDefers() {
 			}
 			off += int16(g.slotSize(a.Type()))
 		}
+		if !s.unlock && s.kfunc == "" && g.c.recovers(s.callee) {
+			words = append(words, ptr(g.state.off))
+		}
 		if len(words) > 5 {
 			// Four in registers and a pointer to a block with the rest.
 			rest := words[4:]
@@ -227,6 +230,13 @@ func (g *fgen) runDefers() {
 	g.emit(asm.LoadMem(asm.R1, asm.R10, g.retVal.off, asm.DWord))
 	for i, back := range g.backs {
 		g.emit(asm.JEq.Imm(asm.R1, int32(i+1), back))
+	}
+	if g.recovered {
+		// It was a panic. A deferred call that recovered from it has
+		// set the state back: go on where Go does, which returns the
+		// results as they are.
+		g.emit(asm.LoadMem(asm.R1, asm.R10, g.state.off, asm.DWord))
+		g.emit(asm.JEq.Imm(asm.R1, 0, g.blockLabel(g.f.Recover)))
 	}
 	g.emit(asm.Mov.Imm(asm.R0, int32(g.panicStatus())))
 	g.emit(asm.Return())
