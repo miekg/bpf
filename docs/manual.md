@@ -552,6 +552,49 @@ for k, v := range objs.Counts.All() { … }
 
 For a `map[K]*V`, the userland type is `rt.Map[K, V]`.
 
+### A lock in a map value
+
+Programs run on every CPU at once, and `m[k].n++` on a shared map can lose a count. For one number
+`sync/atomic` is the answer. For values that have to change together, put a `sync.Mutex` in the value: it
+is the kernel's spin lock.
+
+```go
+type Stat struct {
+	mu      sync.Mutex
+	Packets uint64
+	Bytes   uint64
+}
+
+var flows = make(map[uint32]*Stat, 1024)
+
+s := flows[key]
+if s == nil {
+	flows[key] = &Stat{Packets: 1, Bytes: n}
+	return bpf.XDPPass
+}
+s.mu.Lock()
+s.Packets++
+s.Bytes += n
+s.mu.Unlock()
+```
+
+The kernel is strict about what happens while the lock is held, and the compiler checks it:
+
+- **Nothing is called.** No map lookup or update, no helper of package `bpf`, no function of your own, no
+  `range` loop: only code that stays in the program, such as arithmetic on the fields. Look things up
+  before `Lock`.
+- **The lock is given back on every path.** A `return` between `Lock` and `Unlock` is a compile error;
+  `defer s.mu.Unlock()` works and covers them all. A panic under the lock, an index out of range for
+  example, gives the lock back before the program ends.
+- **One lock at a time**, and not in a `range` over a map.
+- **Only in a map value**, reached through the pointer a lookup gives, in a plain map or a `//bpf:array` map.
+  Not in a variable, and not in a per-CPU or LRU map.
+- **The value is not copied whole in the kernel**: `v := *s` reads the lock, which the kernel refuses. Read
+  the fields.
+
+The lock is between the programs in the kernel. Userland does not take it: `objs.Flows.Get(k)` copies the
+value as it is at that moment, with a mutex in it that is not locked.
+
 ### Going through a map in the kernel
 
 `range` over a map works in the kernel too:
@@ -1547,6 +1590,7 @@ Package-level variables of other packages cannot be used either.
 | `slices`                    | `slices.Index`, `slices.Contains`, `slices.Equal`, `slices.Reverse`, `slices.Min`, `slices.Max`                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | on slices of integers; `Min` and `Max` of an empty slice panic                                                     |
 | `sync/atomic`               | `atomic.Add`, `atomic.And`, `atomic.Or`, `atomic.Load`, `atomic.Store`, `atomic.Swap` and `atomic.CompareAndSwap`, each for `Int32`, `Int64`, `Uint32`, `Uint64` and `Uintptr` (`atomic.AddUint64`)                                                                                                                                                                                                                                                                                                                                                                 | on package-level variables and on values in maps                                                                   |
 | `sync/atomic`               | the types `atomic.Int32`, `atomic.Int64`, `atomic.Uint32`, `atomic.Uint64`, `atomic.Uintptr` with their methods `Add`, `And`, `Or`, `Load`, `Store`, `Swap`, `CompareAndSwap`                                                                                                                                                                                                                                                                                                                                                                                       |                                                                                                                    |
+| `sync`                      | the type `sync.Mutex` with its methods `Lock` and `Unlock`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | in a map value only; see "A lock in a map value" in section 3                                                      |
 | `time`                      | `time.Duration.Nanoseconds`, `time.Duration.Microseconds`, `time.Duration.Milliseconds`                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | whole numbers; `Seconds`, `Minutes` and `Hours` are floating point                                                 |
 
 What people reach for and do not find, and what to write instead:
@@ -1562,7 +1606,7 @@ What people reach for and do not find, and what to write instead:
 | `sort`, `maps`, `slices.Sort`, `BinarySearch`, `IndexFunc`, slices of structs or strings                 | loops                                                                                                       |
 | `errors`, `error` values                                                                                 | an integer result                                                                                           |
 | `math` functions, `float64`                                                                              | nothing: BPF has no floating point                                                                          |
-| `sync.Mutex`                                                                                             | `sync/atomic`, or a per-CPU map                                                                             |
+| `sync.RWMutex`, `sync.Once`, `sync.WaitGroup`, a `sync.Mutex` in a variable                              | a `sync.Mutex` in a map value, `sync/atomic`, or a per-CPU map                                              |
 
 ### Directives
 

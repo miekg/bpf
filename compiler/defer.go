@@ -25,6 +25,7 @@ type deferSite struct {
 	ins    *ssa.Defer
 	callee *ssa.Function
 	kfunc  string // set when the callee is a kernel function
+	unlock bool   // defer mu.Unlock() on a sync.Mutex
 	pk     string // which variant of the callee, see slices.go
 	flag   loc
 	args   loc // the arguments, one slot each, in order
@@ -93,8 +94,8 @@ func (g *fgen) findDefers() {
 			if o := callee.Origin(); o != nil {
 				origin = o
 			}
-			s := &deferSite{ins: d, callee: callee, kfunc: g.c.kfuncs[origin]}
-			if s.kfunc == "" && (origin.Pkg != g.c.spkg || len(callee.Blocks) == 0) {
+			s := &deferSite{ins: d, callee: callee, kfunc: g.c.kfuncs[origin], unlock: origin.RelString(nil) == mutexUnlock}
+			if s.kfunc == "" && !s.unlock && (origin.Pkg != g.c.spkg || len(callee.Blocks) == 0) {
 				g.errorf("defer is supported for calls of functions of this package in BPF; wrap %s in one", origin.RelString(nil))
 				continue
 			}
@@ -115,7 +116,7 @@ func (g *fgen) findDefers() {
 			if size > 0 {
 				s.args = g.alloc(size)
 			}
-			if s.kfunc == "" {
+			if s.kfunc == "" && !s.unlock {
 				s.pk = g.calleeVariant(callArgs(com))
 				if g.c.resultPtr(g, callee) {
 					s.res = g.alloc(g.slotSize(callee.Signature.Results()))
@@ -207,7 +208,9 @@ func (g *fgen) runDefers() {
 		for i, w := range words {
 			w(asm.R1 + asm.Register(i))
 		}
-		if s.kfunc != "" {
+		if s.unlock {
+			g.emit(asm.FnSpinUnlock.Call())
+		} else if s.kfunc != "" {
 			g.e.relos = append(g.e.relos, rt.Relo{Insn: len(g.e.insns), Kfunc: s.kfunc})
 			g.emit(asm.Instruction{OpCode: asm.OpCode(asm.JumpClass).SetJumpOp(asm.Call), Src: asm.PseudoKfuncCall})
 		} else {

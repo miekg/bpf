@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
+	"sync"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/btf"
@@ -141,6 +142,14 @@ func btfOf(t reflect.Type) (btf.Type, bool) {
 			Nelems: uint32(t.Len()),
 		}, true
 	case reflect.Struct:
+		if t == reflect.TypeFor[sync.Mutex]() {
+			// The kernel's own lock, by its name and size: that is what
+			// makes a sync.Mutex in a map value one. Go's is twice as
+			// large; the other half is a gap in the struct it is in.
+			return &btf.Struct{Name: "bpf_spin_lock", Size: 4, Members: []btf.Member{
+				{Name: "val", Type: &btf.Int{Name: "uint32", Size: 4, Encoding: btf.Unsigned}},
+			}}, true
+		}
 		st := &btf.Struct{Name: btfName(t.Name()), Size: size}
 		for f := range t.Fields() {
 			ft, ok := btfOf(f.Type)

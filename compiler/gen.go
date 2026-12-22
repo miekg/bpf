@@ -166,6 +166,12 @@ type fgen struct {
 	backs  []string     // the labels of those returns
 	panics bool
 	failTo string // where a failed bounds check goes instead of panicking
+
+	// sync.Mutex: which Lock an instruction runs under, the Lock of the
+	// instruction being compiled, and all of them. See mutex.go.
+	held   map[ssa.Instruction]*lockSite
+	lock   *lockSite
+	locks  []*lockSite
 	loops  []*rangeLoop
 	each   []*mapLoop // loops over maps, see each.go
 	cb     *mapLoop   // the one whose body is being compiled
@@ -221,6 +227,10 @@ func newFgen(c *compiler, e *emitter, f *ssa.Function, pk string, entry bool) *f
 }
 
 func (g *fgen) emit(ins asm.Instruction) {
+	if g.lock != nil && ins.OpCode.JumpOp() == asm.Call && !g.lock.told {
+		g.lock.told = true
+		g.errorf("this calls the kernel or a function while a sync.Mutex is held, which the kernel does not allow: between Lock and Unlock there can only be code that stays in the program (no maps, no helpers, no loops over a range)")
+	}
 	if g.cb != nil {
 		// The body of a map loop has its frame in R9: see each.go.
 		if ins.Dst == asm.R10 {
@@ -252,6 +262,11 @@ func (g *fgen) blockLabel(b *ssa.BasicBlock) string {
 func (g *fgen) panicLabel() string {
 	if g.failTo != "" {
 		return g.failTo
+	}
+	if l := g.lock; l != nil && !l.deferred {
+		// A panic with the lock held gives it back first.
+		l.stub, g.panics = true, true
+		return l.label
 	}
 	if g.cb != nil {
 		g.cb.usesBad = true
@@ -1426,6 +1441,7 @@ func (g *fgen) run() {
 			g.e.toEnd(bodie.from, bodie.to)
 		}
 	}()
+	g.unlockStubs()
 	if len(g.defers) > 0 {
 		g.runDefers() // before the panic exit: a deferred call can panic too
 	}
@@ -1698,6 +1714,7 @@ func (g *fgen) prepare() {
 	g.findPrintfs()
 	g.findOrs()
 	g.findDefers()
+	g.findLocks()
 	g.findLoops()
 	g.findEach()
 	g.findTails()
@@ -2025,6 +2042,10 @@ func hasPhi(b *ssa.BasicBlock) bool {
 func (g *fgen) instr(ins ssa.Instruction) {
 	if g.skip[ins] {
 		return
+	}
+	if l := g.held[ins]; l != nil {
+		g.lock = l
+		defer func() { g.lock = nil }()
 	}
 	switch v := ins.(type) {
 	case *ssa.DebugRef:

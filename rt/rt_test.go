@@ -2,6 +2,7 @@ package rt
 
 import (
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/cilium/ebpf"
@@ -55,6 +56,23 @@ func TestMapBTF(t *testing.T) {
 	}
 	if BTFOf[struct{ P *int }]() != nil {
 		t.Error("a struct with a pointer should have no BTF")
+	}
+}
+
+// TestMutexBTF checks that a sync.Mutex is described as the kernel's lock.
+func TestMutexBTF(t *testing.T) {
+	type locked struct {
+		N  uint32
+		mu sync.Mutex
+		M  uint64
+	}
+	st, ok := BTFOf[locked]().(*btf.Struct)
+	if !ok || len(st.Members) != 3 || st.Size != 24 {
+		t.Fatalf("got %v", BTFOf[locked]())
+	}
+	lock, ok := st.Members[1].Type.(*btf.Struct)
+	if !ok || lock.Name != "bpf_spin_lock" || lock.Size != 4 || st.Members[1].Offset != 32 || st.Members[2].Offset != 128 {
+		t.Errorf("the mutex is described as %v at bit %d, and what follows is at bit %d", st.Members[1].Type, st.Members[1].Offset, st.Members[2].Offset)
 	}
 }
 
