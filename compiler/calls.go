@@ -619,6 +619,8 @@ func (g *fgen) call(v *ssa.Call) {
 			g.set(v, asm.R0)
 		case "copy":
 			g.copySlices(v, com.Args[0], com.Args[1])
+		case "recover":
+			g.recoverCall(v)
 		case "clear":
 			g.clear(com.Args[0])
 		default:
@@ -724,6 +726,15 @@ func (g *fgen) call(v *ssa.Call) {
 			g.errorf("%s", why(a.Type()))
 			return
 		}
+	}
+	if g.c.recovers(callee) {
+		// Called and not deferred: there is no panic to ask about.
+		calm := g.temp(8)
+		g.emit(storeImm(calm.off, 0))
+		words = append(words, func(r asm.Register) {
+			g.emit(asm.Mov.Reg(r, asm.R10))
+			g.emit(asm.Add.Imm(r, int32(calm.off)))
+		})
 	}
 	if len(words) > 5 {
 		// Only five registers carry arguments. Keep four, and pass the

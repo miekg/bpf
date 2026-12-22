@@ -1295,9 +1295,9 @@ nothing in the loop that can panic.
 | local maps and channels                                                        | package-level ones                                                                                              |
 | `len(m)`                                                                       | count in a `range` over the map, or in userland                                                                 |
 | function values: a function or literal that is stored, passed on or returned   | call it where it is; see "Function literals". An array of programs is the exception: section 3                  |
-| `defer` in a loop, `recover`                                                   | see "defer" below                                                                                               |
+| `defer` in a loop                                                              | see "defer" below                                                                                               |
 | goroutines, a receive that waits, `select` with more than one case             | none: a program runs to completion. A `//bpf:queue` channel can be received from in a `select` with a `default` |
-| interfaces, type switches                                                      | concrete types, generics                                                                                        |
+| interfaces, type switches, errors that are more than nil or not                | concrete types, generics; see "Errors" below                                                                    |
 | floating point                                                                 | integers                                                                                                        |
 | recursion                                                                      | a bounded loop                                                                                                  |
 | `time`, `fmt`, `errors`, the rest of the standard library                      | the helpers in package `bpf`                                                                                    |
@@ -1435,12 +1435,65 @@ n := table[i] // may panic: the task is released all the same
   reference from a kernel function across code that can panic (section 5).
 - A deferred call that panics makes the function panic; the calls deferred before it still run.
 - A deferred call can change the function's result, if the result has a name: `func f() (n int)` with
-  `defer func() { n++ }()` returns one more. With a panic there is no result to change: the function returns
-  what a panic returns, after the deferred calls.
-- Not supported: `defer` in a loop, `defer` of a helper or builtin directly (wrap it in a function), and
-  `recover`.
+  `defer func() { n++ }()` returns one more. With a panic there is no result to change, unless the deferred
+  call recovers: see below.
+- Not supported: `defer` in a loop, and `defer` of a helper or builtin directly (wrap it in a function).
 
 Each `defer` statement costs a flag and room for its arguments on the stack.
+
+### recover
+
+A panic ends a program with result 0, which for XDP is "abort" and for a cgroup program "deny".
+A deferred function that calls `recover` stops the panic, and the function returns its results as they are,
+which the deferred function can set. That is how a program chooses what a panic means:
+
+```go
+//bpf:xdp
+func Filter(ctx *bpf.XDP) (verdict int) {
+	defer func() {
+		if recover() != nil {
+			verdict = bpf.XDPPass // a packet too short to look at is let through
+		}
+	}()
+	pkt := ctx.Packet()
+	if pkt[23] == 6 && binary.BigEndian.Uint16(pkt[36:]) == 22 {
+		return bpf.XDPDrop
+	}
+	return bpf.XDPPass
+}
+```
+
+- It works in any function, for its own panics and for those of the functions it calls.
+- What `recover` gives is nil or not: there is no value in it to look at.
+- `recover` only finds a panic in a function that was deferred, as in Go. Anywhere else it gives nil.
+- A function with results that have no name returns zeros after a recovered panic, as in Go.
+
+### Errors
+
+An `error` is a word that is nil or not. It can be a result, be passed on and be compared with `nil`, which
+is what most code does with one:
+
+```go
+func port(s string) (uint16, error) {
+	n, err := strconv.ParseUint(s, 10, 16)
+	if err != nil {
+		return 0, err
+	}
+	if n == 0 {
+		return 0, errors.New("port 0")
+	}
+	return uint16(n), nil
+}
+```
+
+- `errors.New` and the functions of `strconv` make errors. The text of `errors.New` is there for the Go
+  that reads it; the kernel side keeps none of it.
+- There is no `err.Error()`, no `errors.Is`, no `fmt.Errorf`, no error type of your own, and two errors
+  cannot be told apart: all that is known of one is that it is not nil. An error cannot be stored in a
+  struct, a map or a package-level variable.
+- `strconv.Atoi`, `strconv.ParseInt` and `strconv.ParseUint` give what Go gives, the nearest number that
+  fits included. The base and the number of bits are constants, and base 0, which reads `0x` and the like
+  off the text, is not there.
 
 ### Limits that are not about the language
 
@@ -1579,12 +1632,14 @@ Package-level variables of other packages cannot be used either.
 
 | Package                     | What works                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | Notes                                                                                                              |
 | --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| builtin                     | `len`, `cap`, `copy`, `min`, `max`, `delete`, `clear`, `print`, `println`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | `make` only with a constant length, or for a package-level map or channel; no `append`                             |
+| builtin                     | `len`, `cap`, `copy`, `min`, `max`, `delete`, `clear`, `recover`, `print`, `println`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | `make` only with a constant length, or for a package-level map or channel; no `append`                             |
 | `cmp`                       | `cmp.Compare` and `cmp.Less` on integers and strings, `cmp.Or` on integers                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | `cmp.Or` does not pick between strings                                                                             |
+| `errors`                    | `errors.New`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | an error is nil or not; see "Errors"                                                                               |
 | `unsafe`                    | `unsafe.Pointer` to see bytes as a struct, `unsafe.Sizeof`, `unsafe.Offsetof`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | section 4                                                                                                          |
 | `encoding/binary`           | `binary.BigEndian.Uint16`, `binary.BigEndian.Uint32`, `binary.BigEndian.Uint64`, `binary.BigEndian.PutUint16`, `binary.BigEndian.PutUint32`, `binary.BigEndian.PutUint64`; `binary.LittleEndian.Uint16`, `binary.LittleEndian.Uint32`, `binary.LittleEndian.Uint64`, `binary.LittleEndian.PutUint16`, `binary.LittleEndian.PutUint32`, `binary.LittleEndian.PutUint64`; `binary.NativeEndian.Uint16`, `binary.NativeEndian.Uint32`, `binary.NativeEndian.Uint64`, `binary.NativeEndian.PutUint16`, `binary.NativeEndian.PutUint32`, `binary.NativeEndian.PutUint64` | on slices of bytes, the packet included                                                                            |
 | `math/bits`                 | `bits.ReverseBytes` for 16, 32 and 64 bits; `bits.OnesCount`, `bits.Len`, `bits.LeadingZeros`, `bits.TrailingZeros`, `bits.RotateLeft` and `bits.Reverse`, each also for 8, 16, 32 and 64 bits (`bits.OnesCount32`); `bits.Add`, `bits.Sub` and `bits.Mul`, also for 32 and 64 bits                                                                                                                                                                                                                                                                                 |                                                                                                                    |
 | `math/rand`, `math/rand/v2` | `rand.Uint32`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | the kernel's generator                                                                                             |
+| `strconv`                   | `strconv.Atoi`, `strconv.ParseInt`, `strconv.ParseUint`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | the base and the number of bits are constants; no base 0                                                           |
 | `strings`                   | `strings.HasPrefix`, `strings.HasSuffix`, `strings.Index`, `strings.IndexByte`, `strings.LastIndexByte`, `strings.Contains`, `strings.Compare`, `strings.EqualFold`, `strings.Cut`, `strings.TrimPrefix`, `strings.TrimSuffix`, `strings.TrimSpace`, `strings.LastIndex`, `strings.IndexAny`, `strings.ContainsAny`, `strings.Count`, `strings.Trim`, `strings.TrimLeft`, `strings.TrimRight`                                                                                                                                                                       | none makes a new string; `EqualFold` and `TrimSpace` know ASCII only; a set of characters is a constant; section 4 |
 | `bytes`                     | `bytes.Equal`, `bytes.HasPrefix`, `bytes.HasSuffix`, `bytes.Index`, `bytes.IndexByte`, `bytes.LastIndexByte`, `bytes.Contains`, `bytes.Compare`, `bytes.EqualFold`, `bytes.Cut`, `bytes.TrimPrefix`, `bytes.TrimSuffix`, `bytes.TrimSpace`, `bytes.LastIndex`, `bytes.IndexAny`, `bytes.ContainsAny`, `bytes.Count`, `bytes.Trim`, `bytes.TrimLeft`, `bytes.TrimRight`                                                                                                                                                                                              | the same, for slices of bytes                                                                                      |
 | `slices`                    | `slices.Index`, `slices.Contains`, `slices.Equal`, `slices.Reverse`, `slices.Min`, `slices.Max`                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | on slices of integers; `Min` and `Max` of an empty slice panic                                                     |
@@ -1595,18 +1650,18 @@ Package-level variables of other packages cannot be used either.
 
 What people reach for and do not find, and what to write instead:
 
-| Not there                                                                                                | Instead                                                                                                     |
-| -------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| `fmt`, `log`                                                                                             | `bpf.Printf`, `println`; in an iterator `bpf.SeqPrintf`; into an array `bpf.Sprintf`                        |
-| `strings.Split`, `Fields`, `Join`, `Replace`, `ToUpper`, `ToLower`, `Builder`, `+` on strings, `strconv` | nothing makes a new string. Take a string apart with `Cut` and `Index`; `copy` into an array to change text |
-| `strings.IndexRune`, `IndexFunc`, `LastIndexAny`, `TrimFunc`                                             | a loop over the bytes                                                                                       |
-| `binary.Read`, `binary.Write`, `binary.Size`                                                             | the `Uint` and `PutUint` functions, or a struct over the bytes with `unsafe.Pointer`                        |
-| `bits.Div`, `bits.Rem`                                                                                   | `/` and `%` on 64 bits                                                                                      |
-| `time.Now`, `time.Since`                                                                                 | `bpf.KtimeGetNs()`; `time.Duration`, its constants and `Milliseconds()` are fine                            |
-| `sort`, `maps`, `slices.Sort`, `BinarySearch`, `IndexFunc`, slices of structs or strings                 | loops                                                                                                       |
-| `errors`, `error` values                                                                                 | an integer result                                                                                           |
-| `math` functions, `float64`                                                                              | nothing: BPF has no floating point                                                                          |
-| `sync.RWMutex`, `sync.Once`, `sync.WaitGroup`, a `sync.Mutex` in a variable                              | a `sync.Mutex` in a map value, `sync/atomic`, or a per-CPU map                                              |
+| Not there                                                                                                                                | Instead                                                                                                                                            |
+| ---------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `fmt`, `log`                                                                                                                             | `bpf.Printf`, `println`; in an iterator `bpf.SeqPrintf`; into an array `bpf.Sprintf`                                                               |
+| `strings.Split`, `Fields`, `Join`, `Replace`, `ToUpper`, `ToLower`, `Builder`, `+` on strings, `strconv.Itoa` and the other ways to text | nothing makes a new string. Take a string apart with `Cut` and `Index`; `copy` into an array to change text; `bpf.Sprintf` writes numbers into one |
+| `strings.IndexRune`, `IndexFunc`, `LastIndexAny`, `TrimFunc`                                                                             | a loop over the bytes                                                                                                                              |
+| `binary.Read`, `binary.Write`, `binary.Size`                                                                                             | the `Uint` and `PutUint` functions, or a struct over the bytes with `unsafe.Pointer`                                                               |
+| `bits.Div`, `bits.Rem`                                                                                                                   | `/` and `%` on 64 bits                                                                                                                             |
+| `time.Now`, `time.Since`                                                                                                                 | `bpf.KtimeGetNs()`; `time.Duration`, its constants and `Milliseconds()` are fine                                                                   |
+| `sort`, `maps`, `slices.Sort`, `BinarySearch`, `IndexFunc`, slices of structs or strings                                                 | loops                                                                                                                                              |
+| `errors.Is`, `errors.As`, `fmt.Errorf`, `err.Error()`                                                                                    | an error is nil or not; give the reason as an integer result next to it                                                                            |
+| `math` functions, `float64`                                                                                                              | nothing: BPF has no floating point                                                                                                                 |
+| `sync.RWMutex`, `sync.Once`, `sync.WaitGroup`, a `sync.Mutex` in a variable                                                              | a `sync.Mutex` in a map value, `sync/atomic`, or a per-CPU map                                                                                     |
 
 ### Directives
 

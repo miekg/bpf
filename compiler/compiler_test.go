@@ -37,6 +37,7 @@ import (
 	"github.com/miekg/bpf/internal/tests/arith"
 	"github.com/miekg/bpf/internal/tests/closures"
 	"github.com/miekg/bpf/internal/tests/cmps"
+	"github.com/miekg/bpf/internal/tests/conv"
 	"github.com/miekg/bpf/internal/tests/deferred"
 	"github.com/miekg/bpf/internal/tests/each"
 	"github.com/miekg/bpf/internal/tests/global"
@@ -48,6 +49,7 @@ import (
 	"github.com/miekg/bpf/internal/tests/mutex"
 	"github.com/miekg/bpf/internal/tests/panics"
 	"github.com/miekg/bpf/internal/tests/progs"
+	"github.com/miekg/bpf/internal/tests/recov"
 	"github.com/miekg/bpf/internal/tests/resize"
 	"github.com/miekg/bpf/internal/tests/skb"
 	"github.com/miekg/bpf/internal/tests/slicefn"
@@ -420,6 +422,77 @@ func TestMutex(t *testing.T) {
 	}
 }
 
+// TestStrconv parses numbers out of text in the kernel and as plain Go, and
+// passes errors around.
+func TestStrconv(t *testing.T) {
+	_, coll := load(t, "../internal/tests/conv")
+	prog := coll.Programs["Run"]
+	rng := rand.New(rand.NewSource(13))
+	words := []string{"", "0", "-0", "+", "-", "12", "-128", "127", "128", "-129", "255", "256", "65535", "65536", "1", "2",
+		"9223372036854775807", "9223372036854775808", "-9223372036854775808", "-9223372036854775809",
+		"18446744073709551615", "18446744073709551616", "99999999999999999999", "99999999999999999999x",
+		"x9", "1x", "ff", "FF", "fg", "7fffffff", "80000000", "-80000000", "-80000001", "zz", "1_000", " 1", "1 ",
+		"+5", "--5", "+-5", "0x10", "101", "102", "777", "778", "-777", "ffffffffffffffff", "10000000000000000",
+		"1111111111111111111111111111111", "0000000000000000000000000000007", "3w", "3W", "3x", "-", "00", "080"}
+	const chars = "0123456789abcdefABCDEFzZ+-_ x"
+	results := map[uint32]bool{}
+	for range 4000 {
+		pkt := make([]byte, 64)
+		rng.Read(pkt[:8])
+		w := words[rng.Intn(len(words))]
+		if rng.Intn(3) == 0 {
+			b := make([]byte, rng.Intn(24))
+			for i := range b {
+				b[i] = chars[rng.Intn(len(chars))]
+				if rng.Intn(3) > 0 {
+					b[i] = chars[rng.Intn(10)]
+				}
+			}
+			w = string(b)
+		}
+		pkt[0] = byte(len(w))
+		copy(pkt[8:], w)
+		got, _, err := prog.Test(pkt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := conv.Run(bpf.NewXDP(pkt)); got != want {
+			t.Fatalf("%q: kernel returned %#x, Go %#x", w, got, want)
+		}
+		results[got] = true
+	}
+	if len(results) < 500 {
+		t.Errorf("%d different results in 4000 runs", len(results))
+	}
+}
+
+// TestRecover panics and recovers in the kernel and as plain Go.
+func TestRecover(t *testing.T) {
+	_, coll := load(t, "../internal/tests/recov")
+	rng := rand.New(rand.NewSource(14))
+	results := map[uint32]int{}
+	for range 2000 {
+		pkt := make([]byte, 16+rng.Intn(48))
+		rng.Read(pkt)
+		if rng.Intn(8) == 0 {
+			pkt[3] = 9
+		}
+		for name, fn := range map[string]func(*bpf.XDP) uint32{"Run": recov.Run, "Plain": recov.Plain} {
+			got, _, err := coll.Programs[name].Test(pkt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := fn(bpf.NewXDP(pkt)); got != want {
+				t.Fatalf("%s: packet %x: kernel returned %#x, Go %#x", name, pkt, got, want)
+			}
+			results[got]++
+		}
+	}
+	if results[77] < 200 || results[77] > 1500 || len(results) < 1000 {
+		t.Errorf("%d different results in 2000 runs, of which %d recovered in Run", len(results), results[77])
+	}
+}
+
 func TestResize(t *testing.T) {
 	_, coll := load(t, "../internal/tests/resize")
 	prog := coll.Programs["Run"]
@@ -774,7 +847,6 @@ func TestUnsupported(t *testing.T) {
 	for _, want := range []string{
 		"bad.go:24:2: goroutines are not supported",
 		"defer in a loop is not supported",
-		"builtin recover is not supported",
 		"package-level variable counter: a string cannot be stored",
 		"initial value of package-level variable start must be built from constants",
 		"fmt.Sprint is not available in BPF",
@@ -789,6 +861,9 @@ func TestUnsupported(t *testing.T) {
 		"a sync.Mutex only works in the value of a map",
 		"this calls the kernel or a function while a sync.Mutex is held",
 		"this return leaves a sync.Mutex locked",
+		"strconv.ParseInt: the base and the number of bits have to be constants in BPF",
+		"interface method calls are not supported",
+		"errors.Is is not available in BPF",
 		"map recent: a value with a sync.Mutex needs a plain map or a //bpf:array one",
 		"key type string",
 		"receiving from a channel",

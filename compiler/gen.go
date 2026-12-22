@@ -169,6 +169,13 @@ type fgen struct {
 
 	// sync.Mutex: which Lock an instruction runs under, the Lock of the
 	// instruction being compiled, and all of them. See mutex.go.
+	// recover: where a function that calls it keeps the pointer it is
+	// given to the panic state of its caller, and that state in a function
+	// with a deferred call that recovers. See recover.go.
+	recArg    loc
+	state     loc
+	recovered bool
+
 	held   map[ssa.Instruction]*lockSite
 	lock   *lockSite
 	locks  []*lockSite
@@ -310,6 +317,10 @@ func (g *fgen) kindOf(t types.Type) kind {
 		return kTuple
 	case *types.Map, *types.Chan:
 		return kHandle
+	case *types.Interface:
+		// An error, or what recover gives: a word that is nil or not.
+		// Nothing makes any other interface value (see MakeInterface).
+		return kScalar
 	}
 	return kBad
 }
@@ -1327,6 +1338,7 @@ func (g *fgen) run() {
 		p    ssa.Value // a parameter, or a variable a function literal uses
 		k    kind
 		part int16 // which word of the parameter
+		rec  bool  // the pointer to the caller's panic state, for recover
 	}
 	var words []word
 	if g.viaPtr {
@@ -1335,10 +1347,10 @@ func (g *fgen) run() {
 	for _, p := range f.Params {
 		switch k := g.kindOf(p.Type()); k {
 		case kScalar, kAgg:
-			words = append(words, word{p, k, 0})
+			words = append(words, word{p: p, k: k})
 		case kSlice:
 			for part := range int16(sliceWords) {
-				words = append(words, word{p, k, part})
+				words = append(words, word{p: p, k: k, part: part})
 			}
 		default:
 			g.c.errorf(p.Pos(), "parameter %s: %s", p.Name(), why(p.Type()))
@@ -1347,7 +1359,10 @@ func (g *fgen) run() {
 	// A function literal gets the variables it uses of the functions
 	// around it as further parameters: a pointer to each. See closures.go.
 	for _, v := range f.FreeVars {
-		words = append(words, word{v, kScalar, 0})
+		words = append(words, word{p: v, k: kScalar})
+	}
+	if g.c.recovers(f) && !g.entry {
+		words = append(words, word{rec: true})
 	}
 	inRegs := len(words)
 	var block loc
@@ -1358,6 +1373,9 @@ func (g *fgen) run() {
 	}
 	take := func(w word, r asm.Register) {
 		switch {
+		case w.rec:
+			g.recArg = g.alloc(8)
+			g.emit(asm.StoreMem(asm.R10, g.recArg.off, r, asm.DWord))
 		case w.p == nil: // the hidden result pointer
 			g.retPtr = g.alloc(8)
 			g.emit(asm.StoreMem(asm.R10, g.retPtr.off, r, asm.DWord))
@@ -1402,6 +1420,7 @@ func (g *fgen) run() {
 	for _, s := range g.defers {
 		g.emit(storeImm(s.flag.off, 0))
 	}
+	g.recoverSetup()
 	for _, r := range g.loops {
 		g.emit(storeImm(r.flag.off, 0))
 	}
@@ -1415,9 +1434,9 @@ func (g *fgen) run() {
 		for _, l := range g.each {
 			inBody = inBody || l.body[b]
 		}
-		// f.Recover is where Go continues after recover(), which is not
-		// supported; nothing jumps there.
-		if b != f.Recover && !inBody && !g.dead[b] {
+		// f.Recover is where Go continues after a panic that a deferred
+		// call recovered from; nothing else gets there.
+		if (b != f.Recover || g.recovered) && !inBody && !g.dead[b] {
 			blocks = append(blocks, b)
 		}
 	}
@@ -1454,6 +1473,9 @@ func (g *fgen) run() {
 			g.c.errorf(g.f.Pos(), "internal error: %s can panic but was not expected to", g.name)
 		}
 		g.e.label(g.name + ".panic")
+		if g.recovered {
+			g.emit(storeImm(g.state.off, 1)) // for a deferred call to ask about
+		}
 		g.loopLeave(nil)
 		if len(g.defers) > 0 {
 			g.emit(storeImm(g.retVal.off, 0)) // no return to go back to
@@ -1663,6 +1685,11 @@ func (g *fgen) returnViaPtr(v *ssa.Return) {
 // parameter per machine word.
 func (g *fgen) funcInfo() rt.Func {
 	fn := rt.Func{Insn: len(g.e.insns), Name: g.name, Global: g.c.globalFn[g.f]}
+	defer func() {
+		if g.c.recovers(g.f) && !g.entry {
+			fn.Params = append(fn.Params, rt.Param{Name: "panicking", Pointer: true})
+		}
+	}()
 	if !g.entry && g.c.resultPtr(g, g.f) {
 		size := 0
 		for res := range g.f.Signature.Results().Variables() {

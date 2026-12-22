@@ -260,6 +260,7 @@ type compiler struct {
 	loops       map[*ssa.Function][]*rangeLoop // per program
 	iterLoops   bool                           // range loops of the program being compiled use the iterator
 	panicky     map[*ssa.Function]bool         // see mayPanic
+	recovering  map[*ssa.Function]bool         // see recovers
 	sliceMemo   map[sliceKey]*sliceInfo        // see slices
 	strings     map[string]int64               // format strings placed in the data map
 	sources     map[string][]string            // source files, by line
@@ -326,17 +327,18 @@ func Compile(dir string) (*Result, error) {
 		maps:  map[*types.Var]*Map{},
 		seen:  map[string]bool{},
 
-		sources:   map[string][]string{},
-		kfuncs:    map[*ssa.Function]string{},
-		globalFn:  map[*ssa.Function]bool{},
-		loops:     map[*ssa.Function][]*rangeLoop{},
-		panicky:   map[*ssa.Function]bool{},
-		sliceMemo: map[sliceKey]*sliceInfo{},
-		strings:   map[string]int64{},
-		consts:    map[string]int64{},
-		kernel:    map[*types.TypeName]string{},
-		inits:     map[*types.Var]ast.Expr{},
-		globals:   map[*types.Var]*Global{},
+		sources:    map[string][]string{},
+		kfuncs:     map[*ssa.Function]string{},
+		globalFn:   map[*ssa.Function]bool{},
+		loops:      map[*ssa.Function][]*rangeLoop{},
+		panicky:    map[*ssa.Function]bool{},
+		recovering: map[*ssa.Function]bool{},
+		sliceMemo:  map[sliceKey]*sliceInfo{},
+		strings:    map[string]int64{},
+		consts:     map[string]int64{},
+		kernel:     map[*types.TypeName]string{},
+		inits:      map[*types.Var]ast.Expr{},
+		globals:    map[*types.Var]*Global{},
 	}
 	res := &Result{PkgName: pkg.Name, PkgPath: pkg.PkgPath, License: "GPL", pkg: pkg}
 
