@@ -49,6 +49,7 @@ import (
 	"github.com/miekg/bpf/internal/tests/progs"
 	"github.com/miekg/bpf/internal/tests/resize"
 	"github.com/miekg/bpf/internal/tests/skb"
+	"github.com/miekg/bpf/internal/tests/slicefn"
 	"github.com/miekg/bpf/internal/tests/slices"
 	"github.com/miekg/bpf/internal/tests/socks"
 	"github.com/miekg/bpf/internal/tests/strs"
@@ -293,6 +294,52 @@ func TestCmp(t *testing.T) {
 	}
 	if len(results) < 2000 {
 		t.Errorf("%d different results in 3000 runs", len(results))
+	}
+}
+
+// TestSliceFuncs runs package slices of the standard library in the kernel
+// and as plain Go on the same packets.
+func TestSliceFuncs(t *testing.T) {
+	_, coll := load(t, "../internal/tests/slicefn")
+	prog := coll.Programs["Run"]
+	rng := rand.New(rand.NewSource(8))
+	panics, results := 0, map[uint32]bool{}
+	for range 3000 {
+		pkt := make([]byte, 64)
+		rng.Read(pkt)
+		switch rng.Intn(6) {
+		case 0:
+			copy(pkt[24:40], pkt[8:24]) // slices that are equal
+		case 1:
+			clear(pkt[8:40]) // and numbers that are
+		case 2:
+			for i := 8; i < 56; i++ {
+				pkt[i] |= 0x80 // below zero, as signed numbers
+			}
+		}
+		got, out, err := prog.Test(pkt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := bpf.NewXDP(pkt)
+		want := func() (ret uint32) {
+			defer func() {
+				if recover() != nil {
+					ret = 0
+				}
+			}()
+			return slicefn.Run(ctx)
+		}()
+		if got != want || want != 0 && !bytes.Equal(out, ctx.Packet()) {
+			t.Fatalf("packet %x:\nkernel returned %#x and %x\nGo     returned %#x and %x", pkt, got, out, want, ctx.Packet())
+		}
+		if want == 0 {
+			panics++
+		}
+		results[want] = true
+	}
+	if panics < 50 || panics > 1000 || len(results) < 2000 {
+		t.Errorf("%d panics and %d different results in 3000 runs", panics, len(results))
 	}
 }
 
@@ -658,6 +705,8 @@ func TestUnsupported(t *testing.T) {
 		"cmp.Or picks between integers in BPF, not string",
 		"strings.Trim: the set of characters has to be a constant in BPF",
 		"strings.IndexAny: the set of characters has to be ASCII in BPF",
+		"slices.Reverse works on slices of integers in BPF",
+		"slices.Index works on slices of integers in BPF",
 		"key type string",
 		"receiving from a channel",
 		"floating point is not supported",

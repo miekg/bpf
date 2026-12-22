@@ -39,6 +39,7 @@ for each. There is little optimisations. Most of the code is about producing som
 | `compiler/strings.go`  | Strings: constants, comparison, searching. The rest of a string is a slice.                                                                                        |
 | `compiler/strfuncs.go` | More of `strings` and `bytes`: searching, ordering, trimming, cutting.                                                                                             |
 | `compiler/strmore.go`  | The rest of them: the last place, counting, sets of characters.                                                                                                    |
+| `compiler/slicefuncs.go`| Package `slices`: searching, comparing, turning round, smallest and largest.                                                                                       |
 | `compiler/bits.go`     | `math/bits`: counting bits, rotating, adding with a carry.                                                                                                         |
 | `compiler/kernel.go`   | `go2bpf -kernel`: Go declarations of kernel structs, from the kernel's BTF.                                                                                        |
 | `compiler/storage.go`  | Maps keyed by a kernel object: the storage helpers, and BTF from `go/types`.                                                                                       |
