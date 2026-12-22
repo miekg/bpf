@@ -40,6 +40,7 @@ for each. There is little optimisations. Most of the code is about producing som
 | `compiler/strfuncs.go` | More of `strings` and `bytes`: searching, ordering, trimming, cutting.                                                                                             |
 | `compiler/strmore.go`  | The rest of them: the last place, counting, sets of characters.                                                                                                    |
 | `compiler/slicefuncs.go`| Package `slices`: searching, comparing, turning round, smallest and largest.                                                                                       |
+| `compiler/mutex.go`     | `sync.Mutex` in a map value: the kernel's spin lock, and what may happen under it.                                                                                 |
 | `compiler/bits.go`     | `math/bits`: counting bits, rotating, adding with a carry.                                                                                                         |
 | `compiler/kernel.go`   | `go2bpf -kernel`: Go declarations of kernel structs, from the kernel's BTF.                                                                                        |
 | `compiler/storage.go`  | Maps keyed by a kernel object: the storage helpers, and BTF from `go/types`.                                                                                       |
@@ -675,6 +676,20 @@ through `rt.Var`.
 
 Format strings of `bpf.Printf` are stored in the data map as well.
 
+### sync.Mutex
+
+A `sync.Mutex` in a map value is `bpf_spin_lock`, and `Lock` and `Unlock` are the two helpers for it. The
+kernel finds the lock by the type of the value, so a map with one is always made with BTF, in which the
+mutex is a struct of that name of four bytes; Go's is eight, and the other four are a gap.
+
+`findLocks` works out which instructions run under a lock: what follows a `Lock` up to the `Unlock` on every
+path. The verifier refuses a call there, and so does `emit`, for whatever instruction it is that turns out
+to be one. It also refuses to let the program end with the lock held. A `return` there is a compile error. A
+panic there cannot be one, as every index into the packet can panic: `Lock` keeps the address of the lock in
+the frame, and `panicLabel` sends a panic under the lock to a few instructions that give it back and then go
+to the panic exit (`unlockStubs`). With a deferred `Unlock` none of that is needed, as the panic exit runs
+the deferred calls.
+
 ## Object Files
 
 `Result.ELF` (`elf.go`, `elfcore.go`) is the second way out of the compiler, next to `Generate`. Nothing in
@@ -739,6 +754,11 @@ Go compiles `bpf.Printf("x=%d", x)` by building a `[]any`, which would need inte
 `findPrintfs` recognises that pattern before code generation, marks the instructions that build the slice as
 `skip`, and remembers the original values in `printfArgs`. The call itself translates the format string to the
 kernel's dialect at compile time and emits `bpf_trace_printk`.
+
+`bpf.Sprintf` is `bpf_snprintf`. That helper takes its format from memory the verifier can read and nothing
+can change, so the format goes into a second data map, `.rodata`, which has the flag that keeps programs from
+writing to it and is frozen once it is filled. The name is what makes cilium/ebpf freeze it; in an object
+file it is the section of that name, which every loader treats the same way.
 
 ## Source Information
 

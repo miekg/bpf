@@ -5,6 +5,7 @@ package arith
 import (
 	"encoding/binary"
 	"math/bits"
+	"time"
 
 	"github.com/miekg/bpf"
 )
@@ -99,7 +100,48 @@ func bitops(h uint64, a uint8, b int8, w uint16, d uint32, q uint64) uint64 {
 	h = mix(h, uint64(uh)^uint64(ul))
 	p32, q32 := bits.Mul32(d, uint32(q))
 	h = mix(h, uint64(p32)<<32|uint64(q32))
+
+	// A duration in larger units, above and below zero.
+	for _, t := range [...]time.Duration{time.Duration(q), time.Duration(d), -time.Duration(w) * time.Millisecond, 1500 * time.Microsecond} {
+		h = mix(h, uint64(t.Milliseconds())^uint64(t.Microseconds())<<1^uint64(t.Nanoseconds())<<2)
+	}
+
+	// The byte order of the machine.
+	var buf [16]byte
+	binary.NativeEndian.PutUint64(buf[:], q)
+	binary.NativeEndian.PutUint32(buf[8:], d)
+	binary.NativeEndian.PutUint16(buf[12:], w)
+	h = mix(h, binary.LittleEndian.Uint64(buf[:])^binary.BigEndian.Uint64(buf[8:]))
+	h = mix(h, binary.NativeEndian.Uint64(buf[8:])^uint64(binary.NativeEndian.Uint32(buf[4:]))^uint64(binary.NativeEndian.Uint16(buf[14:]))<<40)
+
+	// Numbers at any place in an array on the stack, where the verifier
+	// wants a multiple of their size: here, and in a function given a
+	// slice of it.
+	h = mix(h, binary.BigEndian.Uint64(buf[3:])^binary.LittleEndian.Uint64(buf[5:])<<1)
+	h = mix(h, uint64(binary.BigEndian.Uint32(buf[1:]))^uint64(binary.LittleEndian.Uint32(buf[10:]))<<32^uint64(binary.BigEndian.Uint16(buf[13:]))<<16)
+	binary.BigEndian.PutUint64(buf[1:], q^uint64(d))
+	binary.LittleEndian.PutUint32(buf[9:], d+1)
+	binary.BigEndian.PutUint16(buf[13:], w+1)
+	binary.NativeEndian.PutUint16(buf[int(a&1):], w)
+	h = mix(h, binary.LittleEndian.Uint64(buf[:])^binary.BigEndian.Uint64(buf[8:]))
+	h = mix(h, fields(buf[1:], buf[2+a&3:]))
+	fields(scratch[1:], scratch[3:])
+	h = mix(h, binary.LittleEndian.Uint64(scratch[:])^binary.LittleEndian.Uint64(scratch[7:]))
 	return h
+}
+
+// scratch is not on the stack: numbers go in and out of it whole.
+var scratch [16]byte
+
+// fields reads numbers out of a and writes one into b, slices of what the
+// caller chose.
+func fields(a, b []byte) uint64 {
+	if len(a) < 12 || len(b) < 8 {
+		return 0
+	}
+	n := binary.BigEndian.Uint64(a) ^ uint64(binary.LittleEndian.Uint32(a[8:]))<<3
+	binary.LittleEndian.PutUint64(b, n)
+	return n ^ uint64(binary.BigEndian.Uint16(b[3:]))
 }
 
 //bpf:xdp

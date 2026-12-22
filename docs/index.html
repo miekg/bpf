@@ -388,7 +388,13 @@
               <code>binary.LittleEndian.Uint64</code>,
               <code>binary.LittleEndian.PutUint16</code>,
               <code>binary.LittleEndian.PutUint32</code>,
-              <code>binary.LittleEndian.PutUint64</code>
+              <code>binary.LittleEndian.PutUint64</code>;
+              <code>binary.NativeEndian.Uint16</code>,
+              <code>binary.NativeEndian.Uint32</code>,
+              <code>binary.NativeEndian.Uint64</code>,
+              <code>binary.NativeEndian.PutUint16</code>,
+              <code>binary.NativeEndian.PutUint32</code>,
+              <code>binary.NativeEndian.PutUint64</code>
             </td>
           </tr>
           <tr>
@@ -462,6 +468,21 @@
               methods <code>Add</code>, <code>And</code>, <code>Or</code>,
               <code>Load</code>, <code>Store</code>, <code>Swap</code>,
               <code>CompareAndSwap</code>
+            </td>
+          </tr>
+          <tr>
+            <th scope="row"><code>sync</code></th>
+            <td>
+              <code>sync.Mutex</code> in a map value, with <code>Lock</code> and
+              <code>Unlock</code>
+            </td>
+          </tr>
+          <tr>
+            <th scope="row"><code>time</code></th>
+            <td>
+              <code>time.Duration.Nanoseconds</code>,
+              <code>time.Duration.Microseconds</code>,
+              <code>time.Duration.Milliseconds</code>
             </td>
           </tr>
         </tbody>

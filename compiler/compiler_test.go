@@ -45,6 +45,7 @@ import (
 	"github.com/miekg/bpf/internal/tests/maps"
 	"github.com/miekg/bpf/internal/tests/maptypes"
 	"github.com/miekg/bpf/internal/tests/moremaps"
+	"github.com/miekg/bpf/internal/tests/mutex"
 	"github.com/miekg/bpf/internal/tests/panics"
 	"github.com/miekg/bpf/internal/tests/progs"
 	"github.com/miekg/bpf/internal/tests/resize"
@@ -52,6 +53,7 @@ import (
 	"github.com/miekg/bpf/internal/tests/slicefn"
 	"github.com/miekg/bpf/internal/tests/slices"
 	"github.com/miekg/bpf/internal/tests/socks"
+	"github.com/miekg/bpf/internal/tests/sprintf"
 	"github.com/miekg/bpf/internal/tests/strs"
 	"github.com/miekg/bpf/rt"
 )
@@ -340,6 +342,81 @@ func TestSliceFuncs(t *testing.T) {
 	}
 	if panics < 50 || panics > 1000 || len(results) < 2000 {
 		t.Errorf("%d panics and %d different results in 3000 runs", panics, len(results))
+	}
+}
+
+// TestSprintf formats text into arrays in the kernel and as plain Go and
+// compares what is in them.
+func TestSprintf(t *testing.T) {
+	_, coll := load(t, "../internal/tests/sprintf")
+	prog := coll.Programs["Run"]
+	rng := rand.New(rand.NewSource(11))
+	results := map[uint32]bool{}
+	for range 1000 {
+		pkt := make([]byte, 64)
+		rng.Read(pkt)
+		if rng.Intn(4) == 0 {
+			clear(pkt[8:14]) // a short number, and a short name
+			clear(pkt[18:24])
+		}
+		got, _, err := prog.Test(pkt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := sprintf.Run(bpf.NewXDP(pkt)); got != want {
+			t.Fatalf("packet %x: kernel returned %#x, Go %#x", pkt, got, want)
+		}
+		results[got] = true
+	}
+	if len(results) < 900 {
+		t.Errorf("%d different results in 1000 runs", len(results))
+	}
+}
+
+// TestMutex takes the lock in map values, in the kernel and as plain Go, and
+// reads the values from userland.
+func TestMutex(t *testing.T) {
+	_, coll := load(t, "../internal/tests/mutex")
+	rng := rand.New(rand.NewSource(12))
+	panics, results := 0, map[uint32]bool{}
+	for range 1000 {
+		pkt := make([]byte, 16+rng.Intn(40))
+		rng.Read(pkt)
+		for name, fn := range map[string]func(*bpf.XDP) uint32{"Run": mutex.Run, "Deferred": mutex.Deferred} {
+			got, _, err := coll.Programs[name].Test(pkt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := func() (ret uint32) {
+				defer func() {
+					if recover() != nil {
+						ret = 0
+					}
+				}()
+				return fn(bpf.NewXDP(pkt))
+			}()
+			if got != want {
+				t.Fatalf("%s: packet %x: kernel returned %#x, Go %#x", name, pkt, got, want)
+			}
+			if want == 0 {
+				panics++
+			}
+			results[got] = true
+		}
+	}
+	if len(results) < 800 || panics < 100 {
+		t.Errorf("%d different results and %d panics in 1000 runs", len(results), panics)
+	}
+	// Userland sees the numbers, and a lock that is not held.
+	flows := rt.NewMap[uint32, mutex.Stat](coll.Maps["Flows"])
+	for key, want := range mutex.Flows {
+		got, ok := flows.Get(key)
+		if !ok {
+			t.Fatalf("flow %d is not in the kernel's map", key)
+		}
+		if got.Packets != want.Packets || got.Bytes != want.Bytes {
+			t.Errorf("flow %d: the kernel has %d packets and %d bytes, Go %d and %d", key, got.Packets, got.Bytes, want.Packets, want.Bytes)
+		}
 	}
 }
 
@@ -707,6 +784,12 @@ func TestUnsupported(t *testing.T) {
 		"strings.IndexAny: the set of characters has to be ASCII in BPF",
 		"slices.Reverse works on slices of integers in BPF",
 		"slices.Index works on slices of integers in BPF",
+		"bpf.Sprintf writes into an array of bytes",
+		"the format of bpf.Sprintf must be a constant string",
+		"a sync.Mutex only works in the value of a map",
+		"this calls the kernel or a function while a sync.Mutex is held",
+		"this return leaves a sync.Mutex locked",
+		"map recent: a value with a sync.Mutex needs a plain map or a //bpf:array one",
 		"key type string",
 		"receiving from a channel",
 		"floating point is not supported",

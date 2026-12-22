@@ -113,6 +113,59 @@ func seqNum(g *fgen, v *ssa.Call, args []ssa.Value) {
 	g.set(v, asm.R1)
 }
 
+// sprintfBuf compiles bpf.Sprintf(&buf, format, values...): text in an array of
+// bytes. The kernel's helper wants the format where it cannot change, which
+// is the read-only data map, and the values in an array on the stack.
+func sprintfBuf(g *fgen, v *ssa.Call, args []ssa.Value) {
+	format, ok := args[1].(*ssa.Const)
+	if !ok || format.Value == nil || format.Value.Kind() != constant.String {
+		g.errorf("the format of bpf.Sprintf must be a constant string")
+		return
+	}
+	arr, isArray := args[0].Type().Underlying().(*types.Pointer).Elem().Underlying().(*types.Array)
+	if !isArray || g.memSize(arr.Elem()) != 1 || arr.Len() == 0 {
+		g.errorf("bpf.Sprintf writes into an array of bytes: pass a pointer to one, as in bpf.Sprintf(&buf, ...)")
+		return
+	}
+	vals := g.printfArgs[v]
+	out, ok := g.kernelFormat("bpf.Sprintf", constant.StringVal(format.Value), vals)
+	if !ok {
+		return
+	}
+	if len(vals) > 12 {
+		g.errorf("bpf.Sprintf: at most twelve values can be given at once")
+		return
+	}
+	data := g.temp(8 * max(len(vals), 1))
+	for i, a := range vals {
+		if g.kindOf(a.Type()) != kScalar {
+			g.errorf("%s", why(a.Type()))
+			return
+		}
+		g.emit(asm.StoreMem(asm.R10, data.off+int16(8*i), g.use(a, asm.R1), asm.DWord))
+	}
+	size := int32(arr.Len())
+	g.reg(args[0], asm.R1)
+	g.emit(asm.Mov.Imm(asm.R2, size))
+	off := g.c.constString(out)
+	g.emit(asm.LoadMapValue(asm.R3, 0, uint32(off)).WithReference(RoDataMap))
+	g.emit(asm.Mov.Reg(asm.R4, asm.R10))
+	g.emit(asm.Add.Imm(asm.R4, int32(data.off)))
+	g.emit(asm.Mov.Imm(asm.R5, int32(8*len(vals))))
+	g.emit(asm.FnSnprintf.Call())
+	// The helper says how long the text is with the zero byte behind it,
+	// cut off or not. What is in the array is at most the array.
+	fits, some := g.e.newLabel(g.name), g.e.newLabel(g.name)
+	g.emit(asm.JSGT.Imm(asm.R0, 0, some))
+	g.emit(asm.Mov.Imm(asm.R0, 1))
+	g.e.label(some)
+	g.emit(asm.JLE.Imm(asm.R0, size, fits))
+	g.emit(asm.Mov.Imm(asm.R0, size))
+	g.e.label(fits)
+	g.emit(asm.Sub.Imm(asm.R0, 1))
+	g.set(v, asm.R0)
+}
+
 // seqPrintf compiles bpf.SeqPrintf(ctx, format, values...): text for the
 // reader. The values go in an array on the stack.
 func seqPrintf(g *fgen, v *ssa.Call, args []ssa.Value) {

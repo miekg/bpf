@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"unsafe"
 )
 
 // The functions in this file are BPF helpers. The compiler replaces a call
@@ -71,6 +72,32 @@ func StackID[C any](ctx *C, m *StackMap, flags uint64) int64 { return -1 }
 // This is meant for debugging: the output is shared by the whole machine
 // and the call is slow. Run as plain Go, Printf writes to standard error.
 func Printf(format string, args ...any) {
+	fmt.Fprintf(os.Stderr, format, cstrings(args)...)
+}
+
+// Sprintf writes text into the array of bytes dst points to, with a zero
+// byte behind it, and returns how many bytes of text that is. Text that does
+// not fit is cut off. The format is a constant and follows Printf; up to
+// twelve values can be given.
+//
+//	var line [32]byte
+//	n := bpf.Sprintf(&line, "%s:%d", &comm, pid)
+//
+// It needs Linux 5.13.
+func Sprintf[T any](dst *T, format string, args ...any) int {
+	b := unsafe.Slice((*byte)(unsafe.Pointer(dst)), unsafe.Sizeof(*dst))
+	if len(b) == 0 {
+		return 0
+	}
+	n := copy(b[:len(b)-1], fmt.Sprintf(format, cstrings(args)...))
+	b[n] = 0
+	return n
+}
+
+// cstrings returns args with every pointer to a byte array replaced by the
+// string the array holds, which is how the kernel prints one with %s.
+func cstrings(args []any) []any {
+	args = append([]any(nil), args...)
 	for i, a := range args {
 		// A pointer to a byte array prints as the string it holds.
 		v := reflect.ValueOf(a)
@@ -82,5 +109,5 @@ func Printf(format string, args ...any) {
 			args[i] = string(b)
 		}
 	}
-	fmt.Fprintf(os.Stderr, format, args...)
+	return args
 }

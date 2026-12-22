@@ -552,6 +552,49 @@ for k, v := range objs.Counts.All() { … }
 
 For a `map[K]*V`, the userland type is `rt.Map[K, V]`.
 
+### A lock in a map value
+
+Programs run on every CPU at once, and `m[k].n++` on a shared map can lose a count. For one number
+`sync/atomic` is the answer. For values that have to change together, put a `sync.Mutex` in the value: it
+is the kernel's spin lock.
+
+```go
+type Stat struct {
+	mu      sync.Mutex
+	Packets uint64
+	Bytes   uint64
+}
+
+var flows = make(map[uint32]*Stat, 1024)
+
+s := flows[key]
+if s == nil {
+	flows[key] = &Stat{Packets: 1, Bytes: n}
+	return bpf.XDPPass
+}
+s.mu.Lock()
+s.Packets++
+s.Bytes += n
+s.mu.Unlock()
+```
+
+The kernel is strict about what happens while the lock is held, and the compiler checks it:
+
+- **Nothing is called.** No map lookup or update, no helper of package `bpf`, no function of your own, no
+  `range` loop: only code that stays in the program, such as arithmetic on the fields. Look things up
+  before `Lock`.
+- **The lock is given back on every path.** A `return` between `Lock` and `Unlock` is a compile error;
+  `defer s.mu.Unlock()` works and covers them all. A panic under the lock, an index out of range for
+  example, gives the lock back before the program ends.
+- **One lock at a time**, and not in a `range` over a map.
+- **Only in a map value**, reached through the pointer a lookup gives, in a plain map or a `//bpf:array` map.
+  Not in a variable, and not in a per-CPU or LRU map.
+- **The value is not copied whole in the kernel**: `v := *s` reads the lock, which the kernel refuses. Read
+  the fields.
+
+The lock is between the programs in the kernel. Userland does not take it: `objs.Flows.Get(k)` copies the
+value as it is at that moment, with a mutex in it that is not locked.
+
 ### Going through a map in the kernel
 
 `range` over a map works in the kernel too:
@@ -1008,6 +1051,16 @@ func ext(path string) string {         // strings are passed and returned like s
 - **`EqualFold` and `TrimSpace` know ASCII only.** Case is the case of the letters a to z, and white space is
   space, tab, newline, vertical tab, form feed and carriage return. Go knows the letters and the spaces of
   Unicode.
+- **Text is made in an array.** Nothing makes a new string, but `bpf.Sprintf` writes one into an array of
+  bytes, with the format and verbs of `bpf.Printf` and up to twelve values:
+
+  ```go
+  var line [32]byte
+  n := bpf.Sprintf(&line, "%s:%d", &comm, pid) // n bytes of text, and a zero byte behind them
+  events <- Event{Text: line}
+  ```
+
+  Text that does not fit is cut off. It needs Linux 5.13.
 - `bpf.CString(b)` is `b` up to its first zero byte: the kernel keeps names in fixed-size arrays padded with
   zeros.
 - **`string(b)` does not copy.** The string is `b`'s memory under another type; if `b` changes later, so does
@@ -1524,34 +1577,36 @@ only the ones below exist, because the compiler turns each of them into instruct
 compiling its Go source. Calling anything else is a compile error: `strings.Split is not available in BPF`.
 Package-level variables of other packages cannot be used either.
 
-| Package                     | What works                                                                                                                                                                                                                                                                                                                                                                                    | Notes                                                                                                              |
-| --------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| builtin                     | `len`, `cap`, `copy`, `min`, `max`, `delete`, `clear`, `print`, `println`                                                                                                                                                                                                                                                                                                                     | `make` only with a constant length, or for a package-level map or channel; no `append`                             |
-| `cmp`                       | `cmp.Compare` and `cmp.Less` on integers and strings, `cmp.Or` on integers                                                                                                                                                                                                                                                                                                                    | `cmp.Or` does not pick between strings                                                                             |
-| `unsafe`                    | `unsafe.Pointer` to see bytes as a struct, `unsafe.Sizeof`, `unsafe.Offsetof`                                                                                                                                                                                                                                                                                                                 | section 4                                                                                                          |
-| `encoding/binary`           | `binary.BigEndian.Uint16`, `binary.BigEndian.Uint32`, `binary.BigEndian.Uint64`, `binary.BigEndian.PutUint16`, `binary.BigEndian.PutUint32`, `binary.BigEndian.PutUint64`; `binary.LittleEndian.Uint16`, `binary.LittleEndian.Uint32`, `binary.LittleEndian.Uint64`, `binary.LittleEndian.PutUint16`, `binary.LittleEndian.PutUint32`, `binary.LittleEndian.PutUint64`                        | on slices of bytes, the packet included                                                                            |
-| `math/bits`                 | `bits.ReverseBytes` for 16, 32 and 64 bits; `bits.OnesCount`, `bits.Len`, `bits.LeadingZeros`, `bits.TrailingZeros`, `bits.RotateLeft` and `bits.Reverse`, each also for 8, 16, 32 and 64 bits (`bits.OnesCount32`); `bits.Add`, `bits.Sub` and `bits.Mul`, also for 32 and 64 bits                                                                                                           |                                                                                                                    |
-| `math/rand`, `math/rand/v2` | `rand.Uint32`                                                                                                                                                                                                                                                                                                                                                                                 | the kernel's generator                                                                                             |
-| `strings`                   | `strings.HasPrefix`, `strings.HasSuffix`, `strings.Index`, `strings.IndexByte`, `strings.LastIndexByte`, `strings.Contains`, `strings.Compare`, `strings.EqualFold`, `strings.Cut`, `strings.TrimPrefix`, `strings.TrimSuffix`, `strings.TrimSpace`, `strings.LastIndex`, `strings.IndexAny`, `strings.ContainsAny`, `strings.Count`, `strings.Trim`, `strings.TrimLeft`, `strings.TrimRight` | none makes a new string; `EqualFold` and `TrimSpace` know ASCII only; a set of characters is a constant; section 4 |
-| `bytes`                     | `bytes.Equal`, `bytes.HasPrefix`, `bytes.HasSuffix`, `bytes.Index`, `bytes.IndexByte`, `bytes.LastIndexByte`, `bytes.Contains`, `bytes.Compare`, `bytes.EqualFold`, `bytes.Cut`, `bytes.TrimPrefix`, `bytes.TrimSuffix`, `bytes.TrimSpace`, `bytes.LastIndex`, `bytes.IndexAny`, `bytes.ContainsAny`, `bytes.Count`, `bytes.Trim`, `bytes.TrimLeft`, `bytes.TrimRight`                        | the same, for slices of bytes                                                                                      |
-| `slices`                    | `slices.Index`, `slices.Contains`, `slices.Equal`, `slices.Reverse`, `slices.Min`, `slices.Max`                                                                                                                                                                                                                                                                                               | on slices of integers; `Min` and `Max` of an empty slice panic                                                     |
-| `sync/atomic`               | `atomic.Add`, `atomic.And`, `atomic.Or`, `atomic.Load`, `atomic.Store`, `atomic.Swap` and `atomic.CompareAndSwap`, each for `Int32`, `Int64`, `Uint32`, `Uint64` and `Uintptr` (`atomic.AddUint64`)                                                                                                                                                                                           | on package-level variables and on values in maps                                                                   |
-| `sync/atomic`               | the types `atomic.Int32`, `atomic.Int64`, `atomic.Uint32`, `atomic.Uint64`, `atomic.Uintptr` with their methods `Add`, `And`, `Or`, `Load`, `Store`, `Swap`, `CompareAndSwap`                                                                                                                                                                                                                 |                                                                                                                    |
+| Package                     | What works                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | Notes                                                                                                              |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| builtin                     | `len`, `cap`, `copy`, `min`, `max`, `delete`, `clear`, `print`, `println`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | `make` only with a constant length, or for a package-level map or channel; no `append`                             |
+| `cmp`                       | `cmp.Compare` and `cmp.Less` on integers and strings, `cmp.Or` on integers                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | `cmp.Or` does not pick between strings                                                                             |
+| `unsafe`                    | `unsafe.Pointer` to see bytes as a struct, `unsafe.Sizeof`, `unsafe.Offsetof`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | section 4                                                                                                          |
+| `encoding/binary`           | `binary.BigEndian.Uint16`, `binary.BigEndian.Uint32`, `binary.BigEndian.Uint64`, `binary.BigEndian.PutUint16`, `binary.BigEndian.PutUint32`, `binary.BigEndian.PutUint64`; `binary.LittleEndian.Uint16`, `binary.LittleEndian.Uint32`, `binary.LittleEndian.Uint64`, `binary.LittleEndian.PutUint16`, `binary.LittleEndian.PutUint32`, `binary.LittleEndian.PutUint64`; `binary.NativeEndian.Uint16`, `binary.NativeEndian.Uint32`, `binary.NativeEndian.Uint64`, `binary.NativeEndian.PutUint16`, `binary.NativeEndian.PutUint32`, `binary.NativeEndian.PutUint64` | on slices of bytes, the packet included                                                                            |
+| `math/bits`                 | `bits.ReverseBytes` for 16, 32 and 64 bits; `bits.OnesCount`, `bits.Len`, `bits.LeadingZeros`, `bits.TrailingZeros`, `bits.RotateLeft` and `bits.Reverse`, each also for 8, 16, 32 and 64 bits (`bits.OnesCount32`); `bits.Add`, `bits.Sub` and `bits.Mul`, also for 32 and 64 bits                                                                                                                                                                                                                                                                                 |                                                                                                                    |
+| `math/rand`, `math/rand/v2` | `rand.Uint32`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | the kernel's generator                                                                                             |
+| `strings`                   | `strings.HasPrefix`, `strings.HasSuffix`, `strings.Index`, `strings.IndexByte`, `strings.LastIndexByte`, `strings.Contains`, `strings.Compare`, `strings.EqualFold`, `strings.Cut`, `strings.TrimPrefix`, `strings.TrimSuffix`, `strings.TrimSpace`, `strings.LastIndex`, `strings.IndexAny`, `strings.ContainsAny`, `strings.Count`, `strings.Trim`, `strings.TrimLeft`, `strings.TrimRight`                                                                                                                                                                       | none makes a new string; `EqualFold` and `TrimSpace` know ASCII only; a set of characters is a constant; section 4 |
+| `bytes`                     | `bytes.Equal`, `bytes.HasPrefix`, `bytes.HasSuffix`, `bytes.Index`, `bytes.IndexByte`, `bytes.LastIndexByte`, `bytes.Contains`, `bytes.Compare`, `bytes.EqualFold`, `bytes.Cut`, `bytes.TrimPrefix`, `bytes.TrimSuffix`, `bytes.TrimSpace`, `bytes.LastIndex`, `bytes.IndexAny`, `bytes.ContainsAny`, `bytes.Count`, `bytes.Trim`, `bytes.TrimLeft`, `bytes.TrimRight`                                                                                                                                                                                              | the same, for slices of bytes                                                                                      |
+| `slices`                    | `slices.Index`, `slices.Contains`, `slices.Equal`, `slices.Reverse`, `slices.Min`, `slices.Max`                                                                                                                                                                                                                                                                                                                                                                                                                                                                     | on slices of integers; `Min` and `Max` of an empty slice panic                                                     |
+| `sync/atomic`               | `atomic.Add`, `atomic.And`, `atomic.Or`, `atomic.Load`, `atomic.Store`, `atomic.Swap` and `atomic.CompareAndSwap`, each for `Int32`, `Int64`, `Uint32`, `Uint64` and `Uintptr` (`atomic.AddUint64`)                                                                                                                                                                                                                                                                                                                                                                 | on package-level variables and on values in maps                                                                   |
+| `sync/atomic`               | the types `atomic.Int32`, `atomic.Int64`, `atomic.Uint32`, `atomic.Uint64`, `atomic.Uintptr` with their methods `Add`, `And`, `Or`, `Load`, `Store`, `Swap`, `CompareAndSwap`                                                                                                                                                                                                                                                                                                                                                                                       |                                                                                                                    |
+| `sync`                      | the type `sync.Mutex` with its methods `Lock` and `Unlock`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | in a map value only; see "A lock in a map value" in section 3                                                      |
+| `time`                      | `time.Duration.Nanoseconds`, `time.Duration.Microseconds`, `time.Duration.Milliseconds`                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | whole numbers; `Seconds`, `Minutes` and `Hours` are floating point                                                 |
 
 What people reach for and do not find, and what to write instead:
 
 | Not there                                                                                                | Instead                                                                                                     |
 | -------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| `fmt`, `log`                                                                                             | `bpf.Printf`, `println`; in an iterator `bpf.SeqPrintf`                                                     |
+| `fmt`, `log`                                                                                             | `bpf.Printf`, `println`; in an iterator `bpf.SeqPrintf`; into an array `bpf.Sprintf`                        |
 | `strings.Split`, `Fields`, `Join`, `Replace`, `ToUpper`, `ToLower`, `Builder`, `+` on strings, `strconv` | nothing makes a new string. Take a string apart with `Cut` and `Index`; `copy` into an array to change text |
 | `strings.IndexRune`, `IndexFunc`, `LastIndexAny`, `TrimFunc`                                             | a loop over the bytes                                                                                       |
 | `binary.Read`, `binary.Write`, `binary.Size`                                                             | the `Uint` and `PutUint` functions, or a struct over the bytes with `unsafe.Pointer`                        |
 | `bits.Div`, `bits.Rem`                                                                                   | `/` and `%` on 64 bits                                                                                      |
-| `time.Now`, `time.Since`                                                                                 | `bpf.KtimeGetNs()`; `time.Duration` and its constants are fine                                              |
+| `time.Now`, `time.Since`                                                                                 | `bpf.KtimeGetNs()`; `time.Duration`, its constants and `Milliseconds()` are fine                            |
 | `sort`, `maps`, `slices.Sort`, `BinarySearch`, `IndexFunc`, slices of structs or strings                 | loops                                                                                                       |
 | `errors`, `error` values                                                                                 | an integer result                                                                                           |
 | `math` functions, `float64`                                                                              | nothing: BPF has no floating point                                                                          |
-| `sync.Mutex`                                                                                             | `sync/atomic`, or a per-CPU map                                                                             |
+| `sync.RWMutex`, `sync.Once`, `sync.WaitGroup`, a `sync.Mutex` in a variable                              | a `sync.Mutex` in a map value, `sync/atomic`, or a per-CPU map                                              |
 
 ### Directives
 
@@ -1599,6 +1654,7 @@ Anywhere in the package: `license X`.
 | `Redirect(ifindex, flags)`                                            | the verdict that sends the packet out of another interface      |
 | `ports.Redirect(slot, fallback)` on a `DevMap`, `CPUMap`, `XSKMap`    | the same through a map; see "Redirecting packets"               |
 | `Printf(format, values…)`                                             | debug output                                                    |
+| `Sprintf(&buf, format, values…)`                                      | text in an array of bytes; the number of bytes                  |
 
 Which helpers a program may call depends on its type; the verifier says `unknown func` otherwise. The tracing
 helpers (pid, comm, task, probe reads, stacks) are for tracing programs; `Redirect` is for XDP and TC.

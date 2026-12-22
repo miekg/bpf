@@ -29,6 +29,7 @@ var intrinsics = map[string]intrinsic{
 	BPFPkg + ".SkbLoad":                      skbLoad,
 	BPFPkg + ".SeqWrite":                     seqWrite,
 	BPFPkg + ".SeqPrintf":                    seqPrintf,
+	BPFPkg + ".Sprintf":                      sprintfBuf,
 	BPFPkg + ".SeqNum":                       seqNum,
 	"(*" + BPFPkg + ".SockOps).SetCallbacks": sockOpsFlags,
 	BPFPkg + ".CurrentTask":                  currentTask,
@@ -74,6 +75,40 @@ var intrinsics = map[string]intrinsic{
 	"(encoding/binary.littleEndian).PutUint16": putByteOrder(2, false),
 	"(encoding/binary.littleEndian).PutUint32": putByteOrder(4, false),
 	"(encoding/binary.littleEndian).PutUint64": putByteOrder(8, false),
+
+	// The order of the machine: no swapping at all.
+	"(encoding/binary.nativeEndian).Uint16":    byteOrder(2, false),
+	"(encoding/binary.nativeEndian).Uint32":    byteOrder(4, false),
+	"(encoding/binary.nativeEndian).Uint64":    byteOrder(8, false),
+	"(encoding/binary.nativeEndian).PutUint16": putByteOrder(2, false),
+	"(encoding/binary.nativeEndian).PutUint32": putByteOrder(4, false),
+	"(encoding/binary.nativeEndian).PutUint64": putByteOrder(8, false),
+
+	"(time.Duration).Nanoseconds":  durationIn(1),
+	"(time.Duration).Microseconds": durationIn(1e3),
+	"(time.Duration).Milliseconds": durationIn(1e6),
+}
+
+// durationIn compiles d.Milliseconds() and the like: a duration, which is a
+// number of nanoseconds, as a whole number of a larger unit. The division is
+// signed and rounds towards zero; see the division in binop for why it is
+// done on the magnitude.
+func durationIn(unit int32) intrinsic {
+	return func(g *fgen, v *ssa.Call, args []ssa.Value) {
+		g.reg(args[0], asm.R0)
+		if unit > 1 {
+			pos, done := g.e.newLabel(g.name), g.e.newLabel(g.name)
+			g.emit(asm.JSGE.Imm(asm.R0, 0, pos))
+			g.emit(asm.Neg.Imm(asm.R0, 0))
+			g.emit(asm.Div.Imm(asm.R0, unit))
+			g.emit(asm.Neg.Imm(asm.R0, 0))
+			g.emit(asm.Ja.Label(done))
+			g.e.label(pos)
+			g.emit(asm.Div.Imm(asm.R0, unit))
+			g.e.label(done)
+		}
+		g.set(v, asm.R0)
+	}
 }
 
 func (g *fgen) result(v *ssa.Call) {
@@ -427,7 +462,19 @@ func byteOrder(size int64, big bool) intrinsic {
 		}
 		base, off := g.ea(g.sliceAddr(s), size)
 		d := g.out(v, asm.R1)
-		g.emit(asm.LoadMem(d, base, off, asmSize(size)))
+		if g.whole(s, base, off, size) {
+			g.emit(asm.LoadMem(d, base, off, asmSize(size)))
+		} else {
+			// Byte by byte, the first one lowest. d may be the register
+			// the address is in.
+			g.emit(asm.LoadMem(asm.R3, base, off, asm.Byte))
+			for i := int64(1); i < size; i++ {
+				g.emit(asm.LoadMem(asm.R2, base, off+int16(i), asm.Byte))
+				g.emit(asm.LSh.Imm(asm.R2, int32(8*i)))
+				g.emit(asm.Or.Reg(asm.R3, asm.R2))
+			}
+			g.emit(asm.Mov.Reg(d, asm.R3))
+		}
 		if big {
 			g.emit(asm.HostTo(asm.BE, d, asmSize(size)))
 		}
@@ -449,8 +496,31 @@ func putByteOrder(size int64, big bool) intrinsic {
 			g.emit(asm.HostTo(asm.BE, asm.R1, asmSize(size)))
 		}
 		base, off := g.ea(g.sliceAddr(s), size)
-		g.emit(asm.StoreMem(base, off, asm.R1, asmSize(size)))
+		if g.whole(s, base, off, size) {
+			g.emit(asm.StoreMem(base, off, asm.R1, asmSize(size)))
+			return
+		}
+		for i := range size {
+			g.emit(asm.StoreMem(base, off+int16(i), asm.R1, asm.Byte))
+			g.emit(asm.RSh.Imm(asm.R1, 8))
+		}
 	}
+}
+
+// whole reports whether size bytes of the slice s, at base+off, can be read
+// or written with one instruction. On the stack the verifier wants such an
+// access at a multiple of its size, where encoding/binary is for numbers at
+// any place; in the packet, a map value or a package-level variable it does
+// not mind. A slice that is, or may be, of an array on a stack is done
+// whole only where the place is known and fits.
+func (g *fgen) whole(s ssa.Value, base asm.Register, off int16, size int64) bool {
+	if size == 1 || g.sk(s).packet() {
+		return true
+	}
+	if root, ok := g.si.roots[s]; ok && root == rootOwn {
+		return true
+	}
+	return base == asm.R10 && int64(off)%size == 0
 }
 
 // byteSwap compiles bits.ReverseBytes16 and friends to the byte swap

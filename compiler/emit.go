@@ -391,6 +391,9 @@ func (r *Result) Generate() ([]byte, error) {
 		}
 		p("),\n")
 	}
+	if len(r.RoData) > 0 {
+		p("\t\t\t%q: rt.RoDataMapSpec(%q, []byte(%q)),\n", RoDataMap, RoDataMap, r.RoData)
+	}
 	p("\t\t},\n\t\tPrograms: map[string]*ebpf.ProgramSpec{\n")
 	for _, pr := range r.Progs {
 		attach := ""
