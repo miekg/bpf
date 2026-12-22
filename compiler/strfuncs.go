@@ -491,7 +491,30 @@ func trimAffix(mode int) intrinsic {
 // One pass finds both ends: lo counts the white space before the first
 // other byte, hi is one past the last other byte.
 func trimSpace(g *fgen, v *ssa.Call, args []ssa.Value) {
-	s, dst := args[0], g.loc(v)
+	g.trim(v, args[0], true, true, func() {
+		// R2 = 1 for a space...
+		g.emit(asm.Mov.Reg(asm.R2, asm.R1))
+		g.emit(asm.Xor.Imm(asm.R2, ' '))
+		g.emit(asm.Sub.Imm(asm.R2, 1))
+		g.emit(asm.RSh.Imm(asm.R2, 63))
+		// ...and for '\t' to '\r': neither c-'\t' nor '\r'-c is below zero.
+		g.emit(asm.Mov.Reg(asm.R3, asm.R1))
+		g.emit(asm.Sub.Imm(asm.R3, '\t'))
+		g.emit(asm.Mov.Imm(asm.R4, '\r'))
+		g.emit(asm.Sub.Reg(asm.R4, asm.R1))
+		g.emit(asm.Or.Reg(asm.R3, asm.R4))
+		g.emit(asm.RSh.Imm(asm.R3, 63))
+		g.emit(asm.Xor.Imm(asm.R3, 1))
+		g.emit(asm.Or.Reg(asm.R2, asm.R3))
+	})
+}
+
+// trim makes the value of v the part of s that is left when the bytes that
+// goes says to take off are taken off its start (left), its end (right) or
+// both. goes is called with a byte in R1 and leaves 1 in R2 if it goes and 0
+// if it stays; it may use R3 and R4.
+func (g *fgen) trim(v *ssa.Call, s ssa.Value, left, right bool, goes func()) {
+	dst := g.loc(v)
 	if !g.bytesOnly("trimmed", s) || g.stackSlice(s) {
 		return
 	}
@@ -503,7 +526,7 @@ func trimSpace(g *fgen, v *ssa.Call, args []ssa.Value) {
 	g.lenInto(s)
 	g.st(n, asm.R0)
 	g.emit(storeImm(i.off, 0))
-	g.emit(storeImm(lead.off, 1)) // nothing but white space so far
+	g.emit(storeImm(lead.off, 1)) // nothing but what goes so far
 	g.emit(storeImm(lo.off, 0))
 	g.emit(storeImm(hi.off, 0))
 	loop, out := g.e.newLabel(g.name), g.e.newLabel(g.name)
@@ -513,28 +536,15 @@ func trimSpace(g *fgen, v *ssa.Call, args []ssa.Value) {
 	g.emit(asm.JGE.Reg(asm.R4, asm.R1, out))
 	g.quietly(out, func() { g.elemPtr(s, 1) })
 	g.emit(asm.LoadMem(asm.R1, asm.R0, 0, asm.Byte))
-	// R2 = 1 for a space...
-	g.emit(asm.Mov.Reg(asm.R2, asm.R1))
-	g.emit(asm.Xor.Imm(asm.R2, ' '))
-	g.emit(asm.Sub.Imm(asm.R2, 1))
-	g.emit(asm.RSh.Imm(asm.R2, 63))
-	// ...and for '\t' to '\r': neither c-'\t' nor '\r'-c is below zero.
-	g.emit(asm.Mov.Reg(asm.R3, asm.R1))
-	g.emit(asm.Sub.Imm(asm.R3, '\t'))
-	g.emit(asm.Mov.Imm(asm.R4, '\r'))
-	g.emit(asm.Sub.Reg(asm.R4, asm.R1))
-	g.emit(asm.Or.Reg(asm.R3, asm.R4))
-	g.emit(asm.RSh.Imm(asm.R3, 63))
-	g.emit(asm.Xor.Imm(asm.R3, 1))
-	g.emit(asm.Or.Reg(asm.R2, asm.R3))
-	// lead &= space; lo += lead
+	goes()
+	// lead &= goes; lo += lead
 	g.ld(asm.R3, lead)
 	g.emit(asm.And.Reg(asm.R3, asm.R2))
 	g.st(lead, asm.R3)
 	g.ld(asm.R4, lo)
 	g.emit(asm.Add.Reg(asm.R4, asm.R3))
 	g.st(lo, asm.R4)
-	// hi += !space * (i + 1 - hi)
+	// hi += !goes * (i + 1 - hi)
 	g.emit(asm.Xor.Imm(asm.R2, 1))
 	g.ld(asm.R3, i)
 	g.emit(asm.Add.Imm(asm.R3, 1))
@@ -546,14 +556,22 @@ func trimSpace(g *fgen, v *ssa.Call, args []ssa.Value) {
 	g.st(hi, asm.R4)
 	g.emit(asm.Ja.Label(loop))
 	g.e.label(out)
-	// Nothing but white space leaves hi at 0 and lo at the length: the
-	// empty string at the end, with hi there as well.
-	g.ld(asm.R1, lead)
-	g.ld(asm.R2, n)
-	g.emit(asm.Mul.Reg(asm.R1, asm.R2))
-	g.ld(asm.R4, hi)
-	g.emit(asm.Add.Reg(asm.R4, asm.R1))
-	g.st(hi, asm.R4)
+	switch {
+	case left && right:
+		// Nothing but what goes leaves hi at 0 and lo at the length:
+		// the empty string at the end, with hi there as well.
+		g.ld(asm.R1, lead)
+		g.ld(asm.R2, n)
+		g.emit(asm.Mul.Reg(asm.R1, asm.R2))
+		g.ld(asm.R4, hi)
+		g.emit(asm.Add.Reg(asm.R4, asm.R1))
+		g.st(hi, asm.R4)
+	case left:
+		g.ld(asm.R4, n) // up to the end
+		g.st(hi, asm.R4)
+	default:
+		g.emit(storeImm(lo.off, 0)) // from the start
+	}
 	g.part(dst, s, &lo, hi)
 }
 

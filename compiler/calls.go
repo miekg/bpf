@@ -549,6 +549,8 @@ func (g *fgen) call(v *ssa.Call) {
 			g.set(v, asm.R0)
 		case "copy":
 			g.copySlices(v, com.Args[0], com.Args[1])
+		case "clear":
+			g.clear(com.Args[0])
 		default:
 			g.errorf("builtin %s is not supported in BPF", b.Name())
 		}

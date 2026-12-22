@@ -36,6 +36,7 @@ import (
 	"github.com/miekg/bpf"
 	"github.com/miekg/bpf/internal/tests/arith"
 	"github.com/miekg/bpf/internal/tests/closures"
+	"github.com/miekg/bpf/internal/tests/cmps"
 	"github.com/miekg/bpf/internal/tests/deferred"
 	"github.com/miekg/bpf/internal/tests/each"
 	"github.com/miekg/bpf/internal/tests/global"
@@ -263,6 +264,35 @@ func TestSlices(t *testing.T) {
 	}
 	if panics < 100 || panics > 2000 || len(results) < 1000 {
 		t.Errorf("%d panics and %d different results in 3000 runs", panics, len(results))
+	}
+}
+
+// TestCmp runs package cmp and the builtin clear in the kernel and as plain
+// Go on the same packets.
+func TestCmp(t *testing.T) {
+	_, coll := load(t, "../internal/tests/cmps")
+	prog := coll.Programs["Run"]
+	rng := rand.New(rand.NewSource(6))
+	results := map[uint32]bool{}
+	for range 3000 {
+		pkt := make([]byte, 64)
+		rng.Read(pkt)
+		if rng.Intn(4) == 0 {
+			copy(pkt[24:32], pkt[16:24]) // the two strings alike, or one the start of the other
+		}
+		got, out, err := prog.Test(pkt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := bpf.NewXDP(pkt)
+		want := cmps.Run(ctx)
+		if got != want || !bytes.Equal(out, ctx.Packet()) {
+			t.Fatalf("packet %x:\nkernel returned %#x and %x\nGo     returned %#x and %x", pkt, got, out, want, ctx.Packet())
+		}
+		results[want] = true
+	}
+	if len(results) < 2000 {
+		t.Errorf("%d different results in 3000 runs", len(results))
 	}
 }
 
@@ -624,6 +654,10 @@ func TestUnsupported(t *testing.T) {
 		"package-level variable counter: a string cannot be stored",
 		"initial value of package-level variable start must be built from constants",
 		"fmt.Sprint is not available in BPF",
+		"map slots: the slots of a //bpf:array map cannot be deleted; store the zero value instead",
+		"cmp.Or picks between integers in BPF, not string",
+		"strings.Trim: the set of characters has to be a constant in BPF",
+		"strings.IndexAny: the set of characters has to be ASCII in BPF",
 		"key type string",
 		"receiving from a channel",
 		"floating point is not supported",
@@ -1378,7 +1412,7 @@ func TestGeneratedCode(t *testing.T) {
 func TestStrings(t *testing.T) {
 	_, coll := load(t, "../internal/tests/strs")
 	prog := coll.Programs["Run"]
-	more := map[string]func(*bpf.XDP) uint32{"Search": strs.Search, "Parts": strs.Parts}
+	more := map[string]func(*bpf.XDP) uint32{"Search": strs.Search, "Parts": strs.Parts, "More": strs.More}
 	rng := rand.New(rand.NewSource(9))
 	words := []string{"GET", "PUT", "POST", "HEAD", "bash", "ba", "sshd", "sh", ".conf", "a.conf", "x y", "", "hello", "GETX",
 		"get", "Bash", " x y ", "\tsh \r\n", "  ", "o", "=", "mode=", "a", ".", "sh.sh", "x", "\v\f", "n.n", "aXa", "AxA",

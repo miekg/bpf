@@ -85,6 +85,20 @@ func bitops(h uint64, a uint8, b int8, w uint16, d uint32, q uint64) uint64 {
 	l32, c32 := bits.Add32(d, uint32(q), uint32(a>>7))
 	m32, b32 := bits.Sub32(d, uint32(q), c32)
 	h = mix(h, uint64(l32)<<32|uint64(m32)+uint64(b32)<<7)
+
+	// The bits the other way round.
+	h = mix(h, uint64(bits.Reverse8(a))+uint64(bits.Reverse16(w))<<8+uint64(bits.Reverse32(d))<<24)
+	h = mix(h, bits.Reverse64(q)^uint64(bits.Reverse(uint(q)>>3)))
+
+	// Products twice as wide as what is multiplied.
+	ph, pl := bits.Mul64(x, y)
+	h = mix(h, ph^pl)
+	ph, pl = bits.Mul64(q, q)
+	h = mix(h, ph+pl)
+	uh, ul := bits.Mul(uint(y), uint(d))
+	h = mix(h, uint64(uh)^uint64(ul))
+	p32, q32 := bits.Mul32(d, uint32(q))
+	h = mix(h, uint64(p32)<<32|uint64(q32))
 	return h
 }
 

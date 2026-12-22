@@ -38,7 +38,10 @@ func (g *fgen) needsConst(ins ssa.Instruction, v ssa.Value) bool {
 		if callee := ins.Common().StaticCallee(); callee != nil {
 			switch callee.RelString(nil) {
 			case "strings.HasPrefix", "bytes.Equal",
-				"strings.Index", "strings.Contains", "strings.Cut", "strings.TrimPrefix":
+				"strings.Index", "strings.Contains", "strings.Cut", "strings.TrimPrefix",
+				"strings.LastIndex", "strings.Count",
+				"strings.IndexAny", "strings.ContainsAny", "strings.Trim", "strings.TrimLeft", "strings.TrimRight",
+				"bytes.IndexAny", "bytes.ContainsAny", "bytes.Trim", "bytes.TrimLeft", "bytes.TrimRight":
 				return v != ins.Common().Args[1]
 			}
 		}
