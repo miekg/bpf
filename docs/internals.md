@@ -38,6 +38,7 @@ for each. There is little optimisations. Most of the code is about producing som
 | `compiler/slices.go`   | Slices: working out which kind each one is, and the code for cutting, indexing and copying them.                                                                   |
 | `compiler/strings.go`  | Strings: constants, comparison, searching. The rest of a string is a slice.                                                                                        |
 | `compiler/strfuncs.go` | More of `strings` and `bytes`: searching, ordering, trimming, cutting.                                                                                             |
+| `compiler/strmore.go`  | The rest of them: the last place, counting, sets of characters.                                                                                                    |
 | `compiler/bits.go`     | `math/bits`: counting bits, rotating, adding with a carry.                                                                                                         |
 | `compiler/kernel.go`   | `go2bpf -kernel`: Go declarations of kernel structs, from the kernel's BTF.                                                                                        |
 | `compiler/storage.go`  | Maps keyed by a kernel object: the storage helpers, and BTF from `go/types`.                                                                                       |
@@ -344,6 +345,14 @@ exit, and comparing strings does not make a function one that can panic.
 
 Searching, ordering, trimming and cutting (`strfuncs.go`) are loops of the same kind, and the comment at the
 top of that file says what keeps them affordable for the verifier. In short:
+
+`LastIndex` and `Count` (`strmore.go`) share a walk over every place where the string looked for can start.
+Whether it is there is a number, not a branch: the bytes that differ are collected with `xor` and `or`, and
+only nothing collected gives 1. The walk checks that the first byte of each place is a byte of the string
+even though it knows it is, because that check is what ends the loop for the verifier, which has been made to
+forget both lengths. `Count` leaves out the places inside the one it counted last with a countdown that is
+arithmetic as well. A set of characters (`IndexAny`, `Trim`) is compiled into a few instructions per
+character, which is why it has to be a constant.
 
 - They count up from zero. The bounds check of an element fails for the verifier once a counter it knows
   exactly reaches the size of the array, and that is what ends the loop for it. `LastIndexByte` and the right

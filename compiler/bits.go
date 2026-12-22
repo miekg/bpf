@@ -179,6 +179,75 @@ func addCarry(width int32, sub bool) intrinsic {
 	}
 }
 
+// reverse compiles bits.Reverse and friends: the bits of a value in the
+// other order. Neighbours change places, then pairs, then fours, and the
+// byte swap instruction does the rest; a narrow value ends up at the top of
+// the register and is moved down.
+func reverse(width int32) intrinsic {
+	return func(g *fgen, v *ssa.Call, args []ssa.Value) {
+		g.reg(args[0], asm.R0)
+		for _, step := range []struct {
+			sh   int32
+			mask int64
+		}{{1, 0x5555555555555555}, {2, 0x3333333333333333}, {4, 0x0f0f0f0f0f0f0f0f}} {
+			g.movImm(asm.R2, step.mask)
+			g.emit(asm.Mov.Reg(asm.R1, asm.R0))
+			g.emit(asm.RSh.Imm(asm.R1, step.sh))
+			g.emit(asm.And.Reg(asm.R1, asm.R2))
+			g.emit(asm.And.Reg(asm.R0, asm.R2))
+			g.emit(asm.LSh.Imm(asm.R0, step.sh))
+			g.emit(asm.Or.Reg(asm.R0, asm.R1))
+		}
+		g.emit(asm.HostTo(asm.BE, asm.R0, asm.DWord))
+		if width < 64 {
+			g.emit(asm.RSh.Imm(asm.R0, 64-width))
+		}
+		g.set(v, asm.R0)
+	}
+}
+
+// mul compiles hi, lo := bits.Mul64(x, y), the 128 bit product. BPF
+// multiplies into 64 bits, so the upper half is put together from the
+// products of the 32 bit halves, as in Go's own version. For Mul32 the
+// product fits a register.
+func mul(width int32) intrinsic {
+	return func(g *fgen, v *ssa.Call, args []ssa.Value) {
+		dst := g.loc(v)
+		g.reg(args[0], asm.R1)
+		g.reg(args[1], asm.R2)
+		g.emit(asm.Mov.Reg(asm.R0, asm.R1))
+		g.emit(asm.Mul.Reg(asm.R0, asm.R2))
+		if width == 32 {
+			g.emit(asm.Mov.Reg(asm.R1, asm.R0))
+			g.emit(asm.RSh.Imm(asm.R1, 32))
+			g.emit(asm.Mov.Reg32(asm.R0, asm.R0))
+			g.emit(asm.StoreMem(asm.R10, dst.off, asm.R1, asm.DWord))
+			g.emit(asm.StoreMem(asm.R10, dst.off+8, asm.R0, asm.DWord))
+			return
+		}
+		g.emit(asm.StoreMem(asm.R10, dst.off+8, asm.R0, asm.DWord))
+		g.emit(asm.Mov.Reg32(asm.R3, asm.R1)) // x0
+		g.emit(asm.RSh.Imm(asm.R1, 32))       // x1
+		g.emit(asm.Mov.Reg32(asm.R4, asm.R2)) // y0
+		g.emit(asm.RSh.Imm(asm.R2, 32))       // y1
+		g.emit(asm.Mov.Reg(asm.R0, asm.R3))
+		g.emit(asm.Mul.Reg(asm.R0, asm.R4)) // x0*y0
+		g.emit(asm.RSh.Imm(asm.R0, 32))
+		g.emit(asm.Mov.Reg(asm.R5, asm.R1))
+		g.emit(asm.Mul.Reg(asm.R5, asm.R4)) // x1*y0
+		g.emit(asm.Add.Reg(asm.R5, asm.R0)) // t
+		g.emit(asm.Mov.Reg32(asm.R0, asm.R5))
+		g.emit(asm.RSh.Imm(asm.R5, 32))
+		g.emit(asm.Mul.Reg(asm.R3, asm.R2)) // x0*y1
+		g.emit(asm.Add.Reg(asm.R0, asm.R3))
+		g.emit(asm.RSh.Imm(asm.R0, 32))
+		g.emit(asm.Mul.Reg(asm.R1, asm.R2)) // x1*y1
+		g.emit(asm.Add.Reg(asm.R1, asm.R5))
+		g.emit(asm.Add.Reg(asm.R1, asm.R0))
+		g.emit(asm.StoreMem(asm.R10, dst.off, asm.R1, asm.DWord))
+	}
+}
+
 func init() {
 	// uint is 64 bits wide on the targets BPF runs on.
 	for name, width := range map[string]int32{"": 64, "8": 8, "16": 16, "32": 32, "64": 64} {
@@ -187,9 +256,11 @@ func init() {
 		intrinsics["math/bits.LeadingZeros"+name] = leadingZeros(width)
 		intrinsics["math/bits.TrailingZeros"+name] = trailingZeros(width)
 		intrinsics["math/bits.RotateLeft"+name] = rotateLeft(width)
+		intrinsics["math/bits.Reverse"+name] = reverse(width)
 		if width >= 32 {
 			intrinsics["math/bits.Add"+name] = addCarry(width, false)
 			intrinsics["math/bits.Sub"+name] = addCarry(width, true)
+			intrinsics["math/bits.Mul"+name] = mul(width)
 		}
 	}
 }

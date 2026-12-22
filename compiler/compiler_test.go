@@ -656,6 +656,8 @@ func TestUnsupported(t *testing.T) {
 		"fmt.Sprint is not available in BPF",
 		"map slots: the slots of a //bpf:array map cannot be deleted; store the zero value instead",
 		"cmp.Or picks between integers in BPF, not string",
+		"strings.Trim: the set of characters has to be a constant in BPF",
+		"strings.IndexAny: the set of characters has to be ASCII in BPF",
 		"key type string",
 		"receiving from a channel",
 		"floating point is not supported",
@@ -1410,7 +1412,7 @@ func TestGeneratedCode(t *testing.T) {
 func TestStrings(t *testing.T) {
 	_, coll := load(t, "../internal/tests/strs")
 	prog := coll.Programs["Run"]
-	more := map[string]func(*bpf.XDP) uint32{"Search": strs.Search, "Parts": strs.Parts}
+	more := map[string]func(*bpf.XDP) uint32{"Search": strs.Search, "Parts": strs.Parts, "More": strs.More}
 	rng := rand.New(rand.NewSource(9))
 	words := []string{"GET", "PUT", "POST", "HEAD", "bash", "ba", "sshd", "sh", ".conf", "a.conf", "x y", "", "hello", "GETX",
 		"get", "Bash", " x y ", "\tsh \r\n", "  ", "o", "=", "mode=", "a", ".", "sh.sh", "x", "\v\f", "n.n", "aXa", "AxA",
