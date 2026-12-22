@@ -140,11 +140,12 @@ func Run(ctx *bpf.XDP) uint32 {
 	if pkt[39]&7 == 1 {
 		clear(other)
 	}
-	for k := uint32(0); k < 32; k++ {
-		h = mix(h, seen[k])
+	// Keep the loop counters separate from the map keys for the verifier.
+	for k := 0; k < 32; k++ {
+		h = mix(h, seen[uint32(k)])
 	}
-	for k := uint8(0); k < 8; k++ {
-		h = mix(h, uint64(uint32(other[k].x)))
+	for k := 0; k < 8; k++ {
+		h = mix(h, uint64(uint32(other[uint8(k)].x)))
 	}
 
 	return uint32(h) | 2
