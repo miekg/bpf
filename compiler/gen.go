@@ -1568,6 +1568,8 @@ func (c *compiler) mayPanic(fn *ssa.Function) bool {
 					// Reading the packet through encoding/binary is
 					// bounds-checked.
 					p = p || origin.Pkg != nil && origin.Pkg.Pkg.Path() == "encoding/binary"
+					// The smallest and largest of nothing.
+					p = p || origin.RelString(nil) == "slices.Min" || origin.RelString(nil) == "slices.Max"
 				} else if origin.Pkg == c.spkg && len(callee.Blocks) > 0 {
 					p = p || c.mayPanic(callee)
 				}
