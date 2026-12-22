@@ -44,6 +44,7 @@ type Map struct {
 	ValuePtr   bool         // declared as map[K]*V
 	PerCPU     bool         // //bpf:percpu: one value per CPU
 	Object     string       // the kernel struct a per-object map is keyed by, or ""
+	Hidden     bool         // made by the compiler: the timers of time.AfterFunc
 	Flags      uint32       // map creation flags
 	KeySize    uint32
 	ValueSize  uint32
@@ -176,6 +177,10 @@ func (r *Result) CollectionSpec() (*ebpf.CollectionSpec, error) {
 		Programs: map[string]*ebpf.ProgramSpec{},
 	}
 	for _, m := range r.Maps {
+		if m.Hidden {
+			spec.Maps[m.Name] = rt.TimerMapSpec(m.Name, m.MaxEntries)
+			continue
+		}
 		ms := &ebpf.MapSpec{
 			Name:       m.Name,
 			Type:       m.Type,
@@ -261,6 +266,12 @@ type compiler struct {
 	iterLoops   bool                           // range loops of the program being compiled use the iterator
 	panicky     map[*ssa.Function]bool         // see mayPanic
 	recovering  map[*ssa.Function]bool         // see recovers
+	timers      *Map                           // the map with the timers of time.AfterFunc, one for each place it is called
+	timerIndex  map[*ssa.Function]uint32       // which timer is for which function
+	progTimers  []*ssa.Function                // the functions the program being compiled sets timers for
+	timerFlag   int64                          // where in the data map that program notes that its timers are made
+	progName    string                         // and its name
+	anyTimers   *bool                          // see usesTimers
 	sliceMemo   map[sliceKey]*sliceInfo        // see slices
 	strings     map[string]int64               // format strings placed in the data map
 	sources     map[string][]string            // source files, by line
@@ -557,6 +568,9 @@ func Compile(dir string) (*Result, error) {
 		c.errorf(token.NoPos, "%s: no function has a //bpf: directive (is the file tagged //go:build %s?)", pkg.PkgPath, Tag)
 	}
 
+	if c.timers != nil {
+		res.Maps = append(res.Maps, c.timers)
+	}
 	sort.Slice(res.Maps, func(i, j int) bool { return res.Maps[i].Pos < res.Maps[j].Pos })
 	res.Globals, res.DataInit, res.RoData = c.globalsL, c.data, c.rodata
 	res.kernel, res.kfuncs = map[string]*types.Struct{}, map[string]*types.Signature{}
@@ -1062,6 +1076,7 @@ func (c *compiler) compileProgram(entry *ssa.Function, p *Program) {
 	}
 	c.loops = map[*ssa.Function][]*rangeLoop{}
 	c.panicky = map[*ssa.Function]bool{}
+	c.progTimers, c.progName = nil, funcName(entry)
 	c.progType, c.attachType, c.sleepable = p.Type, p.AttachType, p.Sleepable
 	c.ctxType, c.ctxName = nil, ctxNames[p.Type]
 	if len(entry.Params) > 0 {
@@ -1084,6 +1099,7 @@ func (c *compiler) compileProgram(entry *ssa.Function, p *Program) {
 			}
 		}
 	}
+	c.timerSetup(e, funcName(entry), entry.Pos())
 	p.Insns, p.Relos, p.Funcs = e.finish(), e.relos, e.funcs
 
 	// One line record wherever the source line changes, and one at the

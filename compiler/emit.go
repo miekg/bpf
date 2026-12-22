@@ -156,6 +156,9 @@ func (r *Result) Generate() ([]byte, error) {
 	}
 	var mfs []mapField
 	for _, m := range r.Maps {
+		if m.Hidden {
+			continue // the compiler's own: nothing for userland
+		}
 		mf := mapField{m: m, name: field(m.Name)}
 		if m.Type == ebpf.StackTrace {
 			p("\t// %s holds the stack traces recorded in %s.\n\t%s *rt.StackMap\n\n", mf.name, m.Name, mf.name)
@@ -347,6 +350,11 @@ func (r *Result) Generate() ([]byte, error) {
 		p("\trt.Annotate(%s, %sLines, %sFuncs)\n", pr.Name, pr.Name, pr.Name)
 	}
 	p("\treturn &ebpf.CollectionSpec{\n\t\tMaps: map[string]*ebpf.MapSpec{\n")
+	for _, m := range r.Maps {
+		if m.Hidden {
+			p("\t\t\t%q: rt.TimerMapSpec(%q, %d),\n", m.Name, m.Name, m.MaxEntries)
+		}
+	}
 	for _, mf := range mfs {
 		m := mf.m
 		if m.Type == ebpf.RingBuf {

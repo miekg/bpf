@@ -72,6 +72,26 @@ func RoDataMapSpec(name string, contents []byte) *ebpf.MapSpec {
 	}
 }
 
+// TimerMapSpec describes the array map that holds the timers of a package,
+// n of them: one for each place time.AfterFunc is called. The kernel finds
+// a timer by the type of the value, which is its own bpf_timer by name and
+// size.
+func TimerMapSpec(name string, n uint32) *ebpf.MapSpec {
+	u64 := &btf.Int{Name: "uint64", Size: 8, Encoding: btf.Unsigned}
+	timer := &btf.Struct{Name: "bpf_timer", Size: 16, Members: []btf.Member{
+		{Name: "opaque", Type: &btf.Array{Type: u64, Index: &btf.Int{Name: "uint32", Size: 4, Encoding: btf.Unsigned}, Nelems: 2}},
+	}}
+	return &ebpf.MapSpec{
+		Name:       name,
+		Type:       ebpf.Array,
+		KeySize:    4,
+		ValueSize:  16,
+		MaxEntries: n,
+		Key:        BTFOf[uint32](),
+		Value:      &btf.Struct{Name: btfName(name), Size: 16, Members: []btf.Member{{Name: "timer", Type: timer}}},
+	}
+}
+
 // Var is the userland view of a kernel-side package-level variable. Both
 // sides share the same memory, so Load sees what the kernel last wrote and
 // Store is visible to the kernel at once.
