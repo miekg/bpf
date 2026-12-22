@@ -107,6 +107,9 @@ func btfOf(sizes types.Sizes, t types.Type) (btf.Type, bool) {
 		if isMutex(t) {
 			return spinLock(), true
 		}
+		if isTimer(t) {
+			return kernelTimer(), true
+		}
 		st := &btf.Struct{Size: size}
 		if n, ok := t.(*types.Named); ok {
 			st.Name = n.Obj().Name()

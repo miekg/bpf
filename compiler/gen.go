@@ -1421,6 +1421,7 @@ func (g *fgen) run() {
 		g.emit(storeImm(s.flag.off, 0))
 	}
 	g.recoverSetup()
+	g.timerEntry()
 	for _, r := range g.loops {
 		g.emit(storeImm(r.flag.off, 0))
 	}
@@ -1608,6 +1609,8 @@ func (c *compiler) mayPanic(fn *ssa.Function) bool {
 					p = p || origin.Pkg != nil && origin.Pkg.Pkg.Path() == "encoding/binary"
 					// The smallest and largest of nothing.
 					p = p || origin.RelString(nil) == "slices.Min" || origin.RelString(nil) == "slices.Max"
+					// A timer that is nil.
+					p = p || origin.Pkg != nil && origin.Pkg.Pkg.Path() == "time" && origin.Name() != "Nanoseconds" && origin.Name() != "Microseconds" && origin.Name() != "Milliseconds"
 				} else if origin.Pkg == c.spkg && len(callee.Blocks) > 0 {
 					p = p || c.mayPanic(callee)
 				}

@@ -43,6 +43,7 @@ for each. There is little optimisations. Most of the code is about producing som
 | `compiler/mutex.go`     | `sync.Mutex` in a map value: the kernel's spin lock, and what may happen under it.                                                                                 |
 | `compiler/strconv.go`   | Errors as a word that is nil or not, and package `strconv`.                                                                                                        |
 | `compiler/recover.go`   | `recover`: the panic state of a function, and the way back from a panic.                                                                                           |
+| `compiler/timer.go`     | `time.AfterFunc`: the kernel's timers, in a map the compiler makes.                                                                                                |
 | `compiler/bits.go`     | `math/bits`: counting bits, rotating, adding with a carry.                                                                                                         |
 | `compiler/kernel.go`   | `go2bpf -kernel`: Go declarations of kernel structs, from the kernel's BTF.                                                                                        |
 | `compiler/storage.go`  | Maps keyed by a kernel object: the storage helpers, and BTF from `go/types`.                                                                                       |
@@ -702,6 +703,23 @@ panic there cannot be one, as every index into the packet can panic: `Lock` keep
 the frame, and `panicLabel` sends a panic under the lock to a few instructions that give it back and then go
 to the panic exit (`unlockStubs`). With a deferred `Unlock` none of that is needed, as the panic exit runs
 the deferred calls.
+
+### time.AfterFunc
+
+A `bpf_timer` lives in a map value, so the compiler makes a map for them (`pkgtimers`, an array, hidden from
+the generated code): one timer for every function that is given to `time.AfterFunc`, described to the kernel
+with BTF in which the value is its own `bpf_timer`.
+
+A timer has to be made (`bpf_timer_init`) and told what to call (`bpf_timer_set_callback`) before it can be
+set. A program does both for all of its timers the first time it runs: its entry looks at a flag in the data
+map and calls a function that is emitted behind the program (`timerSetup`). Where `time.AfterFunc` is called
+there is then only a lookup and `bpf_timer_start`. Telling the timer what to call there too does not work for
+a function that sets its own timer again: the verifier follows what a timer calls from the place where it is
+told, and goes round ("infinite loop detected").
+
+What the kernel calls is three instructions that call the Go function. `Stop` is `bpf_timer_cancel`, which
+makes the kernel forget what the timer calls, so `Stop` and `Reset` tell it again; that is why they need to
+know, at compile time, which function the timer is for.
 
 ## Object Files
 

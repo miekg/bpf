@@ -21,6 +21,7 @@ import (
 	"reflect"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -57,6 +58,7 @@ import (
 	"github.com/miekg/bpf/internal/tests/socks"
 	"github.com/miekg/bpf/internal/tests/sprintf"
 	"github.com/miekg/bpf/internal/tests/strs"
+	"github.com/miekg/bpf/internal/tests/timers"
 	"github.com/miekg/bpf/rt"
 )
 
@@ -493,6 +495,57 @@ func TestRecover(t *testing.T) {
 	}
 }
 
+// TestTimers sets timers with time.AfterFunc in the kernel and as plain Go,
+// and compares what their functions have counted once they have gone off.
+func TestTimers(t *testing.T) {
+	r, coll := load(t, "../internal/tests/timers")
+	data, err := coll.Maps[DataMap].Memory()
+	if err != nil {
+		t.Fatal(err)
+	}
+	kernel := map[string]*rt.Var[uint32]{}
+	for _, g := range r.Globals {
+		kernel[g.Name] = rt.NewVar[uint32](data, g.Offset)
+	}
+	for _, what := range []byte{1, 2, 3, 4, 5, 6, 0} {
+		pkt := make([]byte, 16)
+		pkt[0] = what
+		got, _, err := coll.Programs["Run"].Test(pkt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := timers.Run(bpf.NewXDP(pkt)); got != want {
+			t.Errorf("case %d: kernel returned %d, Go %d", what, got, want)
+		}
+	}
+	time.Sleep(500 * time.Millisecond)
+	for name, want := range map[string]uint32{
+		"Ticks":  atomic.LoadUint32(&timers.Ticks),
+		"Bumps":  atomic.LoadUint32(&timers.Bumps),
+		"Never":  atomic.LoadUint32(&timers.Never),
+		"Sweeps": atomic.LoadUint32(&timers.Sweeps),
+	} {
+		if got := kernel[name].Load(); got != want {
+			t.Errorf("%s: the kernel counted %d, Go %d", name, got, want)
+		}
+	}
+	if n := atomic.LoadUint32(&timers.Ticks); n != 3 {
+		t.Errorf("tick ran %d times as plain Go, want 3", n)
+	}
+	// What the timer function took out of the map is gone on both sides.
+	seen := rt.NewMap[uint32, uint64](coll.Maps["Seen"])
+	for k := uint32(1); k <= 3; k++ {
+		got, there := seen.Get(k)
+		want, ok := timers.Seen[k]
+		if there != ok || got != want {
+			t.Errorf("Seen[%d]: the kernel has %d (%v), Go %d (%v)", k, got, there, want, ok)
+		}
+	}
+	if len(timers.Seen) != 1 {
+		t.Errorf("as plain Go %d entries are left, want 1", len(timers.Seen))
+	}
+}
+
 func TestResize(t *testing.T) {
 	_, coll := load(t, "../internal/tests/resize")
 	prog := coll.Programs["Run"]
@@ -864,6 +917,9 @@ func TestUnsupported(t *testing.T) {
 		"strconv.ParseInt: the base and the number of bits have to be constants in BPF",
 		"interface method calls are not supported",
 		"errors.Is is not available in BPF",
+		"time.AfterFunc does not work in a TracePoint program",
+		"time.AfterFunc takes a function of this package, or a function literal that uses no variables",
+		"Stop and Reset work on a timer in the function that got it from time.AfterFunc",
 		"map recent: a value with a sync.Mutex needs a plain map or a //bpf:array one",
 		"key type string",
 		"receiving from a channel",
