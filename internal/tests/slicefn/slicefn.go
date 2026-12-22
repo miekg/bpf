@@ -93,8 +93,47 @@ func Run(ctx *bpf.XDP) uint32 {
 	for _, x := range t {
 		h = mix(h, uint64(uint8(x)))
 	}
+	// In order, and looked up: where a number is, or where it would be.
+	slices.Sort(w[:])
+	slices.Sort(d[:])
+	slices.Sort(q[:a&3])
+	slices.Sort(s[:])
+	slices.Sort(t[1:])
+	slices.Sort(pkt[48:56])
+	for _, x := range w {
+		h = mix(h, uint64(x))
+	}
+	for _, x := range d {
+		h = mix(h, uint64(uint32(x)))
+	}
+	for _, x := range s {
+		h = mix(h, uint64(x))
+	}
+	for _, x := range t {
+		h = mix(h, uint64(uint8(x)))
+	}
+	h = mix(h, q[0]^q[1]<<1^q[2]<<2^q[3]<<3)
+	at, there := slices.BinarySearch(w[:], w[c&7%6])
+	h = mix(h, uint64(at)<<1|b2u(there))
+	at, there = slices.BinarySearch(w[:], uint16(c)<<8)
+	h = mix(h, uint64(at)<<1|b2u(there))
+	at, there = slices.BinarySearch(d[:], int32(int8(pkt[5])))
+	h = mix(h, uint64(at)<<1|b2u(there))
+	at, there = slices.BinarySearch(s[:], s[a&3])
+	h = mix(h, uint64(at)<<1|b2u(there))
+	at, there = slices.BinarySearch(s[:], -1)
+	h = mix(h, uint64(at)<<1|b2u(there))
+	at, there = slices.BinarySearch(pkt[48:56], pkt[6])
+	h = mix(h, uint64(at)<<1|b2u(there))
+	if at < 8 {
+		h = mix(h, uint64(pkt[48+at])) // the place is one in the slice
+	}
+
 	var none []uint16
 	slices.Reverse(none)
+	slices.Sort(none)
+	at, there = slices.BinarySearch(none, 3)
+	h = mix(h, uint64(at)<<1|b2u(there))
 	h = mix(h, uint64(slices.Index(none, 3))|b2u(slices.Equal(none, w[:0]))<<8)
 
 	return uint32(h) ^ uint32(h>>32) | 2
