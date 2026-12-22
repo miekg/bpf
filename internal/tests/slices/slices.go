@@ -45,6 +45,58 @@ func fill(dst []uint16, seed uint16) {
 	}
 }
 
+func set(dst []byte, c byte) {
+	for i := range dst {
+		dst[i] = c
+	}
+}
+
+type named struct {
+	n    uint32
+	name [12]byte
+}
+
+var keyed = make(map[[16]byte]uint32, 64)
+
+// partly writes a part of an array through a slice, where the verifier
+// knows a range for the place and not the place, and then reads all of the
+// array: as a copy, as the key of a map, as a struct it is in. The part ends
+// inside a word of the stack, which is what the verifier had trouble with
+// when the word was stored whole before (see zeroArray).
+func partly(h uint64, pkt []byte, a, c int) uint64 {
+	// A copy of an array.
+	var w [10]uint16
+	for i := range w {
+		w[i] = uint16(pkt[8+i])
+	}
+	v := w
+	fill(v[:a&7], uint16(c))
+	for _, x := range v {
+		h = mix(h, uint64(x))
+	}
+
+	// An array with a first byte that is set by itself. There are few
+	// different keys: the map is as large in the kernel as it is made.
+	var key [16]byte
+	key[0], key[8] = '/', byte(a)&3
+	set(key[1:1+c&3], pkt[20]&1)
+	keyed[key]++
+	h = mix(h, uint64(keyed[key]))
+	k2 := key
+	h = mix(h, uint64(k2[1])<<8|uint64(k2[9]))
+
+	// A struct with a number next to an array.
+	var r named
+	r.n = uint32(a)
+	set(r.name[:c&3], pkt[21])
+	q := r
+	h = mix(h, uint64(q.n)<<8|uint64(q.name[1]))
+	q = named{}
+	set(q.name[2:2+a&3], pkt[22])
+	t := q
+	return mix(h, uint64(t.name[3])<<8|uint64(t.n))
+}
+
 func index(s []byte, c byte) int {
 	for i, b := range s {
 		if b == c {
@@ -94,6 +146,7 @@ func Run(ctx *bpf.XDP) uint32 {
 	var buf [32]byte
 	h = arrays(h, pkt, buf[:], a, b, c)
 	h = integers(h, a, c)
+	h = partly(h, pkt, a, c)
 	h = returned(h, pkt, buf[:], a, b, c)
 	h = copies(h, pkt, buf[:], a, c)
 	h = others(h, buf[:], a, c)

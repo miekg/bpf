@@ -565,12 +565,17 @@ type addr struct {
 	elem  ssa.Value
 	elemN int64
 	es    int64
+
+	// For aFrame: a local variable with an array in it, and no pointers.
+	// What is stored there is followed by plainBytes.
+	plain bool
 }
 
 func (g *fgen) addrOf(p ssa.Value) addr {
 	switch p := p.(type) {
 	case *ssa.Alloc:
-		return addr{kind: aFrame, off: int64(g.region(p).off)}
+		elem := p.Type().Underlying().(*types.Pointer).Elem()
+		return addr{kind: aFrame, off: int64(g.region(p).off), plain: hasArray(elem) && !hasPointer(elem)}
 	case *ssa.Convert:
 		if x, ok := ptrCast(p); ok {
 			return g.addrOf(x)
@@ -1095,6 +1100,75 @@ func (g *fgen) zero(l loc) {
 	for i := 0; i < l.size; i += 8 {
 		g.emit(storeImm(l.off+int16(i), 0))
 	}
+}
+
+// zeroArray is zero for an array, or what has one in it: memory that gets
+// written in part, through a pointer the verifier knows a range for and not
+// the place of.
+//
+// The verifier keeps a word of the stack that was stored whole as a saved
+// register, a zero included. A write through such a pointer undoes that for
+// the bytes it may reach and for no others, and if those are the first bytes
+// of the word and not all of it, the verifier refuses to read the word
+// afterwards: "invalid read from stack". Two stores of half a word, the
+// second of which is not at the start of the word, leave plain bytes behind.
+func (g *fgen) zeroArray(l loc) {
+	for i := 0; i < l.size; i += 8 {
+		for _, half := range []int16{0, 4} {
+			g.emit(asm.Instruction{OpCode: asm.StoreImmOp(asm.Word), Dst: asm.R10, Offset: l.off + int16(i) + half})
+		}
+	}
+}
+
+// plainBytes follows a store of n bytes at base+off, the address a, when
+// that is in a local variable with an array in it. A store at the start of
+// a word of the stack makes the verifier keep what was stored as a saved
+// register, which is what zeroArray avoids; a byte of the word read and put
+// back, not at its start, makes all of the word plain bytes again. It uses
+// R5.
+func (g *fgen) plainBytes(a addr, base asm.Register, off int16, n int64) {
+	if !a.plain || base != asm.R10 {
+		return
+	}
+	for at := int64(off); at < int64(off)+n; at++ {
+		if at%8 == 0 {
+			g.emit(asm.LoadMem(asm.R5, asm.R10, int16(at)+1, asm.Byte))
+			g.emit(asm.StoreMem(asm.R10, int16(at)+1, asm.R5, asm.Byte))
+		}
+	}
+}
+
+// hasPointer reports whether a value of type t has a pointer in it.
+func hasPointer(t types.Type) bool {
+	switch u := t.Underlying().(type) {
+	case *types.Array:
+		return hasPointer(u.Elem())
+	case *types.Struct:
+		for i := range u.NumFields() {
+			if hasPointer(u.Field(i).Type()) {
+				return true
+			}
+		}
+		return false
+	case *types.Basic:
+		return u.Kind() == types.UnsafePointer
+	}
+	return true // pointers, and what is not a plain value
+}
+
+// hasArray reports whether a value of type t has an array in it.
+func hasArray(t types.Type) bool {
+	switch u := t.Underlying().(type) {
+	case *types.Array:
+		return true
+	case *types.Struct:
+		for i := range u.NumFields() {
+			if hasArray(u.Field(i).Type()) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // zeroMem stores n zero bytes at base+off. As in copyMem, a store is no wider
@@ -1953,7 +2027,11 @@ func (g *fgen) instr(ins ssa.Instruction) {
 	switch v := ins.(type) {
 	case *ssa.DebugRef:
 	case *ssa.Alloc:
-		g.zero(g.region(v))
+		if hasArray(v.Type().Underlying().(*types.Pointer).Elem()) {
+			g.zeroArray(g.region(v))
+		} else {
+			g.zero(g.region(v))
+		}
 	case *ssa.FieldAddr, *ssa.IndexAddr:
 		// computed where used
 	case *ssa.UnOp:
@@ -2236,11 +2314,13 @@ func (g *fgen) store(s *ssa.Store) {
 		if n, ok := g.imm(s.Val); ok {
 			base, off := g.ea(a, size)
 			g.emit(asm.Instruction{OpCode: asm.StoreImmOp(asmSize(size)), Dst: base, Offset: off, Constant: int64(n)})
+			g.plainBytes(a, base, off, size)
 			return
 		}
 		val := g.use(s.Val, asm.R1)
 		base, off := g.ea(a, size)
 		g.emit(asm.StoreMem(base, off, val, asmSize(size)))
+		g.plainBytes(a, base, off, size)
 	case kAgg:
 		if _, zero := s.Val.(*ssa.Const); zero {
 			// *p = T{}: store zeros, instead of copying a zeroed T.
@@ -2250,6 +2330,7 @@ func (g *fgen) store(s *ssa.Store) {
 			}
 			base, off := g.ea(a, size)
 			g.zeroMem(base, off, size, align)
+			g.plainBytes(a, base, off, size)
 			return
 		}
 		src, srcOff := g.mem(s.Val)
@@ -2259,6 +2340,7 @@ func (g *fgen) store(s *ssa.Store) {
 		}
 		base, off := g.ea(a, size)
 		g.copyMem(base, off, src, srcOff, size, g.alignOf(t))
+		g.plainBytes(a, base, off, size)
 	case kNone:
 	default:
 		g.errorf("%s", why(t))

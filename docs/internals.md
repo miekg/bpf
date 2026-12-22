@@ -205,6 +205,20 @@ function goes over. Two things keep usage down:
 - `temp` reserves space until the end of the current instruction only.
 - `*p = T{}` stores zeros in place; it does not build a zeroed `T` on the stack to copy.
 
+### Arrays on the stack
+
+The verifier keeps a word of the stack that was stored whole, or stored to at its start, as a saved register,
+a zero included. A write through a pointer it knows a range for and not the place of, which is what a store
+through a slice in a loop is, undoes that for the bytes it may reach and for no others. If those are the
+first bytes of a word and not all of it, the word can no longer be read whole: "invalid read from stack", or
+"invalid size of register fill". Whether a program runs into it depends on how exactly a kernel follows the
+loop.
+
+So a local variable with an array in it is kept as plain bytes. `zeroArray` zeroes it with two stores of half
+a word, the second of which is not at the start of the word, and `plainBytes` follows every store into it
+that is at the start of a word with a byte of that word read and put back. That costs about one instruction
+in a hundred over the examples and tests.
+
 ## Addresses are lazy
 
 This is the least obvious idea in the code, and most of the rest leans on it.
