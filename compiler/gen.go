@@ -151,7 +151,9 @@ type fgen struct {
 	skip       map[ssa.Instruction]bool
 	fwd        map[ssa.Instruction]ssa.Instruction
 	printfArgs map[*ssa.Call][]ssa.Value
-	fused      map[ssa.Value]bool // comparisons folded into the branch
+	orArgs     map[*ssa.Call][]ssa.Value // the values of a cmp.Or call
+	clears     []string                  // functions that take the entries out of a map, for clear
+	fused      map[ssa.Value]bool        // comparisons folded into the branch
 	callees    []target
 	si         *sliceInfo // the kind of every slice in the function
 
@@ -210,6 +212,7 @@ func newFgen(c *compiler, e *emitter, f *ssa.Function, pk string, entry bool) *f
 		skip:       map[ssa.Instruction]bool{},
 		fwd:        map[ssa.Instruction]ssa.Instruction{},
 		printfArgs: map[*ssa.Call][]ssa.Value{},
+		orArgs:     map[*ssa.Call][]ssa.Value{},
 		fused:      map[ssa.Value]bool{},
 
 		typedMemo: map[ssa.Value]bool{},
@@ -1201,6 +1204,7 @@ func (g *fgen) run() {
 		g.e.forward(start)
 		g.e.copies(start)
 	}()
+	defer g.clearFuncs() // behind the function, and behind the bodies of its map loops
 	g.prepare()
 	g.allocRegs()
 	if len(g.each) == 0 {
@@ -1616,6 +1620,7 @@ func (g *fgen) funcInfo() rt.Func {
 // which phis need a temporary.
 func (g *fgen) prepare() {
 	g.findPrintfs()
+	g.findOrs()
 	g.findDefers()
 	g.findLoops()
 	g.findEach()
@@ -1713,6 +1718,11 @@ func (g *fgen) useSites(v ssa.Value, out *[]ssa.Instruction) {
 		case *ssa.MakeInterface:
 			if call, ok := g.fwd[r]; ok {
 				*out = append(*out, call) // read by the Printf call
+				continue
+			}
+		case *ssa.Store:
+			if call, ok := g.fwd[r]; ok {
+				*out = append(*out, call) // read by the cmp.Or call
 				continue
 			}
 		case *ssa.FieldAddr:

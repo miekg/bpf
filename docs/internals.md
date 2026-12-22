@@ -51,6 +51,7 @@ for each. There is little optimisations. Most of the code is about producing som
 | `compiler/elfcore.go`  | What that file says about kernel structs and kernel functions.                                                                                                     |
 | `compiler/progs.go`    | Helpers of one kind of program: socket filters, sockops, iterators, sleepable programs.                                                                            |
 | `compiler/each.go`     | `range` over a map: the body as a function the kernel calls for every entry.                                                                                       |
+| `compiler/cmp.go`      | Package `cmp`, and the builtin `clear` on slices and maps.                                                                                                         |
 | `compiler/iter.go`     | Range loops as the kernel's number iterator.                                                                                                                       |
 | `compiler/defer.go`    | `defer`: flags and saved arguments per statement, and the exit that runs what is due.                                                                              |
 | `compiler/calls.go`    | Calls: builtins, the `intrinsics` table (helpers, `math/bits`, `sync/atomic`, …) and calls to other functions of the package.                                      |
@@ -469,6 +470,14 @@ Two things are given up for this. `planReuse` is off in such a function: it free
 the code is laid out, which the body is not. And the verifier refuses to store a pointer to the stack through
 a pointer to another frame, which is what a slice of a local array is; `stackSlice` reports that as an error
 at compile time.
+
+### clear
+
+`clear(m)` uses the same helper with a body the compiler writes itself. The kernel calls the body with the map
+in R1 and a pointer to the key in R2, which is where the helper that deletes an entry wants them, so the body
+is three instructions: the call, a zero result to go on to the next entry, and the return. It is emitted
+behind the function, after the bodies of its own map loops (`clearFuncs` in `cmp.go`). `clear` on a slice is
+a loop that stores zeros in every element, of the same shape as `copy`.
 
 ## Panics
 
