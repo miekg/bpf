@@ -9,7 +9,10 @@ import (
 	"github.com/cilium/ebpf/btf"
 )
 
-const mmapable = 1 << 10 // BPF_F_MMAPABLE
+const (
+	mmapable   = 1 << 10 // BPF_F_MMAPABLE
+	rdonlyProg = 1 << 7  // BPF_F_RDONLY_PROG
+)
 
 // DataVar describes one variable in the data map: where it is, and its type
 // as BTF (see BTFOf), nil if that cannot be described.
@@ -50,6 +53,22 @@ func DataMapSpec(name string, init []byte, vars ...DataVar) *ebpf.MapSpec {
 		spec.Key, spec.Value = BTFOf[uint32](), value
 	}
 	return spec
+}
+
+// RoDataMapSpec describes the single-entry array map that holds what a
+// program can read and nothing can change: it is frozen once its contents
+// are in, which is what lets the kernel take a format out of it. The
+// library freezes a map by its name, which has to start with ".rodata".
+func RoDataMapSpec(name string, contents []byte) *ebpf.MapSpec {
+	return &ebpf.MapSpec{
+		Name:       name,
+		Type:       ebpf.Array,
+		KeySize:    4,
+		ValueSize:  uint32(len(contents)),
+		MaxEntries: 1,
+		Flags:      rdonlyProg,
+		Contents:   []ebpf.MapKV{{Key: uint32(0), Value: append([]byte(nil), contents...)}},
+	}
 }
 
 // Var is the userland view of a kernel-side package-level variable. Both

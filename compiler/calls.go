@@ -29,6 +29,7 @@ var intrinsics = map[string]intrinsic{
 	BPFPkg + ".SkbLoad":                      skbLoad,
 	BPFPkg + ".SeqWrite":                     seqWrite,
 	BPFPkg + ".SeqPrintf":                    seqPrintf,
+	BPFPkg + ".Sprintf":                      sprintfBuf,
 	BPFPkg + ".SeqNum":                       seqNum,
 	"(*" + BPFPkg + ".SockOps).SetCallbacks": sockOpsFlags,
 	BPFPkg + ".CurrentTask":                  currentTask,

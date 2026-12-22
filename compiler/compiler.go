@@ -99,6 +99,12 @@ func (p *Program) flags() uint32 {
 // variables.
 const DataMap = "pkgdata"
 
+// RoDataMap is the name of the array map that holds what a helper of the
+// kernel wants in memory that cannot change: the formats of bpf.Sprintf. It
+// is frozen when it is loaded. The name is the one loaders know such a map
+// by: it is what makes cilium/ebpf freeze it.
+const RoDataMap = ".rodata"
+
 // Global is a package-level variable used by kernel code. It lives in the
 // DataMap, which userland maps into its own memory.
 type Global struct {
@@ -150,6 +156,9 @@ type Result struct {
 	Globals  []*Global
 	DataInit []byte
 
+	// RoData is the contents of the read-only data map.
+	RoData []byte
+
 	pkg *packages.Package
 
 	// What the object file needs to describe to a loader: the Go
@@ -198,6 +207,9 @@ func (r *Result) CollectionSpec() (*ebpf.CollectionSpec, error) {
 	}
 	if len(r.DataInit) > 0 {
 		spec.Maps[DataMap] = rt.DataMapSpec(DataMap, r.DataInit)
+	}
+	if len(r.RoData) > 0 {
+		spec.Maps[RoDataMap] = rt.RoDataMapSpec(RoDataMap, r.RoData)
 	}
 	for _, p := range r.Progs {
 		insns := make(asm.Instructions, len(p.Insns))
@@ -248,6 +260,8 @@ type compiler struct {
 	globals     map[*types.Var]*Global
 	globalsL    []*Global
 	data        []byte
+	rodata      []byte           // the read-only data map
+	consts      map[string]int64 // strings placed there
 }
 
 func (c *compiler) errorf(pos token.Pos, format string, args ...any) {
@@ -311,6 +325,7 @@ func Compile(dir string) (*Result, error) {
 		panicky:   map[*ssa.Function]bool{},
 		sliceMemo: map[sliceKey]*sliceInfo{},
 		strings:   map[string]int64{},
+		consts:    map[string]int64{},
 		kernel:    map[*types.TypeName]string{},
 		inits:     map[*types.Var]ast.Expr{},
 		globals:   map[*types.Var]*Global{},
@@ -533,7 +548,7 @@ func Compile(dir string) (*Result, error) {
 	}
 
 	sort.Slice(res.Maps, func(i, j int) bool { return res.Maps[i].Pos < res.Maps[j].Pos })
-	res.Globals, res.DataInit = c.globalsL, c.data
+	res.Globals, res.DataInit, res.RoData = c.globalsL, c.data, c.rodata
 	res.kernel, res.kfuncs = map[string]*types.Struct{}, map[string]*types.Signature{}
 	for obj, name := range c.kernel {
 		if st, ok := obj.Type().Underlying().(*types.Struct); ok {
@@ -546,6 +561,9 @@ func Compile(dir string) (*Result, error) {
 	for _, m := range res.Maps {
 		if m.Name == DataMap && len(c.data) > 0 {
 			c.errorf(m.Pos, "the name %s is reserved for the package-level variables", DataMap)
+		}
+		if m.Name == RoDataMap && len(c.rodata) > 0 {
+			c.errorf(m.Pos, "the name %s is reserved for the formats of bpf.Sprintf", RoDataMap)
 		}
 	}
 	if len(c.errs) > 0 {

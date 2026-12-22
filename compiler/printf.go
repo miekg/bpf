@@ -29,6 +29,18 @@ func (c *compiler) stringData(s string) int64 {
 	return off
 }
 
+// constString returns the offset in the read-only data map of the
+// NUL-terminated string s.
+func (c *compiler) constString(s string) int64 {
+	if off, ok := c.consts[s]; ok {
+		return off
+	}
+	off := int64(len(c.rodata))
+	c.rodata = append(append(c.rodata, s...), 0)
+	c.consts[s] = off
+	return off
+}
+
 // isPrintf reports whether call is to a function that takes a format and
 // values, and which argument the values are.
 func isPrintf(call *ssa.Call) (values int, ok bool) {
@@ -36,10 +48,13 @@ func isPrintf(call *ssa.Call) (values int, ok bool) {
 	if callee == nil {
 		return 0, false
 	}
+	if o := callee.Origin(); o != nil {
+		callee = o // Sprintf is generic
+	}
 	switch callee.RelString(nil) {
 	case BPFPkg + ".Printf":
 		return 1, true
-	case BPFPkg + ".SeqPrintf":
+	case BPFPkg + ".SeqPrintf", BPFPkg + ".Sprintf":
 		return 2, true
 	}
 	return 0, false

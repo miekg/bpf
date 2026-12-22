@@ -52,6 +52,7 @@ import (
 	"github.com/miekg/bpf/internal/tests/slicefn"
 	"github.com/miekg/bpf/internal/tests/slices"
 	"github.com/miekg/bpf/internal/tests/socks"
+	"github.com/miekg/bpf/internal/tests/sprintf"
 	"github.com/miekg/bpf/internal/tests/strs"
 	"github.com/miekg/bpf/rt"
 )
@@ -340,6 +341,34 @@ func TestSliceFuncs(t *testing.T) {
 	}
 	if panics < 50 || panics > 1000 || len(results) < 2000 {
 		t.Errorf("%d panics and %d different results in 3000 runs", panics, len(results))
+	}
+}
+
+// TestSprintf formats text into arrays in the kernel and as plain Go and
+// compares what is in them.
+func TestSprintf(t *testing.T) {
+	_, coll := load(t, "../internal/tests/sprintf")
+	prog := coll.Programs["Run"]
+	rng := rand.New(rand.NewSource(11))
+	results := map[uint32]bool{}
+	for range 1000 {
+		pkt := make([]byte, 64)
+		rng.Read(pkt)
+		if rng.Intn(4) == 0 {
+			clear(pkt[8:14]) // a short number, and a short name
+			clear(pkt[18:24])
+		}
+		got, _, err := prog.Test(pkt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := sprintf.Run(bpf.NewXDP(pkt)); got != want {
+			t.Fatalf("packet %x: kernel returned %#x, Go %#x", pkt, got, want)
+		}
+		results[got] = true
+	}
+	if len(results) < 900 {
+		t.Errorf("%d different results in 1000 runs", len(results))
 	}
 }
 
@@ -707,6 +736,8 @@ func TestUnsupported(t *testing.T) {
 		"strings.IndexAny: the set of characters has to be ASCII in BPF",
 		"slices.Reverse works on slices of integers in BPF",
 		"slices.Index works on slices of integers in BPF",
+		"bpf.Sprintf writes into an array of bytes",
+		"the format of bpf.Sprintf must be a constant string",
 		"key type string",
 		"receiving from a channel",
 		"floating point is not supported",

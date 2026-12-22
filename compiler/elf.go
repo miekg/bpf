@@ -59,6 +59,10 @@ func (r *Result) ELF(kernel *btf.Spec) ([]byte, error) {
 			return nil, err
 		}
 	}
+	if len(r.RoData) > 0 {
+		// What cannot change: loaders make a frozen map of this section.
+		w.rodataSec = w.add(&elfSection{name: RoDataMap, typ: shtProgbits, flags: shfAlloc, data: r.RoData, align: 8})
+	}
 	if err := w.maps(); err != nil {
 		return nil, err
 	}
@@ -139,10 +143,11 @@ type elfWriter struct {
 	strs  map[string]uint32 // strings added to the BTF string table
 	extra []byte
 
-	dataSec *elfSection
-	mapSyms map[string]*elfSym
-	externs map[string]*elfSym
-	ksyms   []btf.VarSecinfo
+	dataSec   *elfSection
+	rodataSec *elfSection
+	mapSyms   map[string]*elfSym
+	externs   map[string]*elfSym
+	ksyms     []btf.VarSecinfo
 
 	structs map[string]*coreStruct
 
@@ -512,6 +517,11 @@ func (w *elfWriter) programs() error {
 				if ins.Reference() == DataMap {
 					put32(o+4, uint32(uint64(ins.Constant)>>32))
 					f.sec.rels = append(f.sec.rels, elfRel{off: uint64(so), sym: w.secSym(w.dataSec), typ: relo64})
+					continue
+				}
+				if ins.Reference() == RoDataMap {
+					put32(o+4, uint32(uint64(ins.Constant)>>32))
+					f.sec.rels = append(f.sec.rels, elfRel{off: uint64(so), sym: w.secSym(w.rodataSec), typ: relo64})
 					continue
 				}
 				sym := w.mapSyms[ins.Reference()]

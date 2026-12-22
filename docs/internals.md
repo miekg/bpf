@@ -740,6 +740,11 @@ Go compiles `bpf.Printf("x=%d", x)` by building a `[]any`, which would need inte
 `skip`, and remembers the original values in `printfArgs`. The call itself translates the format string to the
 kernel's dialect at compile time and emits `bpf_trace_printk`.
 
+`bpf.Sprintf` is `bpf_snprintf`. That helper takes its format from memory the verifier can read and nothing
+can change, so the format goes into a second data map, `.rodata`, which has the flag that keeps programs from
+writing to it and is frozen once it is filled. The name is what makes cilium/ebpf freeze it; in an object
+file it is the section of that name, which every loader treats the same way.
+
 ## Source Information
 
 `emitter.pos` records the source position of every instruction. From it `compileProgram` builds a line table,

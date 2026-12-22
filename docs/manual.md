@@ -1008,6 +1008,16 @@ func ext(path string) string {         // strings are passed and returned like s
 - **`EqualFold` and `TrimSpace` know ASCII only.** Case is the case of the letters a to z, and white space is
   space, tab, newline, vertical tab, form feed and carriage return. Go knows the letters and the spaces of
   Unicode.
+- **Text is made in an array.** Nothing makes a new string, but `bpf.Sprintf` writes one into an array of
+  bytes, with the format and verbs of `bpf.Printf` and up to twelve values:
+
+  ```go
+  var line [32]byte
+  n := bpf.Sprintf(&line, "%s:%d", &comm, pid) // n bytes of text, and a zero byte behind them
+  events <- Event{Text: line}
+  ```
+
+  Text that does not fit is cut off. It needs Linux 5.13.
 - `bpf.CString(b)` is `b` up to its first zero byte: the kernel keeps names in fixed-size arrays padded with
   zeros.
 - **`string(b)` does not copy.** The string is `b`'s memory under another type; if `b` changes later, so does
@@ -1543,7 +1553,7 @@ What people reach for and do not find, and what to write instead:
 
 | Not there                                                                                                | Instead                                                                                                     |
 | -------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| `fmt`, `log`                                                                                             | `bpf.Printf`, `println`; in an iterator `bpf.SeqPrintf`                                                     |
+| `fmt`, `log`                                                                                             | `bpf.Printf`, `println`; in an iterator `bpf.SeqPrintf`; into an array `bpf.Sprintf`                        |
 | `strings.Split`, `Fields`, `Join`, `Replace`, `ToUpper`, `ToLower`, `Builder`, `+` on strings, `strconv` | nothing makes a new string. Take a string apart with `Cut` and `Index`; `copy` into an array to change text |
 | `strings.IndexRune`, `IndexFunc`, `LastIndexAny`, `TrimFunc`                                             | a loop over the bytes                                                                                       |
 | `binary.Read`, `binary.Write`, `binary.Size`                                                             | the `Uint` and `PutUint` functions, or a struct over the bytes with `unsafe.Pointer`                        |
@@ -1600,6 +1610,7 @@ Anywhere in the package: `license X`.
 | `Redirect(ifindex, flags)`                                            | the verdict that sends the packet out of another interface      |
 | `ports.Redirect(slot, fallback)` on a `DevMap`, `CPUMap`, `XSKMap`    | the same through a map; see "Redirecting packets"               |
 | `Printf(format, values…)`                                             | debug output                                                    |
+| `Sprintf(&buf, format, values…)`                                      | text in an array of bytes; the number of bytes                  |
 
 Which helpers a program may call depends on its type; the verifier says `unknown func` otherwise. The tracing
 helpers (pid, comm, task, probe reads, stacks) are for tracing programs; `Redirect` is for XDP and TC.
