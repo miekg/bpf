@@ -38,6 +38,8 @@ func derives(e, v ssa.Value) bool {
 		return derives(e.X, v)
 	case *ssa.IndexAddr:
 		return derives(e.X, v) || derives(e.Index, v)
+	case *ssa.SliceToArrayPointer:
+		return derives(e.X, v)
 	case *ssa.Extract:
 		return derives(e.Tuple, v)
 	}
@@ -175,7 +177,7 @@ func (g *fgen) allocRegs() {
 			switch v := ins.(type) {
 			case *ssa.Phi:
 				consider(v, b, 2*bstart[b])
-			case *ssa.Alloc, *ssa.FieldAddr, *ssa.IndexAddr, *ssa.Extract:
+			case *ssa.Alloc, *ssa.FieldAddr, *ssa.IndexAddr, *ssa.Extract, *ssa.SliceToArrayPointer:
 				// addresses are recomputed; tuple parts live in the tuple
 			case ssa.Value:
 				if _, ok := ptrCast(v); !ok {

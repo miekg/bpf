@@ -1861,6 +1861,10 @@ Package-level variables of other packages cannot be used either.
 | `sync/atomic`               | the types `atomic.Int32`, `atomic.Int64`, `atomic.Uint32`, `atomic.Uint64`, `atomic.Uintptr` with their methods `Add`, `And`, `Or`, `Load`, `Store`, `Swap`, `CompareAndSwap`                                                                                                                                                                                                                                                                                                                                                                                       |                                                                                                                      |
 | `sync`                      | the type `sync.Mutex` with its methods `Lock` and `Unlock`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | in a map value only; see "A lock in a map value" in section 3                                                        |
 | `time`                      | `time.Duration.Nanoseconds`, `time.Duration.Microseconds`, `time.Duration.Milliseconds`; `time.AfterFunc`, and the type `time.Timer` with its methods `Stop` and `Reset`                                                                                                                                                                                                                                                                                                                                                                                            | whole numbers; `Seconds`, `Minutes` and `Hours` are floating point. A timer of the kernel: see "Timers" in section 3 |
+| `unicode/utf8`              | `utf8.RuneLen`, `utf8.ValidRune`, `utf8.RuneStart`, `utf8.FullRune`, `utf8.DecodeRune`, `utf8.DecodeRuneInString`, `utf8.EncodeRune`, `utf8.RuneCount`, `utf8.RuneCountInString`, `utf8.Valid`, `utf8.ValidString`                                                                                                                                                                                                                                                                                                                                                  | see "Packages that are written again" below                                                                          |
+| `net/netip`                 | `netip.AddrFrom4`, `netip.AddrFrom16`, `netip.IPv4Unspecified`, `netip.IPv6Unspecified`, `netip.IPv6Loopback`, `netip.IPv6LinkLocalAllNodes`, `netip.PrefixFrom`, `netip.AddrPortFrom`                                                                                                                                                                                                                                                                                                                                                                              | no zones, no text; see "Packages that are written again" below                                                       |
+| `net/netip`                 | the type `netip.Addr` with its methods `IsValid`, `Is4`, `Is6`, `Is4In6`, `BitLen`, `Unmap`, `As4`, `As16`, `Compare`, `Less`, `Next`, `Prev`, `Prefix`, `IsUnspecified`, `IsLoopback`, `IsMulticast`, `IsPrivate`, `IsGlobalUnicast`, `IsLinkLocalUnicast`, `IsLinkLocalMulticast`, `IsInterfaceLocalMulticast`                                                                                                                                                                                                                                                    | a key or a value in a map, and a package-level variable                                                              |
+| `net/netip`                 | the type `netip.Prefix` with its methods `Addr`, `Bits`, `IsValid`, `IsSingleIP`, `Masked`, `Contains`, `Overlaps`; the type `netip.AddrPort` with `Addr`, `Port`, `IsValid`, `Compare`                                                                                                                                                                                                                                                                                                                                                                             |                                                                                                                      |
 
 What people reach for and do not find, and what to write instead:
 
@@ -1876,6 +1880,44 @@ What people reach for and do not find, and what to write instead:
 | `errors.As`, `fmt.Errorf`, `err.Error()`                                                                                                 | an error is nil or a number: compare it with `==` or `errors.Is`                                                                                   |
 | `math` functions, `float64`                                                                                                              | nothing: BPF has no floating point                                                                                                                 |
 | `sync.RWMutex`, `sync.Once`, `sync.WaitGroup`, a `sync.Mutex` in a variable                                                              | a `sync.Mutex` in a map value, `sync/atomic`, or a per-CPU map                                                                                     |
+
+### Packages that are written again
+
+`unicode/utf8` and `net/netip` are not things the compiler emits itself. For each there is a package of the
+same name under `std/` in this module, written in the Go that compiles to BPF, and a call of `utf8.DecodeRune`
+is compiled as a call of the function of that name there: they are libraries, see "Libraries" in section 6.
+You import the standard package, and as plain Go your code runs with the standard library's own.
+
+**unicode/utf8.** What is in the table gives what the standard library gives, for bytes that are not UTF-8
+too. `RuneCount` and `Valid` are loops over all of the text: in the kinds of program where a `range` loop is
+compiled to the kernel's iterator (section 4) that is any length, in the others the verifier follows every
+byte and long text is too much for it. There is no `range` over a string yet, and nothing that makes a string.
+
+**net/netip.** A `netip.Addr` is 24 bytes, a `netip.Prefix` and a `netip.AddrPort` 32, and in a kernel program
+they are plain values: a key or a value of a map, a field of a struct that is one, a package-level variable.
+
+```go
+var seen = make(map[netip.Addr]uint64, 4096)
+
+src := netip.AddrFrom4([4]byte(pkt[26:30]))
+if !src.IsPrivate() {
+	seen[src]++
+}
+```
+
+- `[4]byte(pkt[26:30])` and `[16]byte(…)`, the conversion of a slice to an array, is how the bytes of the
+  packet become an address.
+- In Go an `Addr` ends in a pointer; in the kernel that word is a number that says IPv4 or IPv6. Package `rt`
+  turns one into the other wherever a value goes to the kernel or comes from it, so `objs.Seen.Get(addr)`,
+  `Put` and `All` take and give ordinary `netip.Addr`s, also inside structs.
+- There are no zones (`fe80::1%eth0`): an address that has one loses it on the way to the kernel.
+- Nothing with text is there: `ParseAddr`, `String`, `MustParseAddr`. Parse in userland and put the address
+  in a map or a variable. A package-level variable cannot be initialised with an address, as that is a call
+  of a function; set it from userland with `objs.Local.Store(…)`.
+- **Mind the stack.** Every function that is given an `Addr` has a copy of it, and BPF has 512 bytes of stack
+  for a whole chain of calls. A function that juggles several addresses and prefixes and then calls two
+  levels down is over it, and the kernel says `combined stack size of N calls is … Too large`. Keep such
+  functions small, and pass `*netip.Addr` between your own.
 
 ### Directives
 

@@ -348,8 +348,9 @@
         The kernel side can import any package for its constants and types:
         <code>math.MaxUint32</code>, <code>syscall.AF_INET</code> and
         <code>time.Second</code> are numbers by the time the compiler sees them.
-        Of the functions, these exist, because the compiler turns each into
-        instructions itself. Calling anything else is a compile error.
+        Of the functions, these exist: the compiler turns each into
+        instructions itself, or has it written again in Go that it can
+        compile. Calling anything else is a compile error.
       </p>
       <table class="std">
         <tbody>
@@ -497,6 +498,45 @@
               <code>time.Duration.Milliseconds</code>;
               <code>time.AfterFunc</code>, a timer of the kernel, with
               <code>time.Timer</code>'s <code>Stop</code> and <code>Reset</code>
+            </td>
+          </tr>
+          <tr>
+            <th scope="row"><code>unicode/utf8</code></th>
+            <td>
+              <code>utf8.RuneLen</code>, <code>utf8.ValidRune</code>,
+              <code>utf8.RuneStart</code>, <code>utf8.FullRune</code>,
+              <code>utf8.DecodeRune</code>,
+              <code>utf8.DecodeRuneInString</code>,
+              <code>utf8.EncodeRune</code>, <code>utf8.RuneCount</code>,
+              <code>utf8.RuneCountInString</code>, <code>utf8.Valid</code>,
+              <code>utf8.ValidString</code>
+            </td>
+          </tr>
+          <tr>
+            <th scope="row"><code>net/netip</code></th>
+            <td>
+              <code>netip.AddrFrom4</code>, <code>netip.AddrFrom16</code>,
+              <code>netip.IPv4Unspecified</code>,
+              <code>netip.IPv6Unspecified</code>,
+              <code>netip.IPv6Loopback</code>,
+              <code>netip.IPv6LinkLocalAllNodes</code>,
+              <code>netip.PrefixFrom</code>, <code>netip.AddrPortFrom</code>;
+              <code>netip.Addr</code>, a plain value that can be a map key,
+              with <code>IsValid</code>, <code>Is4</code>, <code>Is6</code>,
+              <code>Is4In6</code>, <code>BitLen</code>, <code>Unmap</code>,
+              <code>As4</code>, <code>As16</code>, <code>Compare</code>,
+              <code>Less</code>, <code>Next</code>, <code>Prev</code>,
+              <code>Prefix</code>, <code>IsUnspecified</code>,
+              <code>IsLoopback</code>, <code>IsMulticast</code>,
+              <code>IsPrivate</code>, <code>IsGlobalUnicast</code>,
+              <code>IsLinkLocalUnicast</code>,
+              <code>IsLinkLocalMulticast</code>,
+              <code>IsInterfaceLocalMulticast</code>;
+              <code>netip.Prefix</code> with <code>Addr</code>,
+              <code>Bits</code>, <code>IsSingleIP</code>, <code>Masked</code>,
+              <code>Contains</code>, <code>Overlaps</code>;
+              <code>netip.AddrPort</code> with <code>Port</code>. No zones and
+              no text
             </td>
           </tr>
         </tbody>

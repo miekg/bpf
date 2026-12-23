@@ -1,9 +1,12 @@
 package rt
 
 import (
+	"encoding/binary"
+	"net/netip"
 	"strings"
 	"sync"
 	"testing"
+	"unsafe"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
@@ -132,5 +135,50 @@ func TestKfuncRelocation(t *testing.T) {
 	err := Relocate(insns, []Relo{{Insn: 0, Kfunc: "bpf_no_such_function"}})
 	if err == nil || !strings.Contains(err.Error(), "no function bpf_no_such_function") {
 		t.Errorf("a missing kernel function: %v", err)
+	}
+}
+
+// TestAddrs turns values with netip.Addrs in them into what the kernel has
+// and back.
+func TestAddrs(t *testing.T) {
+	type key struct {
+		Src, Dst netip.Addr
+		Port     uint16
+		Nets     [2]netip.Prefix
+	}
+	k := key{
+		Src:  netip.MustParseAddr("192.0.2.7"),
+		Dst:  netip.MustParseAddr("2001:db8::1"),
+		Port: 53,
+		Nets: [2]netip.Prefix{netip.MustParsePrefix("10.0.0.0/8"), {}},
+	}
+	b := out(&k)
+	if len(b) != int(unsafe.Sizeof(k)) {
+		t.Fatalf("%d bytes for a value of %d", len(b), unsafe.Sizeof(k))
+	}
+	word := func(off uintptr) uint64 { return binary.NativeEndian.Uint64(b[off:]) }
+	if hi, lo, fam := word(0), word(8), word(16); hi != 0 || lo != 0xffff_c000_0207 || fam != kernelV4 {
+		t.Errorf("192.0.2.7 is %x %x %d for the kernel", hi, lo, fam)
+	}
+	if hi, lo, fam := word(24), word(32), word(40); hi != 0x20010db8_00000000 || lo != 1 || fam != kernelV6 {
+		t.Errorf("2001:db8::1 is %x %x %d for the kernel", hi, lo, fam)
+	}
+	if fam := word(unsafe.Offsetof(k.Nets) + 32 + 16); fam != 0 {
+		t.Errorf("the Addr that is none is %d for the kernel", fam)
+	}
+	var back key
+	buf, done := in(&back)
+	copy(buf, b)
+	done()
+	if back != k {
+		t.Errorf("back from the kernel: %+v, want %+v", back, k)
+	}
+	if got := back.Dst.String(); got != "2001:db8::1" {
+		t.Errorf("an address from the kernel prints as %q", got)
+	}
+	// A value without addresses is its own memory.
+	n := uint32(7)
+	if buf, _ := in(&n); &buf[0] != (*byte)(unsafe.Pointer(&n)) || &out(&n)[0] != &buf[0] {
+		t.Error("a plain value is copied")
 	}
 }

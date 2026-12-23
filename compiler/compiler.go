@@ -278,7 +278,8 @@ type compiler struct {
 	sliceMemo   map[sliceKey]*sliceInfo        // see slices
 	fnIDs       map[string][]int               // functions that are passed to functions: see funcvals.go
 	fnTable     []boundFn
-	boxedTypes  []types.Type // types that are put into interfaces: see ifaces.go
+	shims       map[*ssa.Function]*ssa.Function // see std.go
+	boxedTypes  []types.Type                    // types that are put into interfaces: see ifaces.go
 	boxedDone   bool
 	errIDs      map[*ssa.Call]int64 // the numbers of errors
 	sentinels   map[*ssa.Global]int64
@@ -341,6 +342,11 @@ func libraries(pkg *packages.Package, loaded []*packages.Package) []string {
 		for path := range p.Imports {
 			if isLib(path) {
 				found[path] = true
+			}
+			// A package of the standard library that is written
+			// again here: see std.go.
+			if shim, ok := stdShims[path]; ok {
+				found[shim] = true
 			}
 		}
 	}
@@ -953,6 +959,9 @@ func (c *compiler) makeCap(e ast.Expr) int64 {
 
 // plain reports whether t has a fixed layout without pointers.
 func (c *compiler) plain(t types.Type) bool {
+	if isNetip(t) {
+		return true
+	}
 	switch u := t.Underlying().(type) {
 	case *types.Basic:
 		return u.Info()&(types.IsInteger|types.IsBoolean) != 0

@@ -40,14 +40,16 @@ func (s *Storage[V]) Raw() *ebpf.Map { return s.m }
 // Get returns the value kept with the object that fd refers to.
 func (s *Storage[V]) Get(fd int) (v V, ok bool) {
 	key := int32(fd)
-	err := s.m.Lookup(bytesOf(&key), bytesOf(&v))
+	buf, done := in(&v)
+	err := s.m.Lookup(bytesOf(&key), buf)
+	done()
 	return v, err == nil
 }
 
 // Put stores v with the object that fd refers to.
 func (s *Storage[V]) Put(fd int, v V) error {
 	key := int32(fd)
-	return s.m.Put(bytesOf(&key), bytesOf(&v))
+	return s.m.Put(bytesOf(&key), out(&v))
 }
 
 // Delete removes the value kept with the object that fd refers to. An object without a value is not an error.

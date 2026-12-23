@@ -43,6 +43,7 @@ for each. There is little optimisations. Most of the code is about producing som
 | `compiler/mutex.go`     | `sync.Mutex` in a map value: the kernel's spin lock, and what may happen under it.                                                                                 |
 | `compiler/strconv.go`   | Package `strconv`, and `errors.New`.                                                                                                                               |
 | `compiler/ifaces.go`    | Interfaces as a tag and a value, method calls and type switches as comparisons of the tag; the numbers of errors.                                                  |
+| `compiler/std.go`       | Packages of the standard library that are compiled from `std/` instead.                                                                                            |
 | `compiler/recover.go`   | `recover`: the panic state of a function, and the way back from a panic.                                                                                           |
 | `compiler/timer.go`     | `time.AfterFunc`: the kernel's timers, in a map the compiler makes.                                                                                                |
 | `compiler/bits.go`     | `math/bits`: counting bits, rotating, adding with a carry.                                                                                                         |
@@ -68,6 +69,7 @@ for each. There is little optimisations. Most of the code is about producing som
 | `./`                   | What kernel-side code imports: context types, helper stubs, constants. The functions have ordinary Go bodies so the same code also runs natively in tests.         |
 | `rt/`                  | What the generated file imports at run time ("runtime"): typed map and channel wrappers, package-variable access, kernel struct relocation, line info.             |
 | `pkt/`                 | A library of kernel-side code: packet headers, checksums, replying. Plain Go, compiled into the programs that call it.                                                                                                              |
+| `std/`                 | `unicode/utf8` and `net/netip` written again in Go that compiles to BPF.                                                                                                                                                            |
 | `internal/tests/`      | One small package per feature, compiled and run by `compiler/compiler_test.go`.                                                                                    |
 
 ## Example
@@ -689,6 +691,29 @@ of a library function in the output has its package in front, `pkt.Sum`.
 
 Package-level variables are only looked for in the package itself, which is what keeps maps and variables
 out of libraries: `global` reports the others.
+
+### Packages of the standard library that are written again
+
+`std.go` maps `unicode/utf8` and `net/netip` to `std/utf8` and `std/netip` in this module. `libraries` adds
+the package under `std/` whenever the standard one is imported, so it is loaded with its source like any
+library; `shim` finds, for a function or method of the standard package (which has no body here), the one of
+the same name there; and `static`, which is `StaticCallee` with that applied, is what everything that asks
+where a call goes uses. From there on it is a call of a library function.
+
+The types on the two sides must be laid out alike, because a `netip.Addr` goes from the program to
+`std/netip`'s functions as the 24 bytes it is. The standard library's ends in a `unique.Handle`, a pointer;
+`std/netip` has a `uint64` there, 0, 1 or 2. `isNetip` makes the compiler treat the three types as plain
+values without a pointer (`plain`, `hasPointer`), which is what lets them into maps and the data map, and
+`rt/netip.go` rewrites that word on every way in and out (`out`, `in`, `fromKernel`): it finds the addresses
+in a type by reflection once, and never writes a number where Go has a pointer. `std/netip`'s own test
+checks the sizes and offsets against the standard library, and every function against it on random
+addresses; `std/utf8`'s does the same.
+
+Both packages are written with the stack in mind: a function that takes an `Addr` copies 24 bytes, so what
+they do among themselves goes through pointers.
+
+`SliceToArrayPointer`, the `[4]byte(p[4:8])` that makes an address of packet bytes, is an address like
+`IndexAddr`: nothing is computed where it stands, and the load of the array checks the bounds for all of it.
 
 ### Global functions
 

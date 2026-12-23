@@ -44,18 +44,20 @@ func (m *Map[K, V]) Raw() *ebpf.Map { return m.m }
 
 // Get returns the value stored for k, like v, ok := m[k].
 func (m *Map[K, V]) Get(k K) (v V, ok bool) {
-	err := m.m.Lookup(bytesOf(&k), bytesOf(&v))
+	buf, done := in(&v)
+	err := m.m.Lookup(out(&k), buf)
+	done()
 	return v, err == nil
 }
 
 // Put stores v for k, like m[k] = v.
 func (m *Map[K, V]) Put(k K, v V) error {
-	return m.m.Put(bytesOf(&k), bytesOf(&v))
+	return m.m.Put(out(&k), out(&v))
 }
 
 // Delete removes k, like delete(m, k). A missing key is not an error.
 func (m *Map[K, V]) Delete(k K) error {
-	err := m.m.Delete(bytesOf(&k))
+	err := m.m.Delete(out(&k))
 	if errors.Is(err, ebpf.ErrKeyNotExist) {
 		return nil
 	}
@@ -68,8 +70,12 @@ func (m *Map[K, V]) All() iter.Seq2[K, V] {
 	return func(yield func(K, V) bool) {
 		var k K
 		var v V
+		kb, kdone := in(&k)
+		vb, vdone := in(&v)
 		it := m.m.Iterate()
-		for it.Next(bytesOf(&k), bytesOf(&v)) {
+		for it.Next(kb, vb) {
+			kdone()
+			vdone()
 			if !yield(k, v) {
 				return
 			}
@@ -105,7 +111,7 @@ func NewChan[T any](m *ebpf.Map) (*Chan[T], error) {
 			if len(rec.RawSample) < len(bytesOf(&v)) {
 				continue
 			}
-			copy(bytesOf(&v), rec.RawSample)
+			fromKernel(rec.RawSample, &v, addrsOf[T]())
 			select {
 			case c <- v:
 			case <-ch.done:

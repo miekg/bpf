@@ -14,6 +14,7 @@ import (
 	maps0 "maps"
 	"math/rand"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path"
@@ -26,6 +27,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unicode/utf8"
 	"unsafe"
 
 	"github.com/cilium/ebpf"
@@ -45,6 +47,7 @@ import (
 	"github.com/miekg/bpf/internal/tests/funcs"
 	"github.com/miekg/bpf/internal/tests/global"
 	"github.com/miekg/bpf/internal/tests/ifaces"
+	"github.com/miekg/bpf/internal/tests/ips"
 	"github.com/miekg/bpf/internal/tests/lang"
 	"github.com/miekg/bpf/internal/tests/lib"
 	"github.com/miekg/bpf/internal/tests/loops"
@@ -63,6 +66,7 @@ import (
 	"github.com/miekg/bpf/internal/tests/sprintf"
 	"github.com/miekg/bpf/internal/tests/strs"
 	"github.com/miekg/bpf/internal/tests/timers"
+	"github.com/miekg/bpf/internal/tests/utf"
 	"github.com/miekg/bpf/rt"
 )
 
@@ -671,6 +675,133 @@ func TestLibrary(t *testing.T) {
 	}
 }
 
+// TestUTF8 runs a program that uses unicode/utf8, which the compiler takes
+// from std/utf8, in the kernel and as plain Go with the standard library's
+// own, on text that is mostly but not quite UTF-8.
+func TestUTF8(t *testing.T) {
+	_, coll := load(t, "../internal/tests/utf")
+	rng := rand.New(rand.NewSource(41))
+	seen := map[uint32]bool{}
+	for range 5000 {
+		p := make([]byte, 32+rng.Intn(8))
+		rng.Read(p)
+		var text []byte
+		for len(text) < 16 {
+			switch rng.Intn(8) {
+			case 0:
+				text = append(text, byte(rng.Intn(256)))
+			case 1:
+				text = append(text, 0)
+			case 2, 3:
+				text = append(text, byte(1+rng.Intn(127)))
+			default:
+				text = utf8.AppendRune(text, rune(rng.Intn(0x11000)<<uint(rng.Intn(5))))
+			}
+		}
+		copy(p[16:32], text)
+		got, _, err := coll.Programs["Run"].Test(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := utf.Run(bpf.NewXDP(bytes.Clone(p))); got != want {
+			t.Fatalf("packet %x (case %d): kernel returned %#x, Go %#x", p, p[0]%6, got, want)
+		}
+		seen[got] = true
+	}
+	if len(seen) < 3000 {
+		t.Errorf("%d different results in 5000 runs", len(seen))
+	}
+}
+
+// TestNetip runs a program that uses net/netip, which the compiler takes
+// from std/netip, in the kernel and as plain Go with the standard library's
+// own. Then it reads the maps the kernel filled, with addresses as keys,
+// through package rt, and compares them with the ones Go filled.
+func TestNetip(t *testing.T) {
+	_, coll := load(t, "../internal/tests/ips")
+	native := func(pkt []byte) (res uint32) {
+		defer func() {
+			if recover() != nil {
+				res = 0
+			}
+		}()
+		return ips.Run(bpf.NewXDP(pkt))
+	}
+	rng := rand.New(rand.NewSource(43))
+	special := [][]byte{{127, 0, 0, 1}, {10, 1, 2, 3}, {172, 16, 0, 1}, {192, 168, 1, 1}, {169, 254, 1, 1}, {224, 0, 0, 1}, {0, 0, 0, 0}, {255, 255, 255, 255}}
+	panicked := 0
+	for range 8000 {
+		p := make([]byte, 40+rng.Intn(8))
+		rng.Read(p)
+		switch rng.Intn(4) {
+		case 0:
+			copy(p[4:], special[rng.Intn(len(special))])
+		case 1:
+			// Few addresses, so that they are seen more than once.
+			p[4], p[5], p[6], p[7] = 10, 0, 0, byte(rng.Intn(8))
+			clear(p[8:20])
+		case 2:
+			copy(p[4:20], []byte{0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, byte(rng.Intn(4))})
+		}
+		if rng.Intn(2) == 0 {
+			copy(p[20:24], p[4:8])
+		}
+		got, _, err := coll.Programs["Run"].Test(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := native(bytes.Clone(p))
+		if got != want {
+			t.Fatalf("packet %x (case %d): kernel returned %#x, Go %#x", p, p[0]%8, got, want)
+		}
+		if want == 0 {
+			panicked++
+		}
+	}
+	if panicked < 100 {
+		t.Errorf("%d runs panicked", panicked)
+	}
+
+	seen := rt.NewMap[netip.Addr, uint32](coll.Maps["Seen"])
+	n := 0
+	for addr, count := range seen.All() {
+		if want := ips.Seen[addr]; want != count {
+			t.Errorf("%v was seen %d times by the kernel, %d times by Go", addr, count, want)
+		}
+		n++
+	}
+	if n != len(ips.Seen) || n < 20 {
+		t.Errorf("the kernel has seen %d addresses, Go %d", n, len(ips.Seen))
+	}
+	for addr, want := range ips.Seen {
+		if got, ok := seen.Get(addr); !ok || got != want {
+			t.Errorf("%v: the kernel has %d %v, Go %d", addr, got, ok, want)
+		}
+	}
+	flows := rt.NewMap[ips.Flow, uint64](coll.Maps["Flows"])
+	n = 0
+	for k, v := range flows.All() {
+		if want := ips.Flows[k]; want != v {
+			t.Errorf("flow %+v: the kernel has %d, Go %d", k, v, want)
+		}
+		n++
+	}
+	if n != len(ips.Flows) || n < 20 {
+		t.Errorf("the kernel has %d flows, Go %d", n, len(ips.Flows))
+	}
+	// And the other way: an address Go puts in is one the kernel finds.
+	probe := netip.MustParseAddr("2001:db8::7")
+	if err := seen.Put(probe, 41); err != nil {
+		t.Fatal(err)
+	}
+	p := make([]byte, 40)
+	p[0], p[1] = 5, 2
+	copy(p[4:20], probe.AsSlice())
+	if got, _, err := coll.Programs["Run"].Test(p); err != nil || got != 5<<24|0x100+42 {
+		t.Errorf("an address put in from Go: the kernel returned %#x, %v", got, err)
+	}
+}
+
 func TestResize(t *testing.T) {
 	_, coll := load(t, "../internal/tests/resize")
 	prog := coll.Programs["Run"]
@@ -1047,6 +1178,8 @@ func TestUnsupported(t *testing.T) {
 		"ifaces.go:45:2: package-level variable ifMoved: an error variable is set to errors.New where it is declared, and nowhere else",
 		"ifaces.go:31:37: an error is what errors.New gives in BPF: a type of your own cannot be one",
 		"lib.go:8:23: package-level variable count of another package is not available in BPF",
+		"std.go:15:27: net/netip.ParseAddr is not available in BPF",
+		"std.go:16:48: (net/netip.Addr).Zone is not available in BPF",
 		"time.AfterFunc does not work in a TracePoint program",
 		"time.AfterFunc takes a function of this package, or a function literal that uses no variables",
 		"Stop and Reset work on a timer in the function that got it from time.AfterFunc",
@@ -3015,5 +3148,36 @@ func TestStdlibDocumented(t *testing.T) {
 	}
 	if n < 100 {
 		t.Errorf("only %d functions of the standard library found in the compiler", n)
+	}
+
+	// And the packages that are written again under std/: what is
+	// exported there is what works.
+	for _, pkg := range []string{"utf8", "netip"} {
+		parsed, err := parser.ParseDir(token.NewFileSet(), "../std/"+pkg, func(fi os.FileInfo) bool { return !strings.HasSuffix(fi.Name(), "_test.go") }, 0)
+		must(t, err)
+		m := 0
+		for _, file := range parsed[pkg].Files {
+			for _, d := range file.Decls {
+				fn, ok := d.(*ast.FuncDecl)
+				if !ok || !fn.Name.IsExported() {
+					continue
+				}
+				m++
+				want := []string{pkg + "." + fn.Name.Name}
+				if fn.Recv != nil {
+					want = []string{pkg + "." + fmt.Sprint(fn.Recv.List[0].Type), fn.Name.Name}
+				}
+				for where, list := range lists {
+					for _, name := range want {
+						if where == "manual" && !strings.Contains(list, "`"+name+"`") || where == "website" && !strings.Contains(list, ">"+name+"<") {
+							t.Errorf("std/%s has %s, but the %s's list of the standard library does not mention %s", pkg, strings.Join(want, "."), where, name)
+						}
+					}
+				}
+			}
+		}
+		if m < 10 {
+			t.Errorf("only %d functions found in std/%s", m, pkg)
+		}
 	}
 }

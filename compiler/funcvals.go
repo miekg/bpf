@@ -308,11 +308,11 @@ func (c *compiler) calleeOf(f *ssa.Function, pk string, com *ssa.CallCommon) (fn
 	if _, ok := com.Value.(*ssa.Builtin); ok {
 		return nil, false
 	}
-	if s := com.StaticCallee(); s != nil {
+	if s := c.static(com); s != nil {
 		return s, true
 	}
 	fv, ok := c.fnValue(f, pk, com.Value)
-	return c.entry(fv.id), ok
+	return c.shim(c.entry(fv.id)), ok
 }
 
 // callArgs gives what a call passes: its arguments but for the functions

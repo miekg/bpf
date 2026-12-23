@@ -637,6 +637,19 @@ func (g *fgen) addrOf(p ssa.Value) addr {
 		}
 		a.off += g.fieldOffset(st, p.Field)
 		return a
+	case *ssa.SliceToArrayPointer:
+		// [4]byte(p[4:8]): the start of the slice, seen as an array.
+		// That the slice is long enough is checked where the array is
+		// read, for all of it.
+		t, ok := p.X.Type().Underlying().(*types.Slice)
+		if !ok || g.kindOf(t) != kSlice {
+			g.errorf("%s", why(p.X.Type()))
+			return addr{base: p.X}
+		}
+		if !g.sk(p.X).packet() {
+			return addr{kind: aMem, base: p.X, es: g.memSize(t.Elem())}
+		}
+		return addr{kind: aPkt, base: p.X}
 	case *ssa.IndexAddr:
 		var a addr
 		var elem types.Type
@@ -965,7 +978,7 @@ func (g *fgen) kernelLoad(v ssa.Value, a addr) {
 
 func isAddr(v ssa.Value) bool {
 	switch v.(type) {
-	case *ssa.Alloc, *ssa.FieldAddr, *ssa.IndexAddr, *ssa.Global:
+	case *ssa.Alloc, *ssa.FieldAddr, *ssa.IndexAddr, *ssa.Global, *ssa.SliceToArrayPointer:
 		return true
 	}
 	_, ok := ptrCast(v)
@@ -1169,6 +1182,9 @@ func (g *fgen) plainBytes(a addr, base asm.Register, off int16, n int64) {
 
 // hasPointer reports whether a value of type t has a pointer in it.
 func hasPointer(t types.Type) bool {
+	if isNetip(t) {
+		return false
+	}
 	switch u := t.Underlying().(type) {
 	case *types.Array:
 		return hasPointer(u.Elem())
@@ -1603,9 +1619,11 @@ func (c *compiler) mayPanic(fn *ssa.Function) bool {
 				p = p || (ins.Op == token.QUO || ins.Op == token.REM) && !isConst
 			case *ssa.TypeAssert:
 				p = p || !ins.CommaOk
+			case *ssa.SliceToArrayPointer:
+				p = true
 			case *ssa.Defer:
 				// A deferred call that panics makes this function panic.
-				if callee := ins.Common().StaticCallee(); c.ours(callee) {
+				if callee := c.static(ins.Common()); c.ours(callee) {
 					p = p || c.mayPanic(callee)
 				} else if callee == nil {
 					p = true // a function that was passed in: who knows
@@ -1614,7 +1632,7 @@ func (c *compiler) mayPanic(fn *ssa.Function) bool {
 				if b, ok := ins.Common().Value.(*ssa.Builtin); ok && b.Name() == "copy" {
 					p = true
 				}
-				callee := ins.Common().StaticCallee()
+				callee := c.static(ins.Common())
 				if callee == nil {
 					if _, ok := ins.Common().Value.(*ssa.Builtin); !ok {
 						p = true // a function that was passed in: who knows
@@ -1870,8 +1888,8 @@ func (g *fgen) useSites(v ssa.Value, out *[]ssa.Instruction) {
 				*out = append(*out, call) // read by the cmp.Or call
 				continue
 			}
-		case *ssa.FieldAddr:
-			g.useSites(r, out)
+		case *ssa.FieldAddr, *ssa.SliceToArrayPointer:
+			g.useSites(r.(ssa.Value), out)
 			continue
 		case *ssa.IndexAddr:
 			g.useSites(r, out)
@@ -1989,7 +2007,7 @@ func (g *fgen) planReuse() {
 				continue
 			}
 			switch ins.(type) {
-			case *ssa.FieldAddr, *ssa.IndexAddr, *ssa.Extract:
+			case *ssa.FieldAddr, *ssa.IndexAddr, *ssa.Extract, *ssa.SliceToArrayPointer:
 				continue
 			}
 			if _, ok := ptrCast(v); ok {
@@ -2111,7 +2129,7 @@ func (g *fgen) instr(ins ssa.Instruction) {
 		} else {
 			g.zero(g.region(v))
 		}
-	case *ssa.FieldAddr, *ssa.IndexAddr:
+	case *ssa.FieldAddr, *ssa.IndexAddr, *ssa.SliceToArrayPointer:
 		// computed where used
 	case *ssa.UnOp:
 		if v.Op == token.MUL && funcCell(v.X) {
