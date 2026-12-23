@@ -13,8 +13,10 @@ import (
 	"go/constant"
 	"go/token"
 	"go/types"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -248,6 +250,7 @@ type compiler struct {
 	fset  *token.FileSet
 	pkg   *packages.Package
 	spkg  *ssa.Package
+	libs  map[*ssa.Package]bool // the libraries: imported packages whose functions are compiled as well
 	sizes types.Sizes
 	maps  map[*types.Var]*Map
 	errs  []error
@@ -308,8 +311,44 @@ func (c *compiler) errorf(pos token.Pos, format string, args ...any) {
 	c.errs = append(c.errs, errors.New(msg))
 }
 
+// mainPkg is the package being compiled. Functions of other packages get
+// the name of theirs in front (see funcName).
+var mainPkg *ssa.Package
+
+// libraries returns the import paths of the libraries that pkg and the
+// libraries among loaded import: packages of the same module, and packages
+// below this one, that are not part of the tool itself. The functions of a
+// library are compiled like those of the package: it is kernel-side code
+// that is shared.
+func libraries(pkg *packages.Package, loaded []*packages.Package) []string {
+	module := ""
+	if pkg.Module != nil {
+		module = pkg.Module.Path + "/"
+	}
+	isLib := func(path string) bool {
+		for _, tool := range []string{"/rt", "/compiler", "/cmd"} {
+			if path == BPFPkg+tool || strings.HasPrefix(path, BPFPkg+tool+"/") {
+				return false
+			}
+		}
+		return path != pkg.PkgPath && (strings.HasPrefix(path, BPFPkg+"/") || module != "" && strings.HasPrefix(path, module))
+	}
+	found := map[string]bool{}
+	for _, p := range loaded {
+		if p != pkg && !isLib(p.PkgPath) {
+			continue
+		}
+		for path := range p.Imports {
+			if isLib(path) {
+				found[path] = true
+			}
+		}
+	}
+	return slices.Sorted(maps.Keys(found))
+}
+
 // ours reports whether fn is a function the compiler compiles: one of the
-// package, with a body.
+// package or of a library, with a body.
 func (c *compiler) ours(fn *ssa.Function) bool {
 	if fn == nil || len(fn.Blocks) == 0 {
 		return false
@@ -325,7 +364,7 @@ func (c *compiler) ours(fn *ssa.Function) bool {
 			pkg = fn.Prog.Package(m.Pkg())
 		}
 	}
-	return pkg != nil && pkg == c.spkg
+	return pkg != nil && (pkg == c.spkg || c.libs[pkg])
 }
 
 // Compile loads the package in dir with the bpf build tag and compiles every
@@ -334,7 +373,7 @@ func Compile(dir string) (*Result, error) {
 	cfg := &packages.Config{
 		Mode: packages.NeedName | packages.NeedFiles | packages.NeedCompiledGoFiles |
 			packages.NeedImports | packages.NeedTypes | packages.NeedTypesSizes |
-			packages.NeedSyntax | packages.NeedTypesInfo,
+			packages.NeedSyntax | packages.NeedTypesInfo | packages.NeedModule,
 		Dir:        dir,
 		BuildFlags: []string{"-tags=" + Tag},
 	}
@@ -346,21 +385,44 @@ func Compile(dir string) (*Result, error) {
 		return nil, fmt.Errorf("expected one package in %s, found %d", dir, len(pkgs))
 	}
 	pkg := pkgs[0]
-	if len(pkg.Errors) > 0 {
-		var errs []error
-		for _, e := range pkg.Errors {
+	// Libraries: packages of kernel-side code that the package imports.
+	// Their functions are compiled like its own, so they are loaded with
+	// their source too, which a second look at the imports asks for.
+	main := 0
+	for libs := libraries(pkg, pkgs); len(libs) > 0; {
+		if pkgs, err = packages.Load(cfg, append([]string{"."}, libs...)...); err != nil {
+			return nil, err
+		}
+		main = slices.IndexFunc(pkgs, func(p *packages.Package) bool { return p.PkgPath == pkg.PkgPath })
+		if main < 0 {
+			return nil, fmt.Errorf("%s is gone on a second look", pkg.PkgPath)
+		}
+		pkg = pkgs[main]
+		more := libraries(pkg, pkgs)
+		if len(more) == len(libs) {
+			break
+		}
+		libs = more
+	}
+	var errs []error
+	for _, p := range pkgs {
+		for _, e := range p.Errors {
 			errs = append(errs, e)
 		}
+	}
+	if len(errs) > 0 {
 		return nil, errors.Join(errs...)
 	}
 
 	prog, spkgs := ssautil.Packages(pkgs, ssa.InstantiateGenerics)
 	prog.Build()
+	mainPkg = spkgs[main]
 
 	c := &compiler{
 		fset:  pkg.Fset,
 		pkg:   pkg,
-		spkg:  spkgs[0],
+		spkg:  spkgs[main],
+		libs:  map[*ssa.Package]bool{},
 		sizes: pkg.TypesSizes,
 		maps:  map[*types.Var]*Map{},
 		seen:  map[string]bool{},
@@ -377,6 +439,9 @@ func Compile(dir string) (*Result, error) {
 		kernel:     map[*types.TypeName]string{},
 		inits:      map[*types.Var]ast.Expr{},
 		globals:    map[*types.Var]*Global{},
+	}
+	for i, sp := range spkgs {
+		c.libs[sp] = i != main
 	}
 	res := &Result{PkgName: pkg.Name, PkgPath: pkg.PkgPath, License: "GPL", pkg: pkg}
 

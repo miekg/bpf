@@ -46,6 +46,7 @@ import (
 	"github.com/miekg/bpf/internal/tests/global"
 	"github.com/miekg/bpf/internal/tests/ifaces"
 	"github.com/miekg/bpf/internal/tests/lang"
+	"github.com/miekg/bpf/internal/tests/lib"
 	"github.com/miekg/bpf/internal/tests/loops"
 	"github.com/miekg/bpf/internal/tests/maps"
 	"github.com/miekg/bpf/internal/tests/maptypes"
@@ -628,6 +629,48 @@ func TestIfaces(t *testing.T) {
 	}
 }
 
+// TestLibrary compiles a program that calls functions of another package,
+// package pkt, and runs it in the kernel and as plain Go on UDP datagrams
+// over IPv4 and IPv6, and on what is not one.
+func TestLibrary(t *testing.T) {
+	_, coll := load(t, "../internal/tests/lib")
+	rng := rand.New(rand.NewSource(15))
+	results := map[uint32]bool{}
+	udps := 0
+	for range 2000 {
+		n := 14 + rng.Intn(150)
+		p := make([]byte, n)
+		rng.Read(p)
+		switch rng.Intn(4) {
+		case 0, 1: // UDP over IPv4
+			if n >= 46 {
+				p[12], p[13], p[14], p[23] = 0x08, 0x00, 0x45, 17
+				p[20], p[21] = p[20]&0xc0, 0
+			}
+		case 2: // UDP over IPv6
+			if n >= 66 {
+				p[12], p[13], p[20] = 0x86, 0xdd, 17
+			}
+		}
+		got, out, err := coll.Programs["Run"].Test(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx := bpf.NewXDP(bytes.Clone(p))
+		want := lib.Run(ctx)
+		if got != want || !bytes.Equal(out, ctx.Packet()) {
+			t.Fatalf("packet %x:\nkernel returned %#x and %x\nGo     returned %#x and %x", p, got, out, want, ctx.Packet())
+		}
+		if want&2 != 0 {
+			udps++
+		}
+		results[want] = true
+	}
+	if udps < 500 || len(results) < 1500 {
+		t.Errorf("%d datagrams and %d different results in 2000 runs", udps, len(results))
+	}
+}
+
 func TestResize(t *testing.T) {
 	_, coll := load(t, "../internal/tests/resize")
 	prog := coll.Programs["Run"]
@@ -1003,6 +1046,7 @@ func TestUnsupported(t *testing.T) {
 		"ifaces.go:41:2: package-level variable ifKept: an interface value can be a local variable, a parameter or a result",
 		"ifaces.go:45:2: package-level variable ifMoved: an error variable is set to errors.New where it is declared, and nowhere else",
 		"ifaces.go:31:37: an error is what errors.New gives in BPF: a type of your own cannot be one",
+		"lib.go:8:23: package-level variable count of another package is not available in BPF",
 		"time.AfterFunc does not work in a TracePoint program",
 		"time.AfterFunc takes a function of this package, or a function literal that uses no variables",
 		"Stop and Reset work on a timer in the function that got it from time.AfterFunc",

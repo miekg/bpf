@@ -67,6 +67,7 @@ for each. There is little optimisations. Most of the code is about producing som
 | `compiler/emit.go`     | `Generate`: writes `zbpf.go`.                                                                                                                                      |
 | `./`                   | What kernel-side code imports: context types, helper stubs, constants. The functions have ordinary Go bodies so the same code also runs natively in tests.         |
 | `rt/`                  | What the generated file imports at run time ("runtime"): typed map and channel wrappers, package-variable access, kernel struct relocation, line info.             |
+| `pkt/`                 | A library of kernel-side code: packet headers, checksums, replying. Plain Go, compiled into the programs that call it.                                                                                                              |
 | `internal/tests/`      | One small package per feature, compiled and run by `compiler/compiler_test.go`.                                                                                    |
 
 ## Example
@@ -391,6 +392,20 @@ character, which is why it has to be a constant.
 
 The kinds of the results (`slices`, `partOfArg`) are those of the first argument, as for `bpf.CString`.
 
+### How far a packet pointer goes
+
+The verifier stops following a packet pointer when its fixed offset, the largest value of what was added to
+it at run time, and the size of the access add up to more than 64k (`MAX_PACKET_OFF`): the comparison with
+`data_end` then teaches it nothing, and the access after it is refused. What counts is the range of what was
+added, so `p[a:][i]` with a and i both below 64k is already too much. The compiler hands the 64k out
+(`pktReach`): a slice that starts at a variable place may start up to `pktStart`, 16k, a variable index is at
+most `pktIndex`, 32k, and the last quarter is for constant offsets. A slice that is `ctx.Packet()` cut at
+constants keeps the whole range for its index.
+
+A memory slice with several bytes accessed at once is checked as "the last of them is below `hi`", not "the
+first is below `hi` less the size": `hi` less a constant can be negative as far as the verifier knows, and it
+learns nothing from an unsigned comparison with that.
+
 ### Keeping the verifier's work down
 
 The verifier follows a loop round by round, and after it continues once for every way the loop can end,
@@ -662,6 +677,18 @@ BPF has five argument registers. With five words or fewer they go in R1–R5. Wi
 four and R5 points to a block in the caller's frame holding the rest.
 
 The callee has its own R6–R9 (the kernel saves them), so register homes survive calls with no work.
+
+### Libraries
+
+`Compile` loads the package, and then again with the packages it imports that are its libraries
+(`libraries`): the ones in the same module, and the ones below `github.com/miekg/bpf/` that are not the
+compiler's own. SSA is built for all of them, and `c.ours(fn)` says whether a function is one to compile, of
+the package or of a library, where the test used to be `fn.Pkg == c.spkg`. Nothing else changes: functions
+are compiled when a call to them is found, so of a library only what is used ends up in a program. The name
+of a library function in the output has its package in front, `pkt.Sum`.
+
+Package-level variables are only looked for in the package itself, which is what keeps maps and variables
+out of libraries: `global` reports the others.
 
 ### Global functions
 

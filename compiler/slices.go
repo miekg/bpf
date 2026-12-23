@@ -589,12 +589,6 @@ func (g *fgen) memSlice(v *ssa.Slice) {
 // the value in register i otherwise (i may be R4). extra is the number of
 // elements after it that are accessed as well. It clobbers R4 and R5.
 func (g *fgen) memElem(l loc, zeroLo bool, dyn bool, i asm.Register, index, extra, es int64) {
-	hi := func(r asm.Register) {
-		g.third(r, l)
-		if extra > 0 {
-			g.emit(asm.Sub.Imm(r, int32(extra)))
-		}
-	}
 	scale := func() {
 		if es != 1 {
 			g.emit(asm.Mul.Imm(asm.R4, int32(es)))
@@ -640,10 +634,18 @@ func (g *fgen) memElem(l loc, zeroLo bool, dyn bool, i asm.Register, index, extr
 	}
 	// ...and the verifier's, of the place in the array against hi. It is
 	// never taken, but only this one tells the verifier that the element
-	// is inside the array.
+	// is inside the array. The last of the elements is what is compared:
+	// hi less a few is a number that could be below zero, as far as the
+	// verifier knows, and it learns nothing from comparing with that.
 	g.emit(asm.Add.Reg(asm.R4, asm.R5))
-	hi(asm.R5)
+	g.third(asm.R5, l)
+	if extra > 0 {
+		g.emit(asm.Add.Imm(asm.R4, int32(extra)))
+	}
 	g.emit(asm.JGE.Reg(asm.R4, asm.R5, g.panicLabel()))
+	if extra > 0 {
+		g.emit(asm.Sub.Imm(asm.R4, int32(extra)))
+	}
 	scale()
 }
 
@@ -671,6 +673,47 @@ func (g *fgen) lenInto(x ssa.Value) {
 	g.emit(asm.Sub.Reg(asm.R0, asm.R1))
 }
 
+// The verifier only follows a pointer into the packet while everything it
+// may have moved by, with what is read through it, adds up to less than 64k,
+// which is as long as a packet gets. It adds up what the pointer may have
+// moved by, not what it has. So the compiler hands the 64k out: a slice of
+// the packet that starts at a place known when compiling can be indexed up
+// to the end of them, in any other the start can be up to pktStart and an
+// index up to pktIndex, and the rest is for what is known when compiling.
+const (
+	pktStart = 0x3fff
+	pktIndex = 0x7fff
+)
+
+// pktReach gives the largest offset the verifier follows in the packet
+// slice s.
+func (g *fgen) pktReach(s ssa.Value) int64 {
+	at := int64(0)
+	for {
+		switch v := s.(type) {
+		case *ssa.Slice:
+			n := int64(0)
+			if v.Low != nil {
+				c, ok := v.Low.(*ssa.Const)
+				if !ok || c.Value == nil {
+					return pktIndex
+				}
+				n = c.Int64()
+			}
+			if n < 0 || at+n > 0x7fff {
+				return pktIndex
+			}
+			at, s = at+n, v.X
+			continue
+		case *ssa.Call:
+			if fn := v.Common().StaticCallee(); fn != nil && !g.c.ours(fn) && v.Common().IsInvoke() == false && v.Common().Signature().Recv() != nil && fn.Name() == "Packet" {
+				return 0xffff - at
+			}
+		}
+		return pktIndex
+	}
+}
+
 // elemPtr leaves in R0 the address of element R4 of the slice s, checked.
 // It clobbers R4 and R5.
 func (g *fgen) elemPtr(s ssa.Value, es int64) {
@@ -681,9 +724,7 @@ func (g *fgen) elemPtr(s ssa.Value, es int64) {
 			g.third(asm.R5, l)
 			g.emit(asm.JGE.Reg(asm.R4, asm.R5, g.panicLabel()))
 		} else {
-			// The verifier only follows a packet pointer that has moved
-			// by less than 64k, which is as long as a packet gets.
-			g.emit(asm.JGT.Imm(asm.R4, int32(0xffff-es), g.panicLabel()))
+			g.emit(asm.JGT.Imm(asm.R4, int32(g.pktReach(s)-es), g.panicLabel()))
 		}
 		g.emit(asm.LoadMem(asm.R0, asm.R10, l.off, asm.DWord))
 		g.emit(asm.Add.Reg(asm.R0, asm.R4))
@@ -800,6 +841,10 @@ func (g *fgen) pktSlice(v *ssa.Slice) {
 			g.emit(asm.Sub.Imm(asm.R3, n))
 		} else {
 			x := g.use(v.Low, asm.R1)
+			// The verifier only lets a pointer into the packet move by
+			// a number it knows the range of; the check above was
+			// against a length it knows nothing about.
+			g.emit(asm.JGT.Imm(x, pktStart, g.panicLabel()))
 			g.emit(asm.Add.Reg(asm.R2, x))
 			g.emit(asm.Sub.Reg(asm.R3, x))
 			// Never taken: it is how the verifier learns that the

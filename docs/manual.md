@@ -999,6 +999,32 @@ The cast compiles to nothing; each field access is a bounds-checked packet acces
 they are on the wire, so multi-byte fields are big-endian: convert with `bits.ReverseBytes16`, `32` or `64`,
 the equivalents of `ntohs` and `ntohl`.
 
+### Package pkt
+
+What most programs that look at packets start with is in package `github.com/miekg/bpf/pkt`: the headers
+`pkt.Ethernet`, `pkt.IPv4`, `pkt.IPv6` and `pkt.UDP` with their lengths and numbers, `pkt.Htons`, and
+
+| Function                                  | What it does                                                                                        |
+| ----------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| `pkt.FindUDP(p, more) (off int, v6 bool)` | where the UDP header is in the frame `p`, if at least `more` bytes follow it; 0 if it is not UDP    |
+| `pkt.Sum(b) uint32`, `pkt.Fold(sum)`      | the checksum of IP, UDP and TCP: the sum of `b`, eight bytes at a time, and the checksum of a sum   |
+| `pkt.ReplyUDP(p, off, v6)`                | turns the datagram round in place: addresses, ports, lengths and checksums, for the packet as it is |
+| `pkt.Move(dst, src)`                      | `copy` eight bytes at a time, for runs of bytes too long for the verifier one by one                |
+
+```go
+p := ctx.Packet()
+udp, v6 := pkt.FindUDP(p, 12)
+if udp == 0 {
+	return bpf.XDPPass
+}
+// … change what follows the UDP header …
+pkt.ReplyUDP(p, udp, v6)
+return bpf.XDPTx
+```
+
+It is a library like any other, see "Libraries" in section 6, and has nothing the compiler knows about:
+read it for how such things are written. `examples/xdpdns` is built on it.
+
 ### Loops over the packet
 
 The verifier must be able to bound every offset into the packet. Give loops over the packet a limit:
@@ -1016,6 +1042,10 @@ A plain `range pkt` is rejected by the verifier: the whole packet has no length 
 - A loop over the packet needs a bound the verifier can see: `range pkt[:64]`, not `range pkt`.
 - An index or offset into the packet that is only known at run time must have a bound too: derived from a
   byte or masked, for example.
+- The verifier follows a pointer into the packet for 64k, counting what it could have moved by, not what it
+  has. So a slice of the packet can start at a place only known at run time up to 16383, and be indexed with
+  a number only known at run time up to 32767. Beyond that is a panic. A slice that starts at a place known
+  when compiling, `ctx.Packet()[14:]`, can be indexed all the way.
 
 ### Slices of arrays
 
@@ -1510,6 +1540,32 @@ It is called like any other function. What can cross the call is limited to what
 Use it for the big, self-contained parts of a program that are called from several places. Small helpers are
 better left alone: the verifier learns more from an ordinary function. Needs Linux 5.12; a context
 parameter in tracepoint, `tp_btf`, `fentry`, `fexit` and `lsm` programs needs Linux 6.8.
+
+### Libraries
+
+Kernel code can be in more than one package. A program can call the functions of the packages it imports
+that are in its own module, and of the ones below `github.com/miekg/bpf/`, such as `pkt`: they are compiled
+into the program like its own functions, and only the ones that are called.
+
+```go
+package headers // in the module of the program
+
+func Port(p []byte, at int) uint16 { return binary.BigEndian.Uint16(p[at+2:]) }
+```
+
+```go
+import "example.org/snoop/headers"
+
+//bpf:xdp
+func count(ctx *bpf.XDP) uint32 {
+	if headers.Port(ctx.Packet(), 34) == 53 { … }
+```
+
+A library has functions, types and constants. What it cannot have is what belongs to a program: package-level
+variables, maps and channels, and `//bpf:` directives. Maps are named, not passed, so the code that uses a
+map stays in the program, and hands a library what it found there. Generic functions work, and so do
+methods. Packages from elsewhere, the standard library among them, are not compiled: of those only what
+"The standard library" lists exists.
 
 ### defer
 

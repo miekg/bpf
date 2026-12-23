@@ -730,8 +730,8 @@ func (g *fgen) fieldOffset(st *types.Struct, field int) int64 {
 // each against its array's bounds. It may clobber R4.
 //
 // A packet pointer is only followed by the verifier while it cannot have
-// moved more than 64k, which is as long as a packet gets. more is how far
-// beyond the index a packet access reaches.
+// moved too far, see pktReach. more is how far beyond the index a packet
+// access reaches.
 func (g *fgen) addIndexes(a addr, r asm.Register, more int64) {
 	for _, ix := range a.idx {
 		i := g.use(ix.v, asm.R4)
@@ -739,7 +739,7 @@ func (g *fgen) addIndexes(a addr, r asm.Register, more int64) {
 			// Go's bounds check; it also gives the verifier the range.
 			g.emit(asm.JGE.Imm(i, int32(ix.n), g.panicLabel()))
 		} else if a.kind == aPkt {
-			g.emit(asm.JGT.Imm(i, int32(0xffff-more), g.panicLabel()))
+			g.emit(asm.JGT.Imm(i, int32(g.pktReach(a.base)-a.off-more), g.panicLabel()))
 		}
 		if ix.scale != 1 {
 			if i != asm.R4 {

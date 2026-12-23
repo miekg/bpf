@@ -187,7 +187,7 @@ func afterFunc(g *fgen, v *ssa.Call, args []ssa.Value) {
 		return
 	}
 	fn, ok := args[1].(*ssa.Function)
-	if !ok || fn.Pkg != g.c.spkg || len(fn.Blocks) == 0 || len(fn.FreeVars) > 0 {
+	if !ok || !g.c.ours(fn) || len(fn.FreeVars) > 0 {
 		g.errorf("time.AfterFunc takes a function of this package, or a function literal that uses no variables of the function around it: it runs when that function is long gone")
 		return
 	}
