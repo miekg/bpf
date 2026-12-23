@@ -319,9 +319,10 @@
             <th scope="row">What it can express</th>
             <td>Whatever C the verifier accepts.</td>
             <td>
-              Less. No goroutines, no interfaces, no heap, strings that can be
-              compared but not built. Loops, structs, arrays, slices, maps,
-              channels, <code>defer</code> and function calls work.
+              Less. No goroutines, no heap, strings that can be compared but
+              not built. Loops, structs, arrays, slices, maps, channels,
+              interfaces over your own types, functions as arguments,
+              <code>defer</code> and function calls work.
             </td>
           </tr>
           <tr>
@@ -475,9 +476,10 @@
           <tr>
             <th scope="row"><code>errors</code>, <code>strconv</code></th>
             <td>
-              <code>errors.New</code>; <code>strconv.Atoi</code>,
-              <code>strconv.ParseInt</code>, <code>strconv.ParseUint</code>. An
-              <code>error</code> is nil or not
+              <code>errors.New</code>, <code>errors.Is</code>;
+              <code>strconv.Atoi</code>, <code>strconv.ParseInt</code>,
+              <code>strconv.ParseUint</code>. An <code>error</code> is nil or
+              one that can be compared with
             </td>
           </tr>
           <tr>

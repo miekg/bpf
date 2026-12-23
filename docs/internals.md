@@ -41,13 +41,15 @@ for each. There is little optimisations. Most of the code is about producing som
 | `compiler/strmore.go`  | The rest of them: the last place, counting, sets of characters.                                                                                                    |
 | `compiler/slicefuncs.go`| Package `slices`: searching, comparing, turning round, smallest and largest.                                                                                       |
 | `compiler/mutex.go`     | `sync.Mutex` in a map value: the kernel's spin lock, and what may happen under it.                                                                                 |
-| `compiler/strconv.go`   | Errors as a word that is nil or not, and package `strconv`.                                                                                                        |
+| `compiler/strconv.go`   | Package `strconv`, and `errors.New`.                                                                                                                               |
+| `compiler/ifaces.go`    | Interfaces as a tag and a value, method calls and type switches as comparisons of the tag; the numbers of errors.                                                  |
 | `compiler/recover.go`   | `recover`: the panic state of a function, and the way back from a panic.                                                                                           |
 | `compiler/timer.go`     | `time.AfterFunc`: the kernel's timers, in a map the compiler makes.                                                                                                |
 | `compiler/bits.go`     | `math/bits`: counting bits, rotating, adding with a carry.                                                                                                         |
 | `compiler/kernel.go`   | `go2bpf -kernel`: Go declarations of kernel structs, from the kernel's BTF.                                                                                        |
 | `compiler/storage.go`  | Maps keyed by a kernel object: the storage helpers, and BTF from `go/types`.                                                                                       |
 | `compiler/closures.go` | Function literals that use the variables around them.                                                                                                              |
+| `compiler/funcvals.go` | Functions passed to functions: one copy of the callee per function it is given.                                                                                    |
 | `compiler/global.go`   | `//bpf:global` functions, which the kernel verifies on their own.                                                                                                  |
 | `compiler/maptypes.go` | Queues and stacks, bloom filters, maps of maps, redirect maps.                                                                                                     |
 | `compiler/tailcall.go` | Arrays of programs and the tail calls into them.                                                                                                                   |
@@ -544,16 +546,81 @@ is a `MakeClosure` with the addresses as its `Bindings`. So:
 
 - a call of a `MakeClosure` passes the bindings after the arguments (`callArgs`), as does a `defer`;
 - the function takes its free variables after its parameters, one pointer each (`fgen.run`);
-- `MakeClosure` itself compiles to nothing, and is an error if anything but a call uses it.
+- `MakeClosure` itself compiles to nothing, and is an error if anything but a call uses it or is given it.
 
 The variables stay in the frame of the function they belong to. A literal in a literal passes on pointers it
 was given.
+
+## Functions as arguments
+
+There is no indirect call, so a function that is given a function is compiled once per function it is given
+(`funcvals.go`), by the mechanism that compiles one per kind of slice: the variant. Behind the letters for
+the slices, the name of a variant has an `F` and one number per *place that holds a function*, `apply$mF3`:
+the parameters that are functions, then, for a literal, the variables of the functions around it that are
+(`slots`). The numbers are entries of `c.fnTable`: a function, and for a literal the entries its own function
+variables stand for (`boundFn`). `n` is nil.
+
+- `fnValue` works out which entry a value is in a variant: a `*ssa.Function`, a `MakeClosure`, a
+  `ChangeType` of one, the nil constant, a parameter (`slot` reads it from the variant), or a load from a
+  variable that is stored to once (`setOnce`) or that is a place of the function.
+- `calleeOf` is `StaticCallee` with that added, and is what `call`, `defer`, the slice analysis and the
+  register allocator ask.
+- `callArgs` gives what a call passes: the arguments without the functions, then what the called literal
+  carries, then what the passed literals carry; and the `F` part for the callee's variant.
+
+What a literal *carries* are the pointers to its variables (`carried`), without the ones that hold a function
+and with what the functions in those carry. In the function in the middle they are extra parameters
+(`ownVars`, `hidden`), named by the literal's own `FreeVar` values, which are values that no instruction of
+that function has as an operand: so they have a slot in the frame for the whole function and never a
+register. A method value is a `MakeClosure` of a function go/ssa made, with the receiver as its one binding;
+`ours` knows these by the method they are for, and a receiver that is a struct is carried as structs are
+passed.
+
+A function with a call through a parameter is one that may panic (`mayPanic`), whatever it is given: that
+decides how results come back, and has to be the same for all its variants.
+
+Variables that hold functions compile to nothing: the `Alloc`, the `Store` and the load are skipped, and
+`funcVar` reports one that is not known. A store through a literal's free variable is not skipped, so a
+variable that a literal assigns to is an error there.
 
 A captured slice is a slice variable in the frame, which there was none of before: slices are SSA values.
 For `slices.go` such a variable is a cell with a kind of its own, the join of what is stored in it, and a
 load from it has that kind. A literal gets the kind of each cell it uses with the kinds of its slice
 parameters, in the same variant string, so it is compiled once per combination like any function. It may
 not store into the cell: the kind would then depend on the callee as well.
+
+## Interfaces and errors
+
+An interface value is two words, the tag of the type in it and the value (`ifaces.go`), and to the rest of
+the compiler a small struct: `kindOf` says `kAgg`, so it lives in the frame, is copied, passed and returned
+as structs are, and is kept out of maps and package-level variables by `plain`. The value is one word, a
+pointer or an integer; `MakeInterface` of anything else is an error.
+
+The tags are handed out over the types that any `MakeInterface` in the package's own functions puts into an
+interface (`boxed`, sorted by name so that the numbers are the same every time). 0 is nil and 1 is what
+`recover` gives. From that:
+
+- `TypeAssert` to a type is a comparison with its tag; to an interface, with the tags of the types that have
+  its methods (`implementers`). With the second result it fills a tuple, without it a mismatch is a panic.
+- A call of a method through an interface (`invoke`) keeps tag and value in two temporaries, and for every
+  implementer compares the tag and calls that type's method with `callFn`, which is the second half of
+  `call` and takes the receiver from a slot instead of from the arguments. `go/ssa` gives the method
+  (`LookupMethod`), a wrapper where the type in the interface is a pointer and the method is on the value.
+  The result is always in memory (`inMem` in the register allocator), because one implementer may give it
+  back in R0 and another through the result pointer.
+- `==` compares both words; with `nil`, the tag.
+
+The verifier follows this well, because the tag is a constant on every path that made the value. It does not
+let a function store a pointer to the stack through its result pointer, which is what returning an interface
+with the address of a caller's variable would be: that is a limit of the kernel, and is in the manual.
+
+An `error` is not such a value but one word, as before: `kindOf` says `kScalar` for exactly the type `error`.
+The word is 0 or the number of the error. `errors.New` gives the number of the call instruction (`errID`); a
+read of a package-level variable of type `error` is the number of the `errors.New` that the package's `init`
+stores in it, if that is the only store anywhere (`sentinel`), so such a variable takes no room in the data
+map. For a package that is not compiled here there is no `init` to look at, and its error variables are
+numbered by their name, negative. The parsers of `strconv` give the numbers of `strconv.ErrSyntax` and
+`strconv.ErrRange`.
 
 ## defer
 

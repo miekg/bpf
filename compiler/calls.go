@@ -538,6 +538,20 @@ func byteSwap(size int64) intrinsic {
 }
 
 func funcName(f *ssa.Function) string {
+	if f.Synthetic != "" && f.Signature.Recv() == nil {
+		// What stands in for a method that is used as a value.
+		if m, ok := f.Object().(*types.Func); ok {
+			if recv := m.Signature().Recv(); recv != nil {
+				t := recv.Type()
+				if p, ok := t.(*types.Pointer); ok {
+					t = p.Elem()
+				}
+				if n, ok := t.(*types.Named); ok {
+					return n.Obj().Name() + "." + f.Name()
+				}
+			}
+		}
+	}
 	if recv := f.Signature.Recv(); recv != nil {
 		t := recv.Type()
 		if p, ok := t.(*types.Pointer); ok {
@@ -553,7 +567,7 @@ func funcName(f *ssa.Function) string {
 func (g *fgen) call(v *ssa.Call) {
 	com := v.Common()
 	if com.IsInvoke() {
-		g.errorf("interface method calls are not supported in BPF")
+		g.invoke(v)
 		return
 	}
 	if b, ok := com.Value.(*ssa.Builtin); ok {
@@ -628,7 +642,7 @@ func (g *fgen) call(v *ssa.Call) {
 		}
 		return
 	}
-	callee := com.StaticCallee()
+	callee, known := g.c.calleeOf(g.f, g.pk, com)
 	if t := g.tails[v]; t != nil {
 		// Nothing of this function is left to do once the other program
 		// runs, so what it holds is given up first.
@@ -637,8 +651,15 @@ func (g *fgen) call(v *ssa.Call) {
 		g.emit(asm.Ja.Label(g.panicLabel())) // an empty slot: calling nil
 		return
 	}
+	if !known {
+		g.errorf("a function that is called must be known when compiling in BPF: a function, a function literal, or a parameter that was given one where this function is called")
+		return
+	}
 	if callee == nil {
-		g.errorf("calls through function values are not supported in BPF")
+		// Calling nil. What follows is never reached, but the verifier
+		// wants to see a way to it.
+		g.emit(asm.Mov.Imm(asm.R0, 0))
+		g.emit(asm.JEq.Imm(asm.R0, 0, g.panicLabel()))
 		return
 	}
 	origin := callee
@@ -654,10 +675,18 @@ func (g *fgen) call(v *ssa.Call) {
 		g.kfuncCall(v, name, com.Args)
 		return
 	}
-	if origin.Pkg != g.c.spkg || len(callee.Blocks) == 0 {
+	if !g.c.ours(callee) {
 		g.errorf("%s is not available in BPF", key)
 		return
 	}
+	g.callFn(v, callee, nil)
+}
+
+// callFn compiles the call v as a call of callee, a function of the package.
+// recv is where the receiver is, for a method that is called through an
+// interface: it is not among the arguments of the call then.
+func (g *fgen) callFn(v *ssa.Call, callee *ssa.Function, recv *loc) {
+	com := v.Common()
 
 	// A call to another function of the package becomes a BPF-to-BPF call:
 	// arguments in R1-R5, result in R0. The callee has its own R6-R9.
@@ -672,7 +701,14 @@ func (g *fgen) call(v *ssa.Call) {
 			g.emit(asm.Add.Imm(r, int32(dst.off)))
 		})
 	}
-	for _, a := range callArgs(com) {
+	if recv != nil {
+		words = append(words, func(r asm.Register) { g.emit(asm.LoadMem(r, asm.R10, recv.off, asm.DWord)) })
+	}
+	passed, ok := g.callArgs(com)
+	if !ok {
+		return
+	}
+	for _, a := range passed {
 		switch g.kindOf(a.Type()) {
 		case kScalar:
 			if local(a) && isAddr(a) {
@@ -753,7 +789,7 @@ func (g *fgen) call(v *ssa.Call) {
 	for i, w := range words {
 		w(asm.R1 + asm.Register(i))
 	}
-	pk := g.calleeVariant(callArgs(com))
+	pk := g.calleeVariant(com)
 	g.emit(asm.Call.Label(variantName(callee, pk)))
 	if g.c.mayPanic(callee) {
 		// The callee panicked: so does this function.

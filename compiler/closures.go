@@ -1,10 +1,6 @@
 package compiler
 
-import (
-	"slices"
-
-	"golang.org/x/tools/go/ssa"
-)
+import "golang.org/x/tools/go/ssa"
 
 // A function literal that uses variables of the function around it is a
 // closure in Go: a function together with the variables it captured, which
@@ -23,32 +19,38 @@ import (
 // call of a closure passes the bindings after the arguments (callArgs), and
 // the function takes its free variables after its parameters (fgen.run).
 //
+// A literal that is passed to another function takes its variables along
+// the same way: see funcvals.go.
+//
 // A literal inside a literal works the same way: the inner one's bindings
 // are free variables of the outer one, pointers it was given itself.
 
-// callArgs returns what a call passes: its arguments, and for a call of a
-// function literal the addresses of the variables the literal uses.
-func callArgs(com *ssa.CallCommon) []ssa.Value {
-	mc, ok := com.Value.(*ssa.MakeClosure)
-	if !ok {
-		return com.Args
+// closure compiles the function literal itself, which is nothing: it only
+// checks that all that is done with it is calling it, or passing it to a
+// function that does (funcvals.go).
+func (g *fgen) closure(v *ssa.MakeClosure) {
+	if !callsOnly(v) {
+		g.errorf("a function literal that uses variables of the function around it can only be called, deferred or passed to a function in BPF: it cannot be stored or returned")
 	}
-	return append(slices.Clip(com.Args), mc.Bindings...)
 }
 
-// closure compiles the function literal itself, which is nothing: it only
-// checks that all that is done with it is calling it.
-func (g *fgen) closure(v *ssa.MakeClosure) {
+// callsOnly reports whether the function value v is only called and passed
+// on.
+func callsOnly(v ssa.Value) bool {
 	for _, ref := range *v.Referrers() {
-		if call, ok := ref.(ssa.CallInstruction); ok && call.Common().Value == ssa.Value(v) {
-			if _, isGo := ref.(*ssa.Go); !isGo {
-				continue
+		switch ref := ref.(type) {
+		case *ssa.DebugRef:
+		case *ssa.Go:
+			return false
+		case ssa.CallInstruction:
+		case *ssa.ChangeType:
+			if !callsOnly(ref) {
+				return false
 			}
+		case *ssa.BinOp: // compared with nil
+		default:
+			return false
 		}
-		if _, ok := ref.(*ssa.DebugRef); ok {
-			continue
-		}
-		g.errorf("a function literal that uses variables of the function around it can only be called or deferred there in BPF: it cannot be stored, passed on or returned")
-		return
 	}
+	return true
 }

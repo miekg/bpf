@@ -9,13 +9,15 @@ import (
 
 // Errors, and package strconv.
 //
-// An error is a word that is nil or not: it can be compared with nil,
-// returned and passed on. What makes one is errors.New and the functions
-// here. There is no text in it, and no way to tell two errors apart.
+// An error is a word: nil, or a number. It can be compared, returned and
+// passed on. What makes one is errors.New, which gives every place it is
+// called a number of its own (ifaces.go), and the functions here, which
+// give 1. There is no text in it.
 
-// errorsNew compiles errors.New(text): an error that is not nil.
+// errorsNew compiles errors.New(text): an error that is not nil, and not any
+// other errors.New. See ifaces.go.
 func errorsNew(g *fgen, v *ssa.Call, args []ssa.Value) {
-	g.emit(asm.Mov.Imm(asm.R0, 1))
+	g.emit(asm.Mov.Imm(asm.R0, int32(g.c.errID(v))))
 	g.set(v, asm.R0)
 }
 
@@ -192,7 +194,8 @@ func parseNumber(fn string, signed bool) intrinsic {
 		}
 		g.e.label(done)
 
-		// The number in R1 and whether there is an error in R0.
+		// The number in R1, and in R0 what is wrong with it: nothing, 1 for
+		// what is not a number, 2 for one that does not fit.
 		isBad, end := g.e.newLabel(g.name), g.e.newLabel(g.name)
 		g.emit(asm.Mov.Imm(asm.R0, 1))
 		g.ld(asm.R2, bad)
@@ -202,7 +205,7 @@ func parseNumber(fn string, signed bool) intrinsic {
 		if !signed {
 			g.emit(asm.Mov.Imm(asm.R0, 0))
 			g.emit(asm.JEq.Imm(asm.R2, 0, end))
-			g.emit(asm.Mov.Imm(asm.R0, 1))
+			g.emit(asm.Mov.Imm(asm.R0, 2))
 			g.movImm(asm.R1, int64(maxVal))
 			g.emit(asm.Ja.Label(end))
 		} else {
@@ -216,7 +219,7 @@ func parseNumber(fn string, signed bool) intrinsic {
 			g.emit(asm.JNE.Imm(asm.R2, 0, minus))
 			g.emit(asm.Mov.Imm(asm.R0, 0))
 			g.emit(asm.JLT.Reg(asm.R1, asm.R3, end))
-			g.emit(asm.Mov.Imm(asm.R0, 1))
+			g.emit(asm.Mov.Imm(asm.R0, 2))
 			g.emit(asm.Mov.Reg(asm.R1, asm.R3))
 			g.emit(asm.Sub.Imm(asm.R1, 1))
 			g.emit(asm.Ja.Label(end))
@@ -226,7 +229,7 @@ func parseNumber(fn string, signed bool) intrinsic {
 			g.emit(asm.Neg.Imm(asm.R1, 0))
 			g.emit(asm.Ja.Label(end))
 			g.e.label(tooLow)
-			g.emit(asm.Mov.Imm(asm.R0, 1))
+			g.emit(asm.Mov.Imm(asm.R0, 2))
 			g.emit(asm.Mov.Reg(asm.R1, asm.R3))
 			g.emit(asm.Neg.Imm(asm.R1, 0))
 			g.emit(asm.Ja.Label(end))
@@ -235,9 +238,32 @@ func parseNumber(fn string, signed bool) intrinsic {
 		g.emit(asm.Mov.Imm(asm.R1, 0))
 		g.e.label(end)
 		g.emit(asm.StoreMem(asm.R10, dst.off, asm.R1, asm.DWord))
-		g.forgetBool()
+		// The error is strconv.ErrSyntax or strconv.ErrRange: in Go one
+		// of them wrapped, which is the same to errors.Is.
+		t := g.temp(8)
+		g.emit(asm.StoreMem(asm.R10, t.off+4, asm.R0, asm.Word))
+		g.emit(asm.LoadMem(asm.R0, asm.R10, t.off+4, asm.Word))
+		g.emit(asm.And.Imm(asm.R0, 3))
+		set, none := g.e.newLabel(g.name), g.e.newLabel(g.name)
+		g.emit(asm.JEq.Imm(asm.R0, 0, none))
+		g.movImm(asm.R2, g.c.strconvErr("ErrSyntax"))
+		g.emit(asm.JEq.Imm(asm.R0, 1, set))
+		g.movImm(asm.R2, g.c.strconvErr("ErrRange"))
+		g.e.label(set)
+		g.emit(asm.Mov.Reg(asm.R0, asm.R2))
+		g.e.label(none)
 		g.emit(asm.StoreMem(asm.R10, dst.off+8, asm.R0, asm.DWord))
 	}
+}
+
+// strconvErr gives the number of the error strconv.ErrSyntax or ErrRange.
+func (c *compiler) strconvErr(name string) int64 {
+	if pkg := c.spkg.Prog.ImportedPackage("strconv"); pkg != nil {
+		if id, ok := c.sentinel(pkg.Var(name)); ok {
+			return id
+		}
+	}
+	return 1
 }
 
 func init() {

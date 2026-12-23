@@ -13,7 +13,6 @@ userland side (package `rt`). This loads the bpf program and communicates with t
 In kernel lands you are restricted in what Go code you can use, basically:
 
 - Anything the returns a new strings or slice.
-- Interfaces.
 - Floating point.
 - Anything waiting or spawning goroutines.
 - Recursive code.
