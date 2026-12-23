@@ -41,6 +41,7 @@ import (
 	"github.com/miekg/bpf/internal/tests/conv"
 	"github.com/miekg/bpf/internal/tests/deferred"
 	"github.com/miekg/bpf/internal/tests/each"
+	"github.com/miekg/bpf/internal/tests/funcs"
 	"github.com/miekg/bpf/internal/tests/global"
 	"github.com/miekg/bpf/internal/tests/lang"
 	"github.com/miekg/bpf/internal/tests/loops"
@@ -546,6 +547,43 @@ func TestTimers(t *testing.T) {
 	}
 }
 
+// TestFuncs runs a program that passes functions to functions, in the
+// kernel and as plain Go on random packets. Where Go panics the kernel must
+// have returned 0.
+func TestFuncs(t *testing.T) {
+	_, coll := load(t, "../internal/tests/funcs")
+	native := func(pkt []byte) (res uint32) {
+		defer func() {
+			if recover() != nil {
+				res = 0
+			}
+		}()
+		return funcs.Run(bpf.NewXDP(pkt))
+	}
+	rng := rand.New(rand.NewSource(31))
+	panicked := 0
+	seen := map[byte]int{}
+	for range 4000 {
+		p := make([]byte, 24+rng.Intn(40))
+		rng.Read(p)
+		got, _, err := coll.Programs["Run"].Test(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := native(bytes.Clone(p))
+		if got != want {
+			t.Fatalf("packet %x (case %d): kernel returned %#x, Go %#x", p, p[0]%20, got, want)
+		}
+		if want == 0 {
+			panicked++
+		}
+		seen[p[0]%20]++
+	}
+	if len(seen) != 20 || panicked < 50 || panicked > 1000 {
+		t.Errorf("%d cases seen, %d runs panicked", len(seen), panicked)
+	}
+}
+
 func TestResize(t *testing.T) {
 	_, coll := load(t, "../internal/tests/resize")
 	prog := coll.Programs["Run"]
@@ -932,7 +970,14 @@ func TestUnsupported(t *testing.T) {
 		"map perMM: the kernel cannot keep data with a mm_struct",
 		"map perEvent: a pointer as key must point to a //bpf:kernel struct",
 		"a range loop can make at most 8388608 rounds",
-		"a function literal that uses variables of the function around it can only be called or deferred there",
+		"a function literal that uses variables of the function around it can only be called, deferred or passed to a function",
+		"funcs.go:18:23: a function can only be called or passed to a function in BPF: it cannot be stored, returned or chosen at run time",
+		"funcs.go:26:16: a function can only be called or passed to a function",
+		"funcs.go:21:16: a function that is passed to another must be known where it is passed",
+		"funcs.go:22:16: a function that is passed to another must be known where it is passed",
+		"funcs.go:24:11: a function can only be called or passed to a function",
+		"funcs.go:24:12: a function that is called must be known when compiling",
+		"funcs.go:9:56: a function can only be called or passed to a function",
 		"a function literal can use a slice or string variable of the function around it, but not assign to it",
 		"map routes: the kernel cannot go through the entries of this kind of map",
 		"a range over a map inside a range over a map is not supported",

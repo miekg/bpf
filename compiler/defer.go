@@ -81,7 +81,7 @@ func (g *fgen) findDefers() {
 			}
 			g.pos = d.Pos()
 			com := d.Common()
-			callee := com.StaticCallee()
+			callee, _ := g.c.calleeOf(g.f, g.pk, com)
 			switch {
 			case inLoop(b):
 				g.errorf("defer in a loop is not supported in BPF")
@@ -95,12 +95,16 @@ func (g *fgen) findDefers() {
 				origin = o
 			}
 			s := &deferSite{ins: d, callee: callee, kfunc: g.c.kfuncs[origin], unlock: origin.RelString(nil) == mutexUnlock}
-			if s.kfunc == "" && !s.unlock && (origin.Pkg != g.c.spkg || len(callee.Blocks) == 0) {
+			if s.kfunc == "" && !s.unlock && !g.c.ours(callee) {
 				g.errorf("defer is supported for calls of functions of this package in BPF; wrap %s in one", origin.RelString(nil))
 				continue
 			}
 			size := 0
-			for _, a := range callArgs(com) {
+			passed, ok := g.callArgs(com)
+			if !ok {
+				continue
+			}
+			for _, a := range passed {
 				switch g.kindOf(a.Type()) {
 				case kScalar, kSlice, kAgg:
 					size += g.slotSize(a.Type())
@@ -117,7 +121,7 @@ func (g *fgen) findDefers() {
 				s.args = g.alloc(size)
 			}
 			if s.kfunc == "" && !s.unlock {
-				s.pk = g.calleeVariant(callArgs(com))
+				s.pk = g.calleeVariant(com)
 				if g.c.resultPtr(g, callee) {
 					s.res = g.alloc(g.slotSize(callee.Signature.Results()))
 				}
@@ -143,7 +147,8 @@ func (g *fgen) deferCall(d *ssa.Defer) {
 			continue
 		}
 		off := s.args.off
-		for _, a := range callArgs(d.Common()) {
+		passed, _, _ := g.c.callArgs(g.f, g.pk, d.Common())
+		for _, a := range passed {
 			size := g.slotSize(a.Type())
 			g.copyTo(loc{off: off, size: size}, a)
 			off += int16(size)
@@ -182,7 +187,8 @@ func (g *fgen) runDefers() {
 			words = append(words, ptr(s.res.off))
 		}
 		off := s.args.off
-		for _, a := range callArgs(s.ins.Common()) {
+		passed, _, _ := g.c.callArgs(g.f, g.pk, s.ins.Common())
+		for _, a := range passed {
 			switch g.kindOf(a.Type()) {
 			case kScalar:
 				words = append(words, load(off))

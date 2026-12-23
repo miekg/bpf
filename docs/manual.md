@@ -1328,8 +1328,9 @@ nothing in the loop that can panic.
 - Functions and methods (pointer and value receivers), generics, any number of arguments and results, structs
   and arrays passed and returned by value. `//bpf:global` has the kernel verify a function on its own; see
   "Global functions" below.
-- Function literals, also ones that use the variables around them, as long as they are called or deferred in
-  the function that makes them; see "Function literals" below.
+- Function literals, also ones that use the variables around them; see "Function literals" below.
+- Functions as arguments: a function, a method or a literal that is passed to another function; see
+  "Functions as arguments" below.
 - `==` and `!=` on structs and arrays.
 - `min`, `max`, `len` of arrays, constants and `iota`.
 - `println` and `bpf.Printf` for debugging.
@@ -1343,7 +1344,7 @@ nothing in the loop that can panic.
 | `append`, `make([]T, n)` with a variable `n`, slices stored in structs or maps | a fixed-size array, and slices of it                                                                            |
 | local maps and channels                                                        | package-level ones                                                                                              |
 | `len(m)`                                                                       | count in a `range` over the map, or in userland                                                                 |
-| function values: a function or literal that is stored, passed on or returned   | call it where it is; see "Function literals". An array of programs is the exception: section 3                  |
+| a function that is stored in a struct or a map, returned, or chosen at run time | pass it as an argument; see "Functions as arguments". An array of programs is the exception: section 3          |
 | `defer` in a loop                                                              | see "defer" below                                                                                               |
 | goroutines, a receive that waits, `select` with more than one case             | none: a program runs to completion. A `//bpf:queue` channel can be received from in a `select` with a `default` |
 | interfaces, type switches, errors that are more than nil or not                | concrete types, generics; see "Errors" below                                                                    |
@@ -1410,14 +1411,59 @@ defer func() {
 }()
 ```
 
-- The literal has to be **called or deferred in the function that makes it**. It cannot be stored in a
-  struct or a map, passed to another function, or returned: BPF cannot call a function it only learns of at
-  run time, and has no heap for the variables to live on once their function has returned. `add := func…`
-  followed by `add(…)` is fine; `f := add` is not.
+- The literal has to be **called or deferred in the function that makes it, or passed to a function** from
+  there (see below). It cannot be stored in a struct or a map, or returned: BPF cannot call a function it
+  only learns of at run time, and has no heap for the variables to live on once their function has returned.
 - The variables are shared, as in Go: the literal sees later changes, and the function sees the literal's.
 - A literal in a literal works, and can use variables of both functions around it.
 - Slices and strings, the packet among them, can be used in a literal but not assigned to there:
   `pkt[i]` yes, `pkt = pkt[1:]` no.
+
+### Functions as arguments
+
+A function can be passed to another function, which calls it or passes it on:
+
+```go
+func each(p []byte, f func(i int, b byte)) {
+	for i, b := range p {
+		f(i, b)
+	}
+}
+
+func find(p []byte, ok func(byte) bool) int { … }
+
+odd := 0
+each(pkt[:20], func(i int, b byte) {       // a literal, with a variable of this function
+	if b&1 != 0 {
+		odd++
+	}
+})
+at := find(pkt, isSpace)                    // a function by its name
+n := count(words[:], bits.OnesCount32)      // one of the standard library that works
+sum := apply(nums[:], total.add)            // a method of a value
+```
+
+BPF has no call of a function that is only known when the program runs, so this works where the compiler can
+tell which function it is: `each` is compiled once for every function it is given, and in each of those the
+call of `f` is an ordinary call. That decides what can be passed:
+
+- a function or method by its name, a method of a value (`total.add`) or of a type (`(*acc).add`), a function
+  literal, or `nil`;
+- a parameter that is a function, passed on to the next function, also from inside a literal;
+- a variable that is set once: `f := double`.
+
+What cannot: a function out of a struct, an array or a map, the result of a call, or a variable that is one
+function in one place and another elsewhere. Functions cannot be returned.
+
+- `f == nil` and `f != nil` work, and are decided when compiling. Calling `nil` is a panic.
+- Named function types (`type visitor func(byte) bool`) and generic functions (`func reduce[T any](xs []T,
+  acc T, f func(T, T) T) T`) work.
+- `defer f()` works on a parameter.
+- A function that is given functions is treated as one that may panic, since what it is given may.
+- Every function a function is given is another copy of it in the program. A helper that many callers give
+  a literal to grows the program by its size each time.
+- Of the standard library only what "The standard library" lists exists; the functions there that take a
+  function themselves, `slices.IndexFunc` and the like, are not among them yet.
 
 ### Global functions
 

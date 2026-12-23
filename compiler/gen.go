@@ -132,6 +132,7 @@ const (
 )
 
 type fgen struct {
+	pk      string // the variant of the function that is compiled: see slices.go, funcvals.go
 	c       *compiler
 	e       *emitter
 	f       *ssa.Function
@@ -214,7 +215,7 @@ type target struct {
 
 func newFgen(c *compiler, e *emitter, f *ssa.Function, pk string, entry bool) *fgen {
 	return &fgen{
-		c: c, e: e, f: f, name: variantName(f, pk), entry: entry,
+		c: c, e: e, f: f, pk: pk, name: variantName(f, pk), entry: entry,
 		si:      c.slices(f, pk),
 		locs:    map[ssa.Value]loc{},
 		regions: map[*ssa.Alloc]loc{},
@@ -340,7 +341,7 @@ func why(t types.Type) string {
 	case *types.Slice:
 		return "a slice must be of integers, or arrays or structs of them, and cut from the packet or an array in BPF"
 	case *types.Signature:
-		return "function values are not supported in BPF"
+		return "a function can only be called or passed to a function in BPF: it cannot be stored, returned or chosen at run time"
 	case *types.Map, *types.Chan:
 		return "maps and channels must be package-level variables in BPF"
 	}
@@ -1008,7 +1009,7 @@ func (g *fgen) use(v ssa.Value, scratch asm.Register) asm.Register {
 		g.movImm(scratch, g.constVal(v))
 		return scratch
 	case *ssa.Function, *ssa.Builtin:
-		g.errorf("function values are not supported in BPF")
+		g.errorf("a function can only be called or passed to a function in BPF: it cannot be stored, returned or chosen at run time")
 		return scratch
 	}
 	if h, ok := g.homes[v]; ok {
@@ -1345,6 +1346,10 @@ func (g *fgen) run() {
 		words = append(words, word{})
 	}
 	for _, p := range f.Params {
+		if _, ok := g.c.slot(f, g.pk, p); ok {
+			// A function: this variant is for one, and nothing is passed.
+			continue
+		}
 		switch k := g.kindOf(p.Type()); k {
 		case kScalar, kAgg:
 			words = append(words, word{p: p, k: k})
@@ -1358,8 +1363,16 @@ func (g *fgen) run() {
 	}
 	// A function literal gets the variables it uses of the functions
 	// around it as further parameters: a pointer to each. See closures.go.
-	for _, v := range f.FreeVars {
-		words = append(words, word{p: v, k: kScalar})
+	// And the variables of the literals it was given: see funcvals.go.
+	// What a method value brings is the value it is a method of, which
+	// can be a struct.
+	for _, v := range append(g.c.ownVars(f, g.pk), g.c.hidden(f, g.pk)...) {
+		switch k := g.kindOf(v.Type()); k {
+		case kScalar, kAgg:
+			words = append(words, word{p: v, k: k})
+		default:
+			g.c.errorf(f.Pos(), "%s: %s", v.Name(), why(v.Type()))
+		}
 	}
 	if g.c.recovers(f) && !g.entry {
 		words = append(words, word{rec: true})
@@ -1588,8 +1601,10 @@ func (c *compiler) mayPanic(fn *ssa.Function) bool {
 				p = p || (ins.Op == token.QUO || ins.Op == token.REM) && !isConst
 			case *ssa.Defer:
 				// A deferred call that panics makes this function panic.
-				if callee := ins.Common().StaticCallee(); callee != nil && callee.Pkg == c.spkg && len(callee.Blocks) > 0 {
+				if callee := ins.Common().StaticCallee(); c.ours(callee) {
 					p = p || c.mayPanic(callee)
+				} else if callee == nil {
+					p = true // a function that was passed in: who knows
 				}
 			case *ssa.Call:
 				if b, ok := ins.Common().Value.(*ssa.Builtin); ok && b.Name() == "copy" {
@@ -1597,6 +1612,9 @@ func (c *compiler) mayPanic(fn *ssa.Function) bool {
 				}
 				callee := ins.Common().StaticCallee()
 				if callee == nil {
+					if _, ok := ins.Common().Value.(*ssa.Builtin); !ok {
+						p = true // a function that was passed in: who knows
+					}
 					continue
 				}
 				origin := callee
@@ -1611,7 +1629,7 @@ func (c *compiler) mayPanic(fn *ssa.Function) bool {
 					p = p || origin.RelString(nil) == "slices.Min" || origin.RelString(nil) == "slices.Max"
 					// A timer that is nil.
 					p = p || origin.Pkg != nil && origin.Pkg.Pkg.Path() == "time" && origin.Name() != "Nanoseconds" && origin.Name() != "Microseconds" && origin.Name() != "Milliseconds"
-				} else if origin.Pkg == c.spkg && len(callee.Blocks) > 0 {
+				} else if c.ours(callee) {
 					p = p || c.mayPanic(callee)
 				}
 			}
@@ -1728,7 +1746,7 @@ func (g *fgen) funcInfo() rt.Func {
 			}
 		}
 	}
-	for _, v := range g.f.FreeVars {
+	for _, v := range append(g.c.ownVars(g.f, g.pk), g.c.hidden(g.f, g.pk)...) {
 		fn.Params = append(fn.Params, rt.Param{Name: v.Name(), Pointer: true})
 	}
 	if len(fn.Params) > 5 {
@@ -1818,7 +1836,7 @@ func (g *fgen) prepare() {
 				if refs == nil || len(*refs) != 1 {
 					continue
 				}
-				if br, ok := (*refs)[0].(*ssa.If); ok && br.Block() == b {
+				if br, ok := (*refs)[0].(*ssa.If); ok && br.Block() == b && !isFunc(v.X.Type()) {
 					g.fused[v] = true
 				}
 			}
@@ -2080,6 +2098,10 @@ func (g *fgen) instr(ins ssa.Instruction) {
 	switch v := ins.(type) {
 	case *ssa.DebugRef:
 	case *ssa.Alloc:
+		if funcCell(v) {
+			g.funcVar(v)
+			return
+		}
 		if hasArray(v.Type().Underlying().(*types.Pointer).Elem()) {
 			g.zeroArray(g.region(v))
 		} else {
@@ -2088,8 +2110,15 @@ func (g *fgen) instr(ins ssa.Instruction) {
 	case *ssa.FieldAddr, *ssa.IndexAddr:
 		// computed where used
 	case *ssa.UnOp:
+		if v.Op == token.MUL && funcCell(v.X) {
+			return // the function in a variable: known where it is used
+		}
 		g.unop(v)
 	case *ssa.BinOp:
+		if isFunc(v.X.Type()) {
+			g.funcCompare(v)
+			return
+		}
 		g.binop(v)
 	case *ssa.Store:
 		g.store(v)
@@ -2124,6 +2153,13 @@ func (g *fgen) instr(ins ssa.Instruction) {
 		g.norm(d, v.Type())
 		g.set(v, d)
 	case *ssa.ChangeType:
+		if isFunc(v.Type()) {
+			// A function under another name: known where it is used.
+			if !callsOnly(v) {
+				g.errorf("%s", notKnown)
+			}
+			return
+		}
 		g.assign(v, v.X)
 	case *ssa.Field:
 		st := v.X.Type().Underlying().(*types.Struct)
@@ -2339,6 +2375,9 @@ func (g *fgen) unop(v *ssa.UnOp) {
 
 func (g *fgen) store(s *ssa.Store) {
 	t := s.Val.Type()
+	if a, ok := s.Addr.(*ssa.Alloc); ok && funcCell(a) {
+		return // a function in a variable: see funcVar
+	}
 	if gl, ok := s.Addr.(*ssa.Global); ok && g.kindOf(t) == kHandle {
 		g.errorf("%s: a map or channel variable cannot be reassigned in BPF", gl.Name())
 		return

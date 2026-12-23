@@ -273,10 +273,12 @@ type compiler struct {
 	progName    string                         // and its name
 	anyTimers   *bool                          // see usesTimers
 	sliceMemo   map[sliceKey]*sliceInfo        // see slices
-	strings     map[string]int64               // format strings placed in the data map
-	sources     map[string][]string            // source files, by line
-	kernel      map[*types.TypeName]string     // //bpf:kernel structs
-	inits       map[*types.Var]ast.Expr        // initialisers of package-level variables
+	fnIDs       map[string][]int               // functions that are passed to functions: see funcvals.go
+	fnTable     []boundFn
+	strings     map[string]int64           // format strings placed in the data map
+	sources     map[string][]string        // source files, by line
+	kernel      map[*types.TypeName]string // //bpf:kernel structs
+	inits       map[*types.Var]ast.Expr    // initialisers of package-level variables
 	globals     map[*types.Var]*Global
 	globalsL    []*Global
 	data        []byte
@@ -299,6 +301,26 @@ func (c *compiler) errorf(pos token.Pos, format string, args ...any) {
 	}
 	c.seen[key] = true
 	c.errs = append(c.errs, errors.New(msg))
+}
+
+// ours reports whether fn is a function the compiler compiles: one of the
+// package, with a body.
+func (c *compiler) ours(fn *ssa.Function) bool {
+	if fn == nil || len(fn.Blocks) == 0 {
+		return false
+	}
+	if o := fn.Origin(); o != nil {
+		fn = o // an instance of a generic function
+	}
+	pkg := fn.Pkg
+	if pkg == nil && fn.Synthetic != "" {
+		// What go/ssa makes for x.Method and T.Method as values: a
+		// function that calls the method.
+		if m, ok := fn.Object().(*types.Func); ok && m.Pkg() != nil {
+			pkg = fn.Prog.Package(m.Pkg())
+		}
+	}
+	return pkg != nil && pkg == c.spkg
 }
 
 // Compile loads the package in dir with the bpf build tag and compiles every

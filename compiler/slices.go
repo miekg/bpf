@@ -172,8 +172,12 @@ func variant(kinds []skind) string {
 // variantName is the label of fn compiled for the parameter kinds pk. The
 // all-packet variant keeps the plain name.
 func variantName(fn *ssa.Function, pk string) string {
-	for i := range pk {
-		if pk[i] != 'p' {
+	letters, fns := splitPK(pk)
+	if fns != "" {
+		return funcName(fn) + "$" + pk
+	}
+	for i := range letters {
+		if letters[i] != 'p' {
 			return funcName(fn) + "$" + pk
 		}
 	}
@@ -207,6 +211,8 @@ func (c *compiler) slices(fn *ssa.Function, pk string) *sliceInfo {
 		si.alias[i] = rootUnknown
 	}
 	c.sliceMemo[key] = si // a recursive call sees what is known so far
+	whole := pk
+	pk, _ = splitPK(pk) // the letters
 
 	var vals []ssa.Value
 	n := 0
@@ -226,7 +232,7 @@ func (c *compiler) slices(fn *ssa.Function, pk string) *sliceInfo {
 	// and the kind of what is in it comes with the kinds of the
 	// parameters. What it is a slice of is not known here, and may be an
 	// array on the stack of the function the variable belongs to.
-	for _, fv := range fn.FreeVars {
+	for _, fv := range append(c.ownVars(fn, whole), c.hidden(fn, whole)...) {
 		if sliceCell(fv) {
 			k := sMem
 			if n < len(pk) {
@@ -267,7 +273,7 @@ func (c *compiler) slices(fn *ssa.Function, pk string) *sliceInfo {
 		if !ok {
 			return sNil, rootUnknown
 		}
-		callee := cv.Common().StaticCallee()
+		callee, _ := c.calleeOf(fn, whole, cv.Common())
 		if callee == nil {
 			return sNil, rootUnknown
 		}
@@ -283,16 +289,17 @@ func (c *compiler) slices(fn *ssa.Function, pk string) *sliceInfo {
 				return k, rootOf(a)
 			}
 		}
-		if callee.Pkg != c.spkg || len(callee.Blocks) == 0 {
+		if !c.ours(callee) {
 			return sNil, rootUnknown
 		}
 		var args []skind
-		for _, a := range callArgs(cv.Common()) {
+		all, fns, _ := c.callArgs(fn, whole, cv.Common())
+		for _, a := range all {
 			if isSlice(a.Type()) || sliceCell(a) {
 				args = append(args, kindOf(a))
 			}
 		}
-		res := c.slices(callee, variant(args))
+		res := c.slices(callee, variant(args)+fns)
 		if i >= len(res.results) {
 			return sNil, rootUnknown
 		}
@@ -443,14 +450,15 @@ func (g *fgen) sk(v ssa.Value) skind {
 
 // calleeVariant returns the variant of a callee that a call with these
 // arguments needs.
-func (g *fgen) calleeVariant(args []ssa.Value) string {
+func (g *fgen) calleeVariant(com *ssa.CallCommon) string {
 	var kinds []skind
+	args, fns, _ := g.c.callArgs(g.f, g.pk, com)
 	for _, a := range args {
 		if isSlice(a.Type()) || sliceCell(a) {
 			kinds = append(kinds, g.sk(a))
 		}
 	}
-	return variant(kinds)
+	return variant(kinds) + fns
 }
 
 // zeroLo reports whether the memory slice v is known to start at element 0

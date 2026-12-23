@@ -88,7 +88,7 @@ func (g *fgen) allocRegs() {
 					inMem[ins.Common().Args[1]] = true
 				}
 				// A result the callee stores through a pointer.
-				if callee := ins.Common().StaticCallee(); callee != nil && callee.Pkg == g.c.spkg && len(callee.Blocks) > 0 && g.c.resultPtr(g, callee) {
+				if callee, _ := g.c.calleeOf(g.f, g.pk, ins.Common()); g.c.ours(callee) && g.c.resultPtr(g, callee) {
 					inMem[ins] = true
 				}
 			}
