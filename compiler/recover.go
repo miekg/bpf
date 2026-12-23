@@ -86,5 +86,9 @@ func (g *fgen) recoverCall(v *ssa.Call) {
 	g.emit(asm.LoadMem(asm.R1, asm.R10, g.recArg.off, asm.DWord))
 	g.emit(asm.LoadMem(asm.R0, asm.R1, 0, asm.DWord))
 	g.emit(asm.Instruction{OpCode: asm.StoreImmOp(asm.DWord), Dst: asm.R1})
-	g.set(v, asm.R0)
+	// An interface value: something of no type (tagPanic is 1, as the
+	// word is), or nil.
+	l := g.loc(v)
+	g.emit(asm.StoreMem(asm.R10, l.off, asm.R0, asm.DWord))
+	g.emit(storeImm(l.off+8, 0))
 }

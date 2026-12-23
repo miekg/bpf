@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -43,6 +44,7 @@ import (
 	"github.com/miekg/bpf/internal/tests/each"
 	"github.com/miekg/bpf/internal/tests/funcs"
 	"github.com/miekg/bpf/internal/tests/global"
+	"github.com/miekg/bpf/internal/tests/ifaces"
 	"github.com/miekg/bpf/internal/tests/lang"
 	"github.com/miekg/bpf/internal/tests/loops"
 	"github.com/miekg/bpf/internal/tests/maps"
@@ -584,6 +586,48 @@ func TestFuncs(t *testing.T) {
 	}
 }
 
+// TestIfaces runs a program with interfaces, type switches and errors that
+// are told apart, in the kernel and as plain Go on random packets. Where Go
+// panics the kernel must have returned 0.
+func TestIfaces(t *testing.T) {
+	_, coll := load(t, "../internal/tests/ifaces")
+	native := func(pkt []byte) (res uint32) {
+		defer func() {
+			if recover() != nil {
+				res = 0
+			}
+		}()
+		return ifaces.Run(bpf.NewXDP(pkt))
+	}
+	rng := rand.New(rand.NewSource(37))
+	panicked := 0
+	seen := map[byte]int{}
+	for i := range 6000 {
+		p := make([]byte, 24+rng.Intn(40))
+		rng.Read(p)
+		if i%3 == 0 {
+			// Numbers, as text: some fit a byte and some do not.
+			copy(p[8:14], strconv.Itoa(rng.Intn(600)))
+			p[8+rng.Intn(6)] = 0
+		}
+		got, _, err := coll.Programs["Run"].Test(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := native(bytes.Clone(p))
+		if got != want {
+			t.Fatalf("packet %x (case %d): kernel returned %#x, Go %#x", p, p[0]%12, got, want)
+		}
+		if want == 0 {
+			panicked++
+		}
+		seen[p[0]%12]++
+	}
+	if len(seen) != 12 || panicked < 300 || panicked > 2500 {
+		t.Errorf("%d cases seen, %d runs panicked", len(seen), panicked)
+	}
+}
+
 func TestResize(t *testing.T) {
 	_, coll := load(t, "../internal/tests/resize")
 	prog := coll.Programs["Run"]
@@ -953,8 +997,12 @@ func TestUnsupported(t *testing.T) {
 		"this calls the kernel or a function while a sync.Mutex is held",
 		"this return leaves a sync.Mutex locked",
 		"strconv.ParseInt: the base and the number of bits have to be constants in BPF",
-		"interface method calls are not supported",
-		"errors.Is is not available in BPF",
+		"errs.go:21:23: Error of an error is not there in BPF",
+		"ifaces.go:37:23: a ifBox cannot be put in an interface in BPF, only a pointer or an integer",
+		"ifaces.go:40:26: name: a method that is called through an interface cannot return a slice or a string",
+		"ifaces.go:41:2: package-level variable ifKept: an interface value can be a local variable, a parameter or a result",
+		"ifaces.go:45:2: package-level variable ifMoved: an error variable is set to errors.New where it is declared, and nowhere else",
+		"ifaces.go:31:37: an error is what errors.New gives in BPF: a type of your own cannot be one",
 		"time.AfterFunc does not work in a TracePoint program",
 		"time.AfterFunc takes a function of this package, or a function literal that uses no variables",
 		"Stop and Reset work on a timer in the function that got it from time.AfterFunc",

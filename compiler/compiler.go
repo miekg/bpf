@@ -275,6 +275,11 @@ type compiler struct {
 	sliceMemo   map[sliceKey]*sliceInfo        // see slices
 	fnIDs       map[string][]int               // functions that are passed to functions: see funcvals.go
 	fnTable     []boundFn
+	boxedTypes  []types.Type // types that are put into interfaces: see ifaces.go
+	boxedDone   bool
+	errIDs      map[*ssa.Call]int64 // the numbers of errors
+	sentinels   map[*ssa.Global]int64
+	errNames    map[string]int64
 	strings     map[string]int64           // format strings placed in the data map
 	sources     map[string][]string        // source files, by line
 	kernel      map[*types.TypeName]string // //bpf:kernel structs
@@ -975,6 +980,10 @@ func (c *compiler) global(g *fgen, gl *ssa.Global) *Global {
 		return gv
 	}
 	t := obj.Type()
+	if isError(t) {
+		g.errorf("package-level variable %s: an error variable is set to errors.New where it is declared, and nowhere else, in BPF", obj.Name())
+		return nil
+	}
 	if !c.plain(t) {
 		g.errorf("package-level variable %s: %s", obj.Name(), why(t))
 		return nil

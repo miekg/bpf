@@ -319,9 +319,11 @@ func (g *fgen) kindOf(t types.Type) kind {
 	case *types.Map, *types.Chan:
 		return kHandle
 	case *types.Interface:
-		// An error, or what recover gives: a word that is nil or not.
-		// Nothing makes any other interface value (see MakeInterface).
-		return kScalar
+		// An error is a word, any other interface is two: see ifaces.go.
+		if isError(t) {
+			return kScalar
+		}
+		return kAgg
 	}
 	return kBad
 }
@@ -337,7 +339,7 @@ func why(t types.Type) string {
 			return "a string cannot be stored in BPF; use a fixed-size byte array"
 		}
 	case *types.Interface:
-		return "interfaces are not supported in BPF"
+		return "an interface value can be a local variable, a parameter or a result in BPF: it cannot be kept in a map or a package-level variable"
 	case *types.Slice:
 		return "a slice must be of integers, or arrays or structs of them, and cut from the packet or an array in BPF"
 	case *types.Signature:
@@ -1599,6 +1601,8 @@ func (c *compiler) mayPanic(fn *ssa.Function) bool {
 			case *ssa.BinOp:
 				_, isConst := ins.Y.(*ssa.Const)
 				p = p || (ins.Op == token.QUO || ins.Op == token.REM) && !isConst
+			case *ssa.TypeAssert:
+				p = p || !ins.CommaOk
 			case *ssa.Defer:
 				// A deferred call that panics makes this function panic.
 				if callee := ins.Common().StaticCallee(); c.ours(callee) {
@@ -1836,7 +1840,7 @@ func (g *fgen) prepare() {
 				if refs == nil || len(*refs) != 1 {
 					continue
 				}
-				if br, ok := (*refs)[0].(*ssa.If); ok && br.Block() == b && !isFunc(v.X.Type()) {
+				if br, ok := (*refs)[0].(*ssa.If); ok && br.Block() == b && !isFunc(v.X.Type()) && !isIface(v.X.Type()) {
 					g.fused[v] = true
 				}
 			}
@@ -2119,6 +2123,10 @@ func (g *fgen) instr(ins ssa.Instruction) {
 			g.funcCompare(v)
 			return
 		}
+		if isIface(v.X.Type()) {
+			g.ifaceCompare(v)
+			return
+		}
 		g.binop(v)
 	case *ssa.Store:
 		g.store(v)
@@ -2265,13 +2273,7 @@ func (g *fgen) instr(ins ssa.Instruction) {
 	case *ssa.Panic:
 		g.emit(asm.Ja.Label(g.panicLabel()))
 	case *ssa.MakeInterface:
-		// Only as the argument of panic.
-		for _, ref := range *v.Referrers() {
-			if _, ok := ref.(*ssa.Panic); !ok {
-				g.errorf("interfaces are not supported in BPF")
-				return
-			}
-		}
+		g.makeIface(v)
 	case *ssa.Go:
 		g.errorf("goroutines are not supported in BPF")
 	case *ssa.Defer:
@@ -2294,8 +2296,10 @@ func (g *fgen) instr(ins ssa.Instruction) {
 				g.eachCall(l)
 			}
 		}
-	case *ssa.TypeAssert, *ssa.ChangeInterface:
-		g.errorf("interfaces are not supported in BPF")
+	case *ssa.TypeAssert:
+		g.typeAssert(v)
+	case *ssa.ChangeInterface:
+		g.changeIface(v)
 	default:
 		g.errorf("%T is not supported in BPF", ins)
 	}
@@ -2331,9 +2335,20 @@ func (g *fgen) load(v ssa.Value, base asm.Register, off int16) {
 func (g *fgen) unop(v *ssa.UnOp) {
 	switch v.Op {
 	case token.MUL:
-		if _, ok := v.X.(*ssa.Global); ok {
+		if gl, ok := v.X.(*ssa.Global); ok {
 			if k := g.kindOf(v.Type()); k == kHandle || k == kNone {
 				return // maps, channels and things like binary.BigEndian
+			}
+			if isError(v.Type()) {
+				// An error of the package: a number.
+				id, ok := g.c.sentinel(gl)
+				if !ok {
+					g.errorf("package-level variable %s: an error variable is set to errors.New where it is declared, and nowhere else, in BPF", gl.Name())
+				}
+				d := g.out(v, asm.R0)
+				g.movImm(d, id)
+				g.set(v, d)
+				return
 			}
 		}
 		if g.elide[v] {

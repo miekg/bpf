@@ -567,7 +567,7 @@ func funcName(f *ssa.Function) string {
 func (g *fgen) call(v *ssa.Call) {
 	com := v.Common()
 	if com.IsInvoke() {
-		g.errorf("interface method calls are not supported in BPF")
+		g.invoke(v)
 		return
 	}
 	if b, ok := com.Value.(*ssa.Builtin); ok {
@@ -679,6 +679,14 @@ func (g *fgen) call(v *ssa.Call) {
 		g.errorf("%s is not available in BPF", key)
 		return
 	}
+	g.callFn(v, callee, nil)
+}
+
+// callFn compiles the call v as a call of callee, a function of the package.
+// recv is where the receiver is, for a method that is called through an
+// interface: it is not among the arguments of the call then.
+func (g *fgen) callFn(v *ssa.Call, callee *ssa.Function, recv *loc) {
+	com := v.Common()
 
 	// A call to another function of the package becomes a BPF-to-BPF call:
 	// arguments in R1-R5, result in R0. The callee has its own R6-R9.
@@ -692,6 +700,9 @@ func (g *fgen) call(v *ssa.Call) {
 			g.emit(asm.Mov.Reg(r, asm.R10))
 			g.emit(asm.Add.Imm(r, int32(dst.off)))
 		})
+	}
+	if recv != nil {
+		words = append(words, func(r asm.Register) { g.emit(asm.LoadMem(r, asm.R10, recv.off, asm.DWord)) })
 	}
 	passed, ok := g.callArgs(com)
 	if !ok {

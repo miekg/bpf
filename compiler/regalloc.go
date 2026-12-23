@@ -84,6 +84,11 @@ func (g *fgen) allocRegs() {
 					}
 				}
 			case *ssa.Call:
+				if ins.Common().IsInvoke() {
+					// The methods it can be differ in how they give
+					// their result back: in memory suits them all.
+					inMem[ins] = true
+				}
 				if b, ok := ins.Common().Value.(*ssa.Builtin); ok && b.Name() == "delete" {
 					inMem[ins.Common().Args[1]] = true
 				}

@@ -1347,7 +1347,7 @@ nothing in the loop that can panic.
 | a function that is stored in a struct or a map, returned, or chosen at run time | pass it as an argument; see "Functions as arguments". An array of programs is the exception: section 3          |
 | `defer` in a loop                                                              | see "defer" below                                                                                               |
 | goroutines, a receive that waits, `select` with more than one case             | none: a program runs to completion. A `//bpf:queue` channel can be received from in a `select` with a `default` |
-| interfaces, type switches, errors that are more than nil or not                | concrete types, generics; see "Errors" below                                                                    |
+| a struct in an interface, an interface in a map, error types of your own       | a pointer in the interface; see "Interfaces" and "Errors" below                                                 |
 | floating point                                                                 | integers                                                                                                        |
 | recursion                                                                      | a bounded loop                                                                                                  |
 | `time`, `fmt`, `errors`, the rest of the standard library                      | the helpers in package `bpf`                                                                                    |
@@ -1563,29 +1563,92 @@ func Filter(ctx *bpf.XDP) (verdict int) {
 - `recover` only finds a panic in a function that was deferred, as in Go. Anywhere else it gives nil.
 - A function with results that have no name returns zeros after a recovered panic, as in Go.
 
-### Errors
+### Interfaces
 
-An `error` is a word that is nil or not. It can be a result, be passed on and be compared with `nil`, which
-is what most code does with one:
+An interface works over the types of your own package, with method calls, type switches and `x.(T)`:
 
 ```go
+type handler interface {
+	match(p []byte) bool
+	verdict() uint32
+}
+
+type dropPort struct{ port uint16 }
+type passAll uint8
+
+func (d *dropPort) match(p []byte) bool { … }
+func (d *dropPort) verdict() uint32     { return bpf.XDPDrop }
+func (passAll) match([]byte) bool       { return true }
+func (passAll) verdict() uint32         { return bpf.XDPPass }
+
+func run(h handler, p []byte) uint32 {
+	if h.match(p) {
+		return h.verdict()
+	}
+	if d, ok := h.(*dropPort); ok {
+		missed[d.port]++
+	}
+	return bpf.XDPPass
+}
+```
+
+An interface value is two words: which type is in it, and the value. BPF cannot call a function that is only
+known when the program runs, so `h.match(p)` is compiled as a comparison of the type with every type of the
+package that is ever put into such an interface, and an ordinary call for each. A type switch and `x.(T)` are
+comparisons too. With two or three types that is cheap; it is not a way to have fifty.
+
+- **What goes in is a pointer or an integer**: `&d`, `passAll(0)`, a `uint32` of your own type. A struct does
+  not, because Go would put a copy of it aside on the heap; pass its address.
+- An interface value is a local variable, a parameter, a result or a field of a local struct. It cannot be
+  kept in a map or a package-level variable, like any pointer.
+- **A function cannot return an interface that holds the address of a local variable of its caller**, such as
+  one of its parameters handed back: the kernel does not let a function leave a pointer to the stack in
+  another function's frame, and the program is rejected when it is loaded (`cannot spill pointers to stack
+  into stack frame of the caller`). The address of a package-level variable or of a map value, and integers,
+  can be returned.
+- `==` and `!=` work, with `nil` and between two interface values. A method call on a nil interface, and
+  `x.(T)` without the `ok` when it is not a `T`, are panics.
+- Embedded interfaces, `any`, and asking for another interface (`x.(named)`) work.
+- A method that is called through an interface cannot return a slice or a string.
+- What `recover()` gives is an `any` that is nil or not; the value that was panicked with is not in it.
+
+### Errors
+
+An `error` is one word: nil, or a number that says which error it is. It can be a result, be passed on, and
+be compared:
+
+```go
+var ErrNoPort = errors.New("port 0")
+
 func port(s string) (uint16, error) {
 	n, err := strconv.ParseUint(s, 10, 16)
 	if err != nil {
 		return 0, err
 	}
 	if n == 0 {
-		return 0, errors.New("port 0")
+		return 0, ErrNoPort
 	}
 	return uint16(n), nil
 }
+
+switch _, err := port(s); {
+case err == ErrNoPort: …
+case errors.Is(err, strconv.ErrRange): …
+case err != nil: …
+}
 ```
 
-- `errors.New` and the functions of `strconv` make errors. The text of `errors.New` is there for the Go
-  that reads it; the kernel side keeps none of it.
-- There is no `err.Error()`, no `errors.Is`, no `fmt.Errorf`, no error type of your own, and two errors
-  cannot be told apart: all that is known of one is that it is not nil. An error cannot be stored in a
-  struct, a map or a package-level variable.
+- `errors.New` makes an error, and every place it is written is an error of its own. A package-level
+  variable that is set to `errors.New(…)` where it is declared, and nowhere else, is how one is given a name;
+  `err == ErrNoPort` and `errors.Is(err, ErrNoPort)` are the same thing here, since nothing wraps an error.
+  The text is there for the Go that reads it; the kernel side keeps none of it.
+- An `errors.New` inside a function gives the same error every time the function runs. In Go each is a new
+  one, which only shows when two of them are compared with each other.
+- The errors of `strconv` are `strconv.ErrSyntax` and `strconv.ErrRange` for `errors.Is`. In Go they are
+  wrapped, so there `err == strconv.ErrRange` is false and here it is true.
+- Error variables of the standard library, `io.EOF` and the like, can be returned and compared with.
+- There is no `err.Error()`, no `fmt.Errorf`, no `errors.As`, and no error type of your own: an error is not
+  an interface value with something in it. An error cannot be stored in a struct that goes into a map.
 - `strconv.Atoi`, `strconv.ParseInt` and `strconv.ParseUint` give what Go gives, the nearest number that
   fits included. The base and the number of bits are constants, and base 0, which reads `0x` and the like
   off the text, is not there.
@@ -1729,7 +1792,7 @@ Package-level variables of other packages cannot be used either.
 | --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
 | builtin                     | `len`, `cap`, `copy`, `min`, `max`, `delete`, `clear`, `recover`, `print`, `println`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | `make` only with a constant length, or for a package-level map or channel; no `append`                               |
 | `cmp`                       | `cmp.Compare` and `cmp.Less` on integers and strings, `cmp.Or` on integers                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | `cmp.Or` does not pick between strings                                                                               |
-| `errors`                    | `errors.New`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | an error is nil or not; see "Errors"                                                                                 |
+| `errors`                    | `errors.New`, `errors.Is`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | an error is nil or one of the errors it can be compared with; see "Errors"                                           |
 | `unsafe`                    | `unsafe.Pointer` to see bytes as a struct, `unsafe.Sizeof`, `unsafe.Offsetof`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       | section 4                                                                                                            |
 | `encoding/binary`           | `binary.BigEndian.Uint16`, `binary.BigEndian.Uint32`, `binary.BigEndian.Uint64`, `binary.BigEndian.PutUint16`, `binary.BigEndian.PutUint32`, `binary.BigEndian.PutUint64`; `binary.LittleEndian.Uint16`, `binary.LittleEndian.Uint32`, `binary.LittleEndian.Uint64`, `binary.LittleEndian.PutUint16`, `binary.LittleEndian.PutUint32`, `binary.LittleEndian.PutUint64`; `binary.NativeEndian.Uint16`, `binary.NativeEndian.Uint32`, `binary.NativeEndian.Uint64`, `binary.NativeEndian.PutUint16`, `binary.NativeEndian.PutUint32`, `binary.NativeEndian.PutUint64` | on slices of bytes, the packet included                                                                              |
 | `math/bits`                 | `bits.ReverseBytes` for 16, 32 and 64 bits; `bits.OnesCount`, `bits.Len`, `bits.LeadingZeros`, `bits.TrailingZeros`, `bits.RotateLeft` and `bits.Reverse`, each also for 8, 16, 32 and 64 bits (`bits.OnesCount32`); `bits.Add`, `bits.Sub` and `bits.Mul`, also for 32 and 64 bits                                                                                                                                                                                                                                                                                 |                                                                                                                      |
@@ -1754,7 +1817,7 @@ What people reach for and do not find, and what to write instead:
 | `bits.Div`, `bits.Rem`                                                                                                                   | `/` and `%` on 64 bits                                                                                                                             |
 | `time.Now`, `time.Since`, `time.Sleep`, `time.NewTimer`, `time.Tick`                                                                     | `bpf.KtimeGetNs()` for the time; `time.AfterFunc` for later; `time.Duration` and its constants are fine                                            |
 | `sort`, `maps`, `slices.IndexFunc`, `SortFunc`, slices of structs or strings                                                             | loops                                                                                                                                              |
-| `errors.Is`, `errors.As`, `fmt.Errorf`, `err.Error()`                                                                                    | an error is nil or not; give the reason as an integer result next to it                                                                            |
+| `errors.As`, `fmt.Errorf`, `err.Error()`                                                                                                 | an error is nil or a number: compare it with `==` or `errors.Is`                                                                                   |
 | `math` functions, `float64`                                                                                                              | nothing: BPF has no floating point                                                                                                                 |
 | `sync.RWMutex`, `sync.Once`, `sync.WaitGroup`, a `sync.Mutex` in a variable                                                              | a `sync.Mutex` in a map value, `sync/atomic`, or a per-CPU map                                                                                     |
 
