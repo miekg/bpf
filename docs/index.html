@@ -348,9 +348,8 @@
         The kernel side can import any package for its constants and types:
         <code>math.MaxUint32</code>, <code>syscall.AF_INET</code> and
         <code>time.Second</code> are numbers by the time the compiler sees them.
-        Of the functions, these exist: the compiler turns each into
-        instructions itself, or has it written again in Go that it can
-        compile. Calling anything else is a compile error.
+        Of the functions, these exist. Calling anything else is a compile
+        error.
       </p>
       <table class="std">
         <tbody>
@@ -554,32 +553,18 @@
         says what to write instead.
       </p>
 
-      <h2 id="klib">Addresses and packets</h2>
+      <h2 id="addresses">Addresses and packets</h2>
       <p>
-        Two more things are not instructions the compiler emits but Go it
-        compiles into your program. Neither needs an import you would not
-        write anyway.
+        <code>net/netip</code> works in the kernel: import it as in any Go
+        program. A <code>netip.Addr</code> is one type for IPv4 and IPv6, and
+        it can be the key of a map. For the packet itself there is this
+        module's
+        <a href="https://github.com/miekg/bpf/tree/main/pkt"
+          ><code>pkt</code></a
+        >, <code>import "github.com/miekg/bpf/pkt"</code>, with the headers of
+        Ethernet, IP and UDP, checksums, and turning a packet round for a
+        reply.
       </p>
-      <ul>
-        <li>
-          <strong><code>net/netip</code> and <code>unicode/utf8</code>:
-            import the standard package.</strong>
-          Write <code>import "net/netip"</code>, as in any Go program. The
-          compiler takes the functions from
-          <a href="https://github.com/miekg/bpf/tree/main/klib"
-            ><code>klib/</code></a
-          >, where the two packages are written again in Go that compiles to
-          BPF. Nothing in your source says so, and as plain Go, in a test,
-          your code runs with the standard library's own.
-        </li>
-        <li>
-          <strong><code>pkt</code>: this module's package for packets.</strong>
-          <code>import "github.com/miekg/bpf/pkt"</code> gives the headers of
-          Ethernet, IP and UDP, checksums, and turning a packet round for a
-          reply. It is an ordinary Go package, compiled into the program like
-          your own functions.
-        </li>
-      </ul>
       <p>
         Who sends the most, IPv4 and IPv6 in one map, with a network the
         loader says to leave out:
@@ -684,15 +669,14 @@
       </div>
       <p>
         A <code>netip.Addr</code> is the same type on both sides, also as the
-        key of a map: what differs inside it between Go and the kernel, package
-        <code>rt</code> turns over on the way. There are no zones and nothing
-        with text in the kernel, so <code>ParseAddr</code> and
-        <code>String</code> stay in the loader. The full program is
+        key of a map. There are no zones and nothing with text in the kernel,
+        so <code>ParseAddr</code> and <code>String</code> stay in the loader.
+        The full program is
         <a href="https://github.com/miekg/bpf/tree/main/examples/talkers"
           >examples/talkers</a
         >, and the
         <a
-          href="https://github.com/miekg/bpf/blob/main/docs/manual.md#packages-that-are-written-again"
+          href="https://github.com/miekg/bpf/blob/main/docs/manual.md#netnetip-and-unicodeutf8"
           >manual</a
         >
         has the rest, the 512 bytes of stack that 24-byte addresses use up
