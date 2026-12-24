@@ -29,45 +29,47 @@ for each. There is little optimisations. Most of the code is about producing som
 
 ## Where things are
 
-| File                   | What it does                                                                                                                                                       |
-| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `cmd/go2bpf/main.go`   | The command: calls `compiler.Compile`, then `Generate`. `-dump` prints the assembly.                                                                               |
-| `compiler/compiler.go` | `Compile`: loads the package, reads the `//bpf:` directives, collects maps and kernel types, lays out package-level variables, drives code generation per program. |
-| `compiler/gen.go`      | The code generator: one `fgen` per function. Most of the compiler lives here.                                                                                      |
-| `compiler/regalloc.go` | Decides which values live in registers R6–R9.                                                                                                                      |
-| `compiler/slices.go`   | Slices: working out which kind each one is, and the code for cutting, indexing and copying them.                                                                   |
-| `compiler/strings.go`  | Strings: constants, comparison, searching. The rest of a string is a slice.                                                                                        |
-| `compiler/strfuncs.go` | More of `strings` and `bytes`: searching, ordering, trimming, cutting.                                                                                             |
-| `compiler/strmore.go`  | The rest of them: the last place, counting, sets of characters.                                                                                                    |
-| `compiler/slicefuncs.go`| Package `slices`: searching, comparing, turning round, smallest and largest.                                                                                       |
-| `compiler/mutex.go`     | `sync.Mutex` in a map value: the kernel's spin lock, and what may happen under it.                                                                                 |
-| `compiler/strconv.go`   | Package `strconv`, and `errors.New`.                                                                                                                               |
-| `compiler/ifaces.go`    | Interfaces as a tag and a value, method calls and type switches as comparisons of the tag; the numbers of errors.                                                  |
-| `compiler/recover.go`   | `recover`: the panic state of a function, and the way back from a panic.                                                                                           |
-| `compiler/timer.go`     | `time.AfterFunc`: the kernel's timers, in a map the compiler makes.                                                                                                |
-| `compiler/bits.go`     | `math/bits`: counting bits, rotating, adding with a carry.                                                                                                         |
-| `compiler/kernel.go`   | `go2bpf -kernel`: Go declarations of kernel structs, from the kernel's BTF.                                                                                        |
-| `compiler/storage.go`  | Maps keyed by a kernel object: the storage helpers, and BTF from `go/types`.                                                                                       |
-| `compiler/closures.go` | Function literals that use the variables around them.                                                                                                              |
-| `compiler/funcvals.go` | Functions passed to functions: one copy of the callee per function it is given.                                                                                    |
-| `compiler/global.go`   | `//bpf:global` functions, which the kernel verifies on their own.                                                                                                  |
-| `compiler/maptypes.go` | Queues and stacks, bloom filters, maps of maps, redirect maps.                                                                                                     |
-| `compiler/tailcall.go` | Arrays of programs and the tail calls into them.                                                                                                                   |
-| `compiler/peephole.go` | Removing loads from the frame of values a register still holds.                                                                                                    |
-| `compiler/copies.go`   | Removing moves between registers.                                                                                                                                  |
-| `compiler/elf.go`      | Writing the package as an ELF object file for other loaders.                                                                                                       |
-| `compiler/elfcore.go`  | What that file says about kernel structs and kernel functions.                                                                                                     |
-| `compiler/progs.go`    | Helpers of one kind of program: socket filters, sockops, iterators, sleepable programs.                                                                            |
-| `compiler/each.go`     | `range` over a map: the body as a function the kernel calls for every entry.                                                                                       |
-| `compiler/cmp.go`      | Package `cmp`, and the builtin `clear` on slices and maps.                                                                                                         |
-| `compiler/iter.go`     | Range loops as the kernel's number iterator.                                                                                                                       |
-| `compiler/defer.go`    | `defer`: flags and saved arguments per statement, and the exit that runs what is due.                                                                              |
-| `compiler/calls.go`    | Calls: builtins, the `intrinsics` table (helpers, `math/bits`, `sync/atomic`, …) and calls to other functions of the package.                                      |
-| `compiler/printf.go`   | `bpf.Printf` and `println`.                                                                                                                                        |
-| `compiler/emit.go`     | `Generate`: writes `zbpf.go`.                                                                                                                                      |
-| `./`                   | What kernel-side code imports: context types, helper stubs, constants. The functions have ordinary Go bodies so the same code also runs natively in tests.         |
-| `rt/`                  | What the generated file imports at run time ("runtime"): typed map and channel wrappers, package-variable access, kernel struct relocation, line info.             |
-| `internal/tests/`      | One small package per feature, compiled and run by `compiler/compiler_test.go`.                                                                                    |
+| File                     | What it does                                                                                                                                                       |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `cmd/go2bpf/main.go`     | The command: calls `compiler.Compile`, then `Generate`. `-dump` prints the assembly.                                                                               |
+| `compiler/compiler.go`   | `Compile`: loads the package, reads the `//bpf:` directives, collects maps and kernel types, lays out package-level variables, drives code generation per program. |
+| `compiler/gen.go`        | The code generator: one `fgen` per function. Most of the compiler lives here.                                                                                      |
+| `compiler/regalloc.go`   | Decides which values live in registers R6–R9.                                                                                                                      |
+| `compiler/slices.go`     | Slices: working out which kind each one is, and the code for cutting, indexing and copying them.                                                                   |
+| `compiler/strings.go`    | Strings: constants, comparison, searching. The rest of a string is a slice.                                                                                        |
+| `compiler/strfuncs.go`   | More of `strings` and `bytes`: searching, ordering, trimming, cutting.                                                                                             |
+| `compiler/strmore.go`    | The rest of them: the last place, counting, sets of characters.                                                                                                    |
+| `compiler/slicefuncs.go` | Package `slices`: searching, comparing, turning round, smallest and largest.                                                                                       |
+| `compiler/mutex.go`      | `sync.Mutex` in a map value: the kernel's spin lock, and what may happen under it.                                                                                 |
+| `compiler/strconv.go`    | Package `strconv`, and `errors.New`.                                                                                                                               |
+| `compiler/ifaces.go`     | Interfaces as a tag and a value, method calls and type switches as comparisons of the tag; the numbers of errors.                                                  |
+| `compiler/std.go`        | Packages of the standard library that are compiled from `klib/` instead.                                                                                           |
+| `compiler/recover.go`    | `recover`: the panic state of a function, and the way back from a panic.                                                                                           |
+| `compiler/timer.go`      | `time.AfterFunc`: the kernel's timers, in a map the compiler makes.                                                                                                |
+| `compiler/bits.go`       | `math/bits`: counting bits, rotating, adding with a carry.                                                                                                         |
+| `compiler/kernel.go`     | `go2bpf -kernel`: Go declarations of kernel structs, from the kernel's BTF.                                                                                        |
+| `compiler/storage.go`    | Maps keyed by a kernel object: the storage helpers, and BTF from `go/types`.                                                                                       |
+| `compiler/closures.go`   | Function literals that use the variables around them.                                                                                                              |
+| `compiler/funcvals.go`   | Functions passed to functions: one copy of the callee per function it is given.                                                                                    |
+| `compiler/global.go`     | `//bpf:global` functions, which the kernel verifies on their own.                                                                                                  |
+| `compiler/maptypes.go`   | Queues and stacks, bloom filters, maps of maps, redirect maps.                                                                                                     |
+| `compiler/tailcall.go`   | Arrays of programs and the tail calls into them.                                                                                                                   |
+| `compiler/peephole.go`   | Removing loads from the frame of values a register still holds.                                                                                                    |
+| `compiler/copies.go`     | Removing moves between registers.                                                                                                                                  |
+| `compiler/elf.go`        | Writing the package as an ELF object file for other loaders.                                                                                                       |
+| `compiler/elfcore.go`    | What that file says about kernel structs and kernel functions.                                                                                                     |
+| `compiler/progs.go`      | Helpers of one kind of program: socket filters, sockops, iterators, sleepable programs.                                                                            |
+| `compiler/each.go`       | `range` over a map: the body as a function the kernel calls for every entry.                                                                                       |
+| `compiler/cmp.go`        | Package `cmp`, and the builtin `clear` on slices and maps.                                                                                                         |
+| `compiler/iter.go`       | Range loops as the kernel's number iterator.                                                                                                                       |
+| `compiler/defer.go`      | `defer`: flags and saved arguments per statement, and the exit that runs what is due.                                                                              |
+| `compiler/calls.go`      | Calls: builtins, the `intrinsics` table (helpers, `math/bits`, `sync/atomic`, …) and calls to other functions of the package.                                      |
+| `compiler/printf.go`     | `bpf.Printf` and `println`.                                                                                                                                        |
+| `compiler/emit.go`       | `Generate`: writes `zbpf.go`.                                                                                                                                      |
+| `./`                     | What kernel-side code imports: context types, helper stubs, constants. The functions have ordinary Go bodies so the same code also runs natively in tests.         |
+| `rt/`                    | What the generated file imports at run time ("runtime"): typed map and channel wrappers, package-variable access, kernel struct relocation, line info.             |
+| `klib/`                  | Kernel-side code that programs get compiled in: `pkt` for packets, and `utf8` and `netip`, the standard packages written again.                                    |
+| `internal/tests/`        | One small package per feature, compiled and run by `compiler/compiler_test.go`.                                                                                    |
 
 ## Example
 
@@ -391,6 +393,20 @@ character, which is why it has to be a constant.
 
 The kinds of the results (`slices`, `partOfArg`) are those of the first argument, as for `bpf.CString`.
 
+### How far a packet pointer goes
+
+The verifier stops following a packet pointer when its fixed offset, the largest value of what was added to
+it at run time, and the size of the access add up to more than 64k (`MAX_PACKET_OFF`): the comparison with
+`data_end` then teaches it nothing, and the access after it is refused. What counts is the range of what was
+added, so `p[a:][i]` with a and i both below 64k is already too much. The compiler hands the 64k out
+(`pktReach`): a slice that starts at a variable place may start up to `pktStart`, 16k, a variable index is at
+most `pktIndex`, 32k, and the last quarter is for constant offsets. A slice that is `ctx.Packet()` cut at
+constants keeps the whole range for its index.
+
+A memory slice with several bytes accessed at once is checked as "the last of them is below `hi`", not "the
+first is below `hi` less the size": `hi` less a constant can be negative as far as the verifier knows, and it
+learns nothing from an unsigned comparison with that.
+
 ### Keeping the verifier's work down
 
 The verifier follows a loop round by round, and after it continues once for every way the loop can end,
@@ -555,7 +571,7 @@ was given.
 
 There is no indirect call, so a function that is given a function is compiled once per function it is given
 (`funcvals.go`), by the mechanism that compiles one per kind of slice: the variant. Behind the letters for
-the slices, the name of a variant has an `F` and one number per *place that holds a function*, `apply$mF3`:
+the slices, the name of a variant has an `F` and one number per _place that holds a function_, `apply$mF3`:
 the parameters that are functions, then, for a literal, the variables of the functions around it that are
 (`slots`). The numbers are entries of `c.fnTable`: a function, and for a literal the entries its own function
 variables stand for (`boundFn`). `n` is nil.
@@ -568,7 +584,7 @@ variables stand for (`boundFn`). `n` is nil.
 - `callArgs` gives what a call passes: the arguments without the functions, then what the called literal
   carries, then what the passed literals carry; and the `F` part for the callee's variant.
 
-What a literal *carries* are the pointers to its variables (`carried`), without the ones that hold a function
+What a literal _carries_ are the pointers to its variables (`carried`), without the ones that hold a function
 and with what the functions in those carry. In the function in the middle they are extra parameters
 (`ownVars`, `hidden`), named by the literal's own `FreeVar` values, which are values that no instruction of
 that function has as an operand: so they have a slot in the frame for the whole function and never a
@@ -662,6 +678,41 @@ BPF has five argument registers. With five words or fewer they go in R1–R5. Wi
 four and R5 points to a block in the caller's frame holding the rest.
 
 The callee has its own R6–R9 (the kernel saves them), so register homes survive calls with no work.
+
+### Libraries
+
+`Compile` loads the package, and then again with the packages it imports that are its libraries
+(`libraries`): the ones in the same module, and the ones below `github.com/miekg/bpf/klib/`, which is where
+this module keeps its own. SSA is built for all of them, and `c.ours(fn)` says whether a function is one to compile, of
+the package or of a library, where the test used to be `fn.Pkg == c.spkg`. Nothing else changes: functions
+are compiled when a call to them is found, so of a library only what is used ends up in a program. The name
+of a library function in the output has its package in front, `pkt.Sum`.
+
+Package-level variables are only looked for in the package itself, which is what keeps maps and variables
+out of libraries: `global` reports the others.
+
+### Packages of the standard library that are written again
+
+`std.go` maps `unicode/utf8` and `net/netip` to `klib/utf8` and `klib/netip` in this module. `libraries` adds
+the package under `klib/` whenever the standard one is imported, so it is loaded with its source like any
+library; `shim` finds, for a function or method of the standard package (which has no body here), the one of
+the same name there; and `static`, which is `StaticCallee` with that applied, is what everything that asks
+where a call goes uses. From there on it is a call of a library function.
+
+The types on the two sides must be laid out alike, because a `netip.Addr` goes from the program to
+`klib/netip`'s functions as the 24 bytes it is. The standard library's ends in a `unique.Handle`, a pointer;
+`klib/netip` has a `uint64` there, 0, 1 or 2. `isNetip` makes the compiler treat the three types as plain
+values without a pointer (`plain`, `hasPointer`), which is what lets them into maps and the data map, and
+`rt/netip.go` rewrites that word on every way in and out (`out`, `in`, `fromKernel`): it finds the addresses
+in a type by reflection once, and never writes a number where Go has a pointer. `klib/netip`'s own test
+checks the sizes and offsets against the standard library, and every function against it on random
+addresses; `klib/utf8`'s does the same.
+
+Both packages are written with the stack in mind: a function that takes an `Addr` copies 24 bytes, so what
+they do among themselves goes through pointers.
+
+`SliceToArrayPointer`, the `[4]byte(p[4:8])` that makes an address of packet bytes, is an address like
+`IndexAddr`: nothing is computed where it stands, and the load of the array checks the bounds for all of it.
 
 ### Global functions
 

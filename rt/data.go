@@ -108,15 +108,17 @@ func NewVar[T any](mm *ebpf.Memory, off int64) *Var[T] {
 // Load returns the current value.
 func (v *Var[T]) Load() T {
 	var x T
-	if _, err := v.mm.ReadAt(bytesOf(&x), v.off); err != nil {
+	buf, done := in(&x)
+	if _, err := v.mm.ReadAt(buf, v.off); err != nil {
 		panic(fmt.Sprintf("rt: reading a variable: %v", err))
 	}
+	done()
 	return x
 }
 
 // Store sets the value.
 func (v *Var[T]) Store(x T) {
-	if _, err := v.mm.WriteAt(bytesOf(&x), v.off); err != nil {
+	if _, err := v.mm.WriteAt(out(&x), v.off); err != nil {
 		panic(fmt.Sprintf("rt: writing a variable: %v", err))
 	}
 }
@@ -162,6 +164,13 @@ func btfOf(t reflect.Type) (btf.Type, bool) {
 			Nelems: uint32(t.Len()),
 		}, true
 	case reflect.Struct:
+		if t == addrType {
+			// As a kernel program has it: see netip.go.
+			word := &btf.Int{Name: "uint64", Size: 8, Encoding: btf.Unsigned}
+			return &btf.Struct{Name: "netip_Addr", Size: 24, Members: []btf.Member{
+				{Name: "hi", Type: word}, {Name: "lo", Type: word, Offset: 64}, {Name: "family", Type: word, Offset: 128},
+			}}, true
+		}
 		if t == reflect.TypeFor[sync.Mutex]() {
 			// The kernel's own lock, by its name and size: that is what
 			// makes a sync.Mutex in a map value one. Go's is twice as

@@ -999,6 +999,32 @@ The cast compiles to nothing; each field access is a bounds-checked packet acces
 they are on the wire, so multi-byte fields are big-endian: convert with `bits.ReverseBytes16`, `32` or `64`,
 the equivalents of `ntohs` and `ntohl`.
 
+### Package pkt
+
+What most programs that look at packets start with is in package `github.com/miekg/bpf/klib/pkt`: the headers
+`pkt.Ethernet`, `pkt.IPv4`, `pkt.IPv6` and `pkt.UDP` with their lengths and numbers, `pkt.Htons`, and
+
+| Function                                  | What it does                                                                                        |
+| ----------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| `pkt.FindUDP(p, more) (off int, v6 bool)` | where the UDP header is in the frame `p`, if at least `more` bytes follow it; 0 if it is not UDP    |
+| `pkt.Sum(b) uint32`, `pkt.Fold(sum)`      | the checksum of IP, UDP and TCP: the sum of `b`, eight bytes at a time, and the checksum of a sum   |
+| `pkt.ReplyUDP(p, off, v6)`                | turns the datagram round in place: addresses, ports, lengths and checksums, for the packet as it is |
+| `pkt.Move(dst, src)`                      | `copy` eight bytes at a time, for runs of bytes too long for the verifier one by one                |
+
+```go
+p := ctx.Packet()
+udp, v6 := pkt.FindUDP(p, 12)
+if udp == 0 {
+	return bpf.XDPPass
+}
+// … change what follows the UDP header …
+pkt.ReplyUDP(p, udp, v6)
+return bpf.XDPTx
+```
+
+It is a library like any other, see "Libraries" in section 6, and has nothing the compiler knows about:
+read it for how such things are written. `examples/xdpdns` is built on it.
+
 ### Loops over the packet
 
 The verifier must be able to bound every offset into the packet. Give loops over the packet a limit:
@@ -1016,6 +1042,10 @@ A plain `range pkt` is rejected by the verifier: the whole packet has no length 
 - A loop over the packet needs a bound the verifier can see: `range pkt[:64]`, not `range pkt`.
 - An index or offset into the packet that is only known at run time must have a bound too: derived from a
   byte or masked, for example.
+- The verifier follows a pointer into the packet for 64k, counting what it could have moved by, not what it
+  has. So a slice of the packet can start at a place only known at run time up to 16383, and be indexed with
+  a number only known at run time up to 32767. Beyond that is a panic. A slice that starts at a place known
+  when compiling, `ctx.Packet()[14:]`, can be indexed all the way.
 
 ### Slices of arrays
 
@@ -1110,6 +1140,7 @@ func ext(path string) string {         // strings are passed and returned like s
   ```
 
   Text that does not fit is cut off. It needs Linux 5.13.
+
 - `bpf.CString(b)` is `b` up to its first zero byte: the kernel keeps names in fixed-size arrays padded with
   zeros.
 - **`string(b)` does not copy.** The string is `b`'s memory under another type; if `b` changes later, so does
@@ -1338,19 +1369,19 @@ nothing in the loop that can panic.
 
 ### Does not work, and what to do instead
 
-| Go                                                                             | Instead                                                                                                         |
-| ------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------- |
-| strings in structs, maps and variables; `+` on strings; `[]byte(s)`            | a fixed-size byte array, and strings of it                                                                      |
-| `append`, `make([]T, n)` with a variable `n`, slices stored in structs or maps | a fixed-size array, and slices of it                                                                            |
-| local maps and channels                                                        | package-level ones                                                                                              |
-| `len(m)`                                                                       | count in a `range` over the map, or in userland                                                                 |
+| Go                                                                              | Instead                                                                                                         |
+| ------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| strings in structs, maps and variables; `+` on strings; `[]byte(s)`             | a fixed-size byte array, and strings of it                                                                      |
+| `append`, `make([]T, n)` with a variable `n`, slices stored in structs or maps  | a fixed-size array, and slices of it                                                                            |
+| local maps and channels                                                         | package-level ones                                                                                              |
+| `len(m)`                                                                        | count in a `range` over the map, or in userland                                                                 |
 | a function that is stored in a struct or a map, returned, or chosen at run time | pass it as an argument; see "Functions as arguments". An array of programs is the exception: section 3          |
-| `defer` in a loop                                                              | see "defer" below                                                                                               |
-| goroutines, a receive that waits, `select` with more than one case             | none: a program runs to completion. A `//bpf:queue` channel can be received from in a `select` with a `default` |
-| a struct in an interface, an interface in a map, error types of your own       | a pointer in the interface; see "Interfaces" and "Errors" below                                                 |
-| floating point                                                                 | integers                                                                                                        |
-| recursion                                                                      | a bounded loop                                                                                                  |
-| `time`, `fmt`, `errors`, the rest of the standard library                      | the helpers in package `bpf`                                                                                    |
+| `defer` in a loop                                                               | see "defer" below                                                                                               |
+| goroutines, a receive that waits, `select` with more than one case              | none: a program runs to completion. A `//bpf:queue` channel can be received from in a `select` with a `default` |
+| a struct in an interface, an interface in a map, error types of your own        | a pointer in the interface; see "Interfaces" and "Errors" below                                                 |
+| floating point                                                                  | integers                                                                                                        |
+| recursion                                                                       | a bounded loop                                                                                                  |
+| `time`, `fmt`, `errors`, the rest of the standard library                       | the helpers in package `bpf`                                                                                    |
 
 Each of these is reported at compile time with its source position.
 
@@ -1457,7 +1488,7 @@ function in one place and another elsewhere. Functions cannot be returned.
 
 - `f == nil` and `f != nil` work, and are decided when compiling. Calling `nil` is a panic.
 - Named function types (`type visitor func(byte) bool`) and generic functions (`func reduce[T any](xs []T,
-  acc T, f func(T, T) T) T`) work.
+acc T, f func(T, T) T) T`) work.
 - `defer f()` works on a parameter.
 - A function that is given functions is treated as one that may panic, since what it is given may.
 - Every function a function is given is another copy of it in the program. A helper that many callers give
@@ -1510,6 +1541,32 @@ It is called like any other function. What can cross the call is limited to what
 Use it for the big, self-contained parts of a program that are called from several places. Small helpers are
 better left alone: the verifier learns more from an ordinary function. Needs Linux 5.12; a context
 parameter in tracepoint, `tp_btf`, `fentry`, `fexit` and `lsm` programs needs Linux 6.8.
+
+### Libraries
+
+Kernel code can be in more than one package. A program can call the functions of the packages it imports
+that are in its own module, and of the ones below `github.com/miekg/bpf/klib/`, such as `klib/pkt`: they are compiled
+into the program like its own functions, and only the ones that are called.
+
+```go
+package headers // in the module of the program
+
+func Port(p []byte, at int) uint16 { return binary.BigEndian.Uint16(p[at+2:]) }
+```
+
+```go
+import "example.org/snoop/headers"
+
+//bpf:xdp
+func count(ctx *bpf.XDP) uint32 {
+	if headers.Port(ctx.Packet(), 34) == 53 { … }
+```
+
+A library has functions, types and constants. What it cannot have is what belongs to a program: package-level
+variables, maps and channels, and `//bpf:` directives. Maps are named, not passed, so the code that uses a
+map stays in the program, and hands a library what it found there. Generic functions work, and so do
+methods. Packages from elsewhere, the standard library among them, are not compiled: of those only what
+"The standard library" lists exists.
 
 ### defer
 
@@ -1604,7 +1661,7 @@ comparisons too. With two or three types that is cheap; it is not a way to have 
 - **A function cannot return an interface that holds the address of a local variable of its caller**, such as
   one of its parameters handed back: the kernel does not let a function leave a pointer to the stack in
   another function's frame, and the program is rejected when it is loaded (`cannot spill pointers to stack
-  into stack frame of the caller`). The address of a package-level variable or of a map value, and integers,
+into stack frame of the caller`). The address of a package-level variable or of a map value, and integers,
   can be returned.
 - `==` and `!=` work, with `nil` and between two interface values. A method call on a nil interface, and
   `x.(T)` without the `ok` when it is not a `T`, are panics.
@@ -1805,6 +1862,10 @@ Package-level variables of other packages cannot be used either.
 | `sync/atomic`               | the types `atomic.Int32`, `atomic.Int64`, `atomic.Uint32`, `atomic.Uint64`, `atomic.Uintptr` with their methods `Add`, `And`, `Or`, `Load`, `Store`, `Swap`, `CompareAndSwap`                                                                                                                                                                                                                                                                                                                                                                                       |                                                                                                                      |
 | `sync`                      | the type `sync.Mutex` with its methods `Lock` and `Unlock`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | in a map value only; see "A lock in a map value" in section 3                                                        |
 | `time`                      | `time.Duration.Nanoseconds`, `time.Duration.Microseconds`, `time.Duration.Milliseconds`; `time.AfterFunc`, and the type `time.Timer` with its methods `Stop` and `Reset`                                                                                                                                                                                                                                                                                                                                                                                            | whole numbers; `Seconds`, `Minutes` and `Hours` are floating point. A timer of the kernel: see "Timers" in section 3 |
+| `unicode/utf8`              | `utf8.RuneLen`, `utf8.ValidRune`, `utf8.RuneStart`, `utf8.FullRune`, `utf8.DecodeRune`, `utf8.DecodeRuneInString`, `utf8.EncodeRune`, `utf8.RuneCount`, `utf8.RuneCountInString`, `utf8.Valid`, `utf8.ValidString`                                                                                                                                                                                                                                                                                                                                                  | see "Packages that are written again" below                                                                          |
+| `net/netip`                 | `netip.AddrFrom4`, `netip.AddrFrom16`, `netip.IPv4Unspecified`, `netip.IPv6Unspecified`, `netip.IPv6Loopback`, `netip.IPv6LinkLocalAllNodes`, `netip.PrefixFrom`, `netip.AddrPortFrom`                                                                                                                                                                                                                                                                                                                                                                              | no zones, no text; see "Packages that are written again" below                                                       |
+| `net/netip`                 | the type `netip.Addr` with its methods `IsValid`, `Is4`, `Is6`, `Is4In6`, `BitLen`, `Unmap`, `As4`, `As16`, `Compare`, `Less`, `Next`, `Prev`, `Prefix`, `IsUnspecified`, `IsLoopback`, `IsMulticast`, `IsPrivate`, `IsGlobalUnicast`, `IsLinkLocalUnicast`, `IsLinkLocalMulticast`, `IsInterfaceLocalMulticast`                                                                                                                                                                                                                                                    | a key or a value in a map, and a package-level variable                                                              |
+| `net/netip`                 | the type `netip.Prefix` with its methods `Addr`, `Bits`, `IsValid`, `IsSingleIP`, `Masked`, `Contains`, `Overlaps`; the type `netip.AddrPort` with `Addr`, `Port`, `IsValid`, `Compare`                                                                                                                                                                                                                                                                                                                                                                             |                                                                                                                      |
 
 What people reach for and do not find, and what to write instead:
 
@@ -1820,6 +1881,44 @@ What people reach for and do not find, and what to write instead:
 | `errors.As`, `fmt.Errorf`, `err.Error()`                                                                                                 | an error is nil or a number: compare it with `==` or `errors.Is`                                                                                   |
 | `math` functions, `float64`                                                                                                              | nothing: BPF has no floating point                                                                                                                 |
 | `sync.RWMutex`, `sync.Once`, `sync.WaitGroup`, a `sync.Mutex` in a variable                                                              | a `sync.Mutex` in a map value, `sync/atomic`, or a per-CPU map                                                                                     |
+
+### Packages that are written again
+
+`unicode/utf8` and `net/netip` are not things the compiler emits itself. For each there is a package of the
+same name under `klib/` in this module, written in the Go that compiles to BPF, and a call of `utf8.DecodeRune`
+is compiled as a call of the function of that name there: they are libraries, see "Libraries" in section 6.
+You import the standard package, and as plain Go your code runs with the standard library's own.
+
+**unicode/utf8.** What is in the table gives what the standard library gives, for bytes that are not UTF-8
+too. `RuneCount` and `Valid` are loops over all of the text: in the kinds of program where a `range` loop is
+compiled to the kernel's iterator (section 4) that is any length, in the others the verifier follows every
+byte and long text is too much for it. There is no `range` over a string yet, and nothing that makes a string.
+
+**net/netip.** A `netip.Addr` is 24 bytes, a `netip.Prefix` and a `netip.AddrPort` 32, and in a kernel program
+they are plain values: a key or a value of a map, a field of a struct that is one, a package-level variable.
+
+```go
+var seen = make(map[netip.Addr]uint64, 4096)
+
+src := netip.AddrFrom4([4]byte(pkt[26:30]))
+if !src.IsPrivate() {
+	seen[src]++
+}
+```
+
+- `[4]byte(pkt[26:30])` and `[16]byte(…)`, the conversion of a slice to an array, is how the bytes of the
+  packet become an address.
+- In Go an `Addr` ends in a pointer; in the kernel that word is a number that says IPv4 or IPv6. Package `rt`
+  turns one into the other wherever a value goes to the kernel or comes from it, so `objs.Seen.Get(addr)`,
+  `Put` and `All` take and give ordinary `netip.Addr`s, also inside structs.
+- There are no zones (`fe80::1%eth0`): an address that has one loses it on the way to the kernel.
+- Nothing with text is there: `ParseAddr`, `String`, `MustParseAddr`. Parse in userland and put the address
+  in a map or a variable. A package-level variable cannot be initialised with an address, as that is a call
+  of a function; set it from userland with `objs.Local.Store(…)`.
+- **Mind the stack.** Every function that is given an `Addr` has a copy of it, and BPF has 512 bytes of stack
+  for a whole chain of calls. A function that juggles several addresses and prefixes and then calls two
+  levels down is over it, and the kernel says `combined stack size of N calls is … Too large`. Keep such
+  functions small, and pass `*netip.Addr` between your own.
 
 ### Directives
 

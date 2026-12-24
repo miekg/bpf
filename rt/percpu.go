@@ -54,7 +54,7 @@ func (m *PerCPUMap[K, V]) buffers() [][]byte {
 func decode[V any](raw [][]byte) []V {
 	vals := make([]V, len(raw))
 	for i := range raw {
-		copy(bytesOf(&vals[i]), raw[i])
+		fromKernel(raw[i], &vals[i], addrsOf[V]())
 	}
 	return vals
 }
@@ -62,7 +62,7 @@ func decode[V any](raw [][]byte) []V {
 // Get returns the values stored for k, one per CPU.
 func (m *PerCPUMap[K, V]) Get(k K) (vals []V, ok bool) {
 	raw := m.buffers()
-	if err := m.m.Lookup(bytesOf(&k), raw); err != nil {
+	if err := m.m.Lookup(out(&k), raw); err != nil {
 		return nil, false
 	}
 	return decode[V](raw), true
@@ -75,14 +75,14 @@ func (m *PerCPUMap[K, V]) Put(k K, vals []V) error {
 	}
 	raw := make([][]byte, len(vals))
 	for i := range vals {
-		raw[i] = bytesOf(&vals[i])
+		raw[i] = out(&vals[i])
 	}
-	return m.m.Put(bytesOf(&k), raw)
+	return m.m.Put(out(&k), raw)
 }
 
 // Delete removes k on all CPUs. A missing key is not an error.
 func (m *PerCPUMap[K, V]) Delete(k K) error {
-	err := m.m.Delete(bytesOf(&k))
+	err := m.m.Delete(out(&k))
 	if errors.Is(err, ebpf.ErrKeyNotExist) {
 		return nil
 	}
@@ -94,8 +94,10 @@ func (m *PerCPUMap[K, V]) All() iter.Seq2[K, []V] {
 	return func(yield func(K, []V) bool) {
 		var k K
 		raw := m.buffers()
+		kb, kdone := in(&k)
 		it := m.m.Iterate()
-		for it.Next(bytesOf(&k), raw) {
+		for it.Next(kb, raw) {
+			kdone()
 			if !yield(k, decode[V](raw)) {
 				return
 			}

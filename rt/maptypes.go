@@ -27,17 +27,21 @@ func NewQueue[T any](m *ebpf.Map) *Queue[T] {
 func (q *Queue[T]) Raw() *ebpf.Map { return q.m }
 
 // Push puts v in. It fails when the queue is full.
-func (q *Queue[T]) Push(v T) error { return q.m.Put(nil, bytesOf(&v)) }
+func (q *Queue[T]) Push(v T) error { return q.m.Put(nil, out(&v)) }
 
 // Pop takes the next value out. ok is false when there is none.
 func (q *Queue[T]) Pop() (v T, ok bool) {
-	err := q.m.LookupAndDelete(nil, bytesOf(&v))
+	buf, done := in(&v)
+	err := q.m.LookupAndDelete(nil, buf)
+	done()
 	return v, err == nil
 }
 
 // Peek returns the next value and leaves it in.
 func (q *Queue[T]) Peek() (v T, ok bool) {
-	err := q.m.Lookup(nil, bytesOf(&v))
+	buf, done := in(&v)
+	err := q.m.Lookup(nil, buf)
+	done()
 	return v, err == nil
 }
 
@@ -59,10 +63,10 @@ func NewBloom[K any](m *ebpf.Map) *Bloom[K] {
 func (b *Bloom[K]) Raw() *ebpf.Map { return b.m }
 
 // Add puts k in the set.
-func (b *Bloom[K]) Add(k K) error { return b.m.Put(nil, bytesOf(&k)) }
+func (b *Bloom[K]) Add(k K) error { return b.m.Put(nil, out(&k)) }
 
 // Has reports whether k may be in the set. False is certain; true can be wrong.
-func (b *Bloom[K]) Has(k K) bool { return b.m.Lookup(nil, bytesOf(&k)) == nil }
+func (b *Bloom[K]) Has(k K) bool { return b.m.Lookup(nil, out(&k)) == nil }
 
 // MapOfMaps is the userland view of a kernel-side map[K]map[IK]IV. The kernel side reads and writes the
 // maps in it; putting them there and taking them out is done from here.
@@ -94,7 +98,7 @@ func (m *MapOfMaps[K, IK, IV]) New(k K, size int) (*Map[IK, IV], error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := m.m.Put(bytesOf(&k), in); err != nil {
+	if err := m.m.Put(out(&k), in); err != nil {
 		in.Close()
 		return nil, err
 	}
@@ -103,13 +107,13 @@ func (m *MapOfMaps[K, IK, IV]) New(k K, size int) (*Map[IK, IV], error) {
 
 // Put stores an existing map for k.
 func (m *MapOfMaps[K, IK, IV]) Put(k K, in *Map[IK, IV]) error {
-	return m.m.Put(bytesOf(&k), in.Raw())
+	return m.m.Put(out(&k), in.Raw())
 }
 
 // Get returns the map stored for k. Close it with Raw().Close() when done with it.
 func (m *MapOfMaps[K, IK, IV]) Get(k K) (*Map[IK, IV], bool) {
 	var in *ebpf.Map
-	if err := m.m.Lookup(bytesOf(&k), &in); err != nil {
+	if err := m.m.Lookup(out(&k), &in); err != nil {
 		return nil, false
 	}
 	return NewMap[IK, IV](in), true
@@ -117,7 +121,7 @@ func (m *MapOfMaps[K, IK, IV]) Get(k K) (*Map[IK, IV], bool) {
 
 // Delete takes the map for k out. A missing key is not an error.
 func (m *MapOfMaps[K, IK, IV]) Delete(k K) error {
-	err := m.m.Delete(bytesOf(&k))
+	err := m.m.Delete(out(&k))
 	if errors.Is(err, ebpf.ErrKeyNotExist) {
 		return nil
 	}

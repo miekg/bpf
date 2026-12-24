@@ -558,10 +558,22 @@ func funcName(f *ssa.Function) string {
 			t = p.Elem()
 		}
 		if n, ok := t.(*types.Named); ok {
-			return n.Obj().Name() + "." + f.Name()
+			return libName(f) + n.Obj().Name() + "." + f.Name()
 		}
 	}
-	return f.Name()
+	return libName(f) + f.Name()
+}
+
+// libName is the name of the package of f and a dot, if f is a function of
+// a library.
+func libName(f *ssa.Function) string {
+	if o := f.Origin(); o != nil {
+		f = o
+	}
+	if f.Pkg != nil && mainPkg != nil && f.Pkg != mainPkg && f.Parent() == nil {
+		return f.Pkg.Pkg.Name() + "."
+	}
+	return ""
 }
 
 func (g *fgen) call(v *ssa.Call) {
