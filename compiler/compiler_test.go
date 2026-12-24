@@ -48,8 +48,8 @@ import (
 	"github.com/miekg/bpf/internal/tests/global"
 	"github.com/miekg/bpf/internal/tests/ifaces"
 	"github.com/miekg/bpf/internal/tests/ips"
+	"github.com/miekg/bpf/internal/tests/klib"
 	"github.com/miekg/bpf/internal/tests/lang"
-	"github.com/miekg/bpf/internal/tests/lib"
 	"github.com/miekg/bpf/internal/tests/loops"
 	"github.com/miekg/bpf/internal/tests/maps"
 	"github.com/miekg/bpf/internal/tests/maptypes"
@@ -661,7 +661,7 @@ func TestLibrary(t *testing.T) {
 			t.Fatal(err)
 		}
 		ctx := bpf.NewXDP(bytes.Clone(p))
-		want := lib.Run(ctx)
+		want := klib.Run(ctx)
 		if got != want || !bytes.Equal(out, ctx.Packet()) {
 			t.Fatalf("packet %x:\nkernel returned %#x and %x\nGo     returned %#x and %x", p, got, out, want, ctx.Packet())
 		}
