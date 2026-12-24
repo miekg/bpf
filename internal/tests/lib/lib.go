@@ -5,7 +5,7 @@ package lib
 
 import (
 	"github.com/miekg/bpf"
-	"github.com/miekg/bpf/pkt"
+	"github.com/miekg/bpf/klib/pkt"
 )
 
 var scratch [64]byte

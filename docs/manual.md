@@ -1001,7 +1001,7 @@ the equivalents of `ntohs` and `ntohl`.
 
 ### Package pkt
 
-What most programs that look at packets start with is in package `github.com/miekg/bpf/pkt`: the headers
+What most programs that look at packets start with is in package `github.com/miekg/bpf/klib/pkt`: the headers
 `pkt.Ethernet`, `pkt.IPv4`, `pkt.IPv6` and `pkt.UDP` with their lengths and numbers, `pkt.Htons`, and
 
 | Function                                  | What it does                                                                                        |
@@ -1140,6 +1140,7 @@ func ext(path string) string {         // strings are passed and returned like s
   ```
 
   Text that does not fit is cut off. It needs Linux 5.13.
+
 - `bpf.CString(b)` is `b` up to its first zero byte: the kernel keeps names in fixed-size arrays padded with
   zeros.
 - **`string(b)` does not copy.** The string is `b`'s memory under another type; if `b` changes later, so does
@@ -1368,19 +1369,19 @@ nothing in the loop that can panic.
 
 ### Does not work, and what to do instead
 
-| Go                                                                             | Instead                                                                                                         |
-| ------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------- |
-| strings in structs, maps and variables; `+` on strings; `[]byte(s)`            | a fixed-size byte array, and strings of it                                                                      |
-| `append`, `make([]T, n)` with a variable `n`, slices stored in structs or maps | a fixed-size array, and slices of it                                                                            |
-| local maps and channels                                                        | package-level ones                                                                                              |
-| `len(m)`                                                                       | count in a `range` over the map, or in userland                                                                 |
+| Go                                                                              | Instead                                                                                                         |
+| ------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| strings in structs, maps and variables; `+` on strings; `[]byte(s)`             | a fixed-size byte array, and strings of it                                                                      |
+| `append`, `make([]T, n)` with a variable `n`, slices stored in structs or maps  | a fixed-size array, and slices of it                                                                            |
+| local maps and channels                                                         | package-level ones                                                                                              |
+| `len(m)`                                                                        | count in a `range` over the map, or in userland                                                                 |
 | a function that is stored in a struct or a map, returned, or chosen at run time | pass it as an argument; see "Functions as arguments". An array of programs is the exception: section 3          |
-| `defer` in a loop                                                              | see "defer" below                                                                                               |
-| goroutines, a receive that waits, `select` with more than one case             | none: a program runs to completion. A `//bpf:queue` channel can be received from in a `select` with a `default` |
-| a struct in an interface, an interface in a map, error types of your own       | a pointer in the interface; see "Interfaces" and "Errors" below                                                 |
-| floating point                                                                 | integers                                                                                                        |
-| recursion                                                                      | a bounded loop                                                                                                  |
-| `time`, `fmt`, `errors`, the rest of the standard library                      | the helpers in package `bpf`                                                                                    |
+| `defer` in a loop                                                               | see "defer" below                                                                                               |
+| goroutines, a receive that waits, `select` with more than one case              | none: a program runs to completion. A `//bpf:queue` channel can be received from in a `select` with a `default` |
+| a struct in an interface, an interface in a map, error types of your own        | a pointer in the interface; see "Interfaces" and "Errors" below                                                 |
+| floating point                                                                  | integers                                                                                                        |
+| recursion                                                                       | a bounded loop                                                                                                  |
+| `time`, `fmt`, `errors`, the rest of the standard library                       | the helpers in package `bpf`                                                                                    |
 
 Each of these is reported at compile time with its source position.
 
@@ -1487,7 +1488,7 @@ function in one place and another elsewhere. Functions cannot be returned.
 
 - `f == nil` and `f != nil` work, and are decided when compiling. Calling `nil` is a panic.
 - Named function types (`type visitor func(byte) bool`) and generic functions (`func reduce[T any](xs []T,
-  acc T, f func(T, T) T) T`) work.
+acc T, f func(T, T) T) T`) work.
 - `defer f()` works on a parameter.
 - A function that is given functions is treated as one that may panic, since what it is given may.
 - Every function a function is given is another copy of it in the program. A helper that many callers give
@@ -1544,7 +1545,7 @@ parameter in tracepoint, `tp_btf`, `fentry`, `fexit` and `lsm` programs needs Li
 ### Libraries
 
 Kernel code can be in more than one package. A program can call the functions of the packages it imports
-that are in its own module, and of the ones below `github.com/miekg/bpf/`, such as `pkt`: they are compiled
+that are in its own module, and of the ones below `github.com/miekg/bpf/klib/`, such as `klib/pkt`: they are compiled
 into the program like its own functions, and only the ones that are called.
 
 ```go
@@ -1660,7 +1661,7 @@ comparisons too. With two or three types that is cheap; it is not a way to have 
 - **A function cannot return an interface that holds the address of a local variable of its caller**, such as
   one of its parameters handed back: the kernel does not let a function leave a pointer to the stack in
   another function's frame, and the program is rejected when it is loaded (`cannot spill pointers to stack
-  into stack frame of the caller`). The address of a package-level variable or of a map value, and integers,
+into stack frame of the caller`). The address of a package-level variable or of a map value, and integers,
   can be returned.
 - `==` and `!=` work, with `nil` and between two interface values. A method call on a nil interface, and
   `x.(T)` without the `ok` when it is not a `T`, are panics.
@@ -1884,7 +1885,7 @@ What people reach for and do not find, and what to write instead:
 ### Packages that are written again
 
 `unicode/utf8` and `net/netip` are not things the compiler emits itself. For each there is a package of the
-same name under `std/` in this module, written in the Go that compiles to BPF, and a call of `utf8.DecodeRune`
+same name under `klib/` in this module, written in the Go that compiles to BPF, and a call of `utf8.DecodeRune`
 is compiled as a call of the function of that name there: they are libraries, see "Libraries" in section 6.
 You import the standard package, and as plain Go your code runs with the standard library's own.
 

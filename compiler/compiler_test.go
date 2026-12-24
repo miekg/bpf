@@ -637,7 +637,7 @@ func TestIfaces(t *testing.T) {
 // package pkt, and runs it in the kernel and as plain Go on UDP datagrams
 // over IPv4 and IPv6, and on what is not one.
 func TestLibrary(t *testing.T) {
-	_, coll := load(t, "../internal/tests/lib")
+	_, coll := load(t, "../internal/tests/klib")
 	rng := rand.New(rand.NewSource(15))
 	results := map[uint32]bool{}
 	udps := 0
@@ -676,7 +676,7 @@ func TestLibrary(t *testing.T) {
 }
 
 // TestUTF8 runs a program that uses unicode/utf8, which the compiler takes
-// from std/utf8, in the kernel and as plain Go with the standard library's
+// from klib/utf8, in the kernel and as plain Go with the standard library's
 // own, on text that is mostly but not quite UTF-8.
 func TestUTF8(t *testing.T) {
 	_, coll := load(t, "../internal/tests/utf")
@@ -714,7 +714,7 @@ func TestUTF8(t *testing.T) {
 }
 
 // TestNetip runs a program that uses net/netip, which the compiler takes
-// from std/netip, in the kernel and as plain Go with the standard library's
+// from klib/netip, in the kernel and as plain Go with the standard library's
 // own. Then it reads the maps the kernel filled, with addresses as keys,
 // through package rt, and compares them with the ones Go filled.
 func TestNetip(t *testing.T) {
@@ -3150,10 +3150,10 @@ func TestStdlibDocumented(t *testing.T) {
 		t.Errorf("only %d functions of the standard library found in the compiler", n)
 	}
 
-	// And the packages that are written again under std/: what is
+	// And the packages that are written again under klib/: what is
 	// exported there is what works.
 	for _, pkg := range []string{"utf8", "netip"} {
-		parsed, err := parser.ParseDir(token.NewFileSet(), "../std/"+pkg, func(fi os.FileInfo) bool { return !strings.HasSuffix(fi.Name(), "_test.go") }, 0)
+		parsed, err := parser.ParseDir(token.NewFileSet(), "../klib/"+pkg, func(fi os.FileInfo) bool { return !strings.HasSuffix(fi.Name(), "_test.go") }, 0)
 		must(t, err)
 		m := 0
 		for _, file := range parsed[pkg].Files {
@@ -3170,14 +3170,14 @@ func TestStdlibDocumented(t *testing.T) {
 				for where, list := range lists {
 					for _, name := range want {
 						if where == "manual" && !strings.Contains(list, "`"+name+"`") || where == "website" && !strings.Contains(list, ">"+name+"<") {
-							t.Errorf("std/%s has %s, but the %s's list of the standard library does not mention %s", pkg, strings.Join(want, "."), where, name)
+							t.Errorf("klib/%s has %s, but the %s's list of the standard library does not mention %s", pkg, strings.Join(want, "."), where, name)
 						}
 					}
 				}
 			}
 		}
 		if m < 10 {
-			t.Errorf("only %d functions found in std/%s", m, pkg)
+			t.Errorf("only %d functions found in klib/%s", m, pkg)
 		}
 	}
 }

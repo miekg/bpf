@@ -13,7 +13,7 @@ import (
 // last word is a pointer in Go, to what says whether the address is IPv4 or
 // IPv6 and holds the zone. A kernel program has no such pointer: there the
 // word is 0 for the Addr that is no address, 1 for IPv4 and 2 for IPv6 (see
-// std/netip). So wherever a value goes to the kernel or comes from it, the
+// klib/netip). So wherever a value goes to the kernel or comes from it, the
 // addresses in it are turned from the one into the other. A zone does not
 // make it to the kernel.
 
@@ -40,8 +40,8 @@ func addrsOf[T any]() []uintptr {
 		case t == addrType:
 			offs = append(offs, base)
 		case t.Kind() == reflect.Struct:
-			for i := range t.NumField() {
-				walk(t.Field(i).Type, base+t.Field(i).Offset)
+			for field := range t.Fields() {
+				walk(field.Type, base+field.Offset)
 			}
 		case t.Kind() == reflect.Array:
 			for i := range t.Len() {

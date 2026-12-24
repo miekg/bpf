@@ -11,7 +11,7 @@ import (
 // Most of what works of the standard library is something the compiler
 // emits itself, an intrinsic. A package of many small functions is better
 // written in Go: so for the packages below there is one of the same name
-// under std/ in this module, and a call of a function or method of the
+// under klib/ in this module, and a call of a function or method of the
 // standard one is compiled as a call of the one of that name there. Those
 // packages are libraries (see libraries in compiler.go), loaded whenever
 // the package they stand in for is imported.
@@ -19,15 +19,15 @@ import (
 // The types have to be laid out alike, since values go from one to the
 // other as they are. For unicode/utf8 there are none. net/netip.Addr has a
 // pointer in it in the standard library, where here it has a number: see
-// std/netip.
+// klib/netip.
 var stdShims = map[string]string{
-	"unicode/utf8": BPFPkg + "/std/utf8",
-	"net/netip":    BPFPkg + "/std/netip",
+	"unicode/utf8": BPFPkg + "/klib/utf8",
+	"net/netip":    BPFPkg + "/klib/netip",
 }
 
 // isNetip reports whether t is one of the types of net/netip: values
 // without a pointer in a kernel program, whatever their fields say. The
-// word that is a pointer in Go is a number there (std/netip).
+// word that is a pointer in Go is a number there (klib/netip).
 func isNetip(t types.Type) bool {
 	n, ok := t.(*types.Named)
 	if !ok || n.Obj().Pkg() == nil || n.Obj().Pkg().Path() != "net/netip" {
