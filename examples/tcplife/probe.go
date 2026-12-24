@@ -3,7 +3,9 @@
 package main
 
 import (
+	"encoding/binary"
 	"math/bits"
+	"net/netip"
 	"sync/atomic"
 
 	"github.com/miekg/bpf"
@@ -26,18 +28,39 @@ var (
 	lost   uint64 // events dropped because userland was too slow
 )
 
-func key(ctx *bpf.SockOps) Conn {
-	c := Conn{
-		Family:     ctx.Family,
-		LocalPort:  ctx.LocalPort,
-		RemotePort: bits.ReverseBytes32(ctx.RemotePort), // the kernel has it in network byte order
+// The kernel has an address as 32 bit numbers that hold its bytes in the
+// order they are sent. addr4 and addr6 make a netip.Addr of them.
+func addr4(w uint32) netip.Addr {
+	var b [4]byte
+	binary.NativeEndian.PutUint32(b[:], w)
+	return netip.AddrFrom4(b)
+}
+
+func addr6(w *[4]uint32) netip.Addr {
+	var b [16]byte
+	for i := range w {
+		binary.NativeEndian.PutUint32(b[4*i:], w[i])
 	}
-	if c.Family == afInet {
-		c.Local[0], c.Remote[0] = ctx.LocalIP4, ctx.RemoteIP4
-	} else {
-		c.Local, c.Remote = ctx.LocalIP6, ctx.RemoteIP6
+	return netip.AddrFrom16(b)
+}
+
+// key fills in the two ends of the connection. Addresses are 24 bytes and
+// the stack of a BPF program is 512 for all the functions that are in a
+// call at once, so they are made where they go and not kept in between.
+func key(ctx *bpf.SockOps, c *Conn) {
+	// The kernel has the remote port in network byte order.
+	lport, rport := uint16(ctx.LocalPort), uint16(bits.ReverseBytes32(ctx.RemotePort))
+	if ctx.Family == afInet {
+		c.Local = netip.AddrPortFrom(addr4(ctx.LocalIP4), lport)
+		c.Remote = netip.AddrPortFrom(addr4(ctx.RemoteIP4), rport)
+		return
 	}
-	return c
+	// Copies: the kernel does not let a pointer into the context be
+	// passed on.
+	w := ctx.LocalIP6
+	c.Local = netip.AddrPortFrom(addr6(&w), lport)
+	w = ctx.RemoteIP6
+	c.Remote = netip.AddrPortFrom(addr6(&w), rport)
 }
 
 // A sockops program runs at the events in the life of every TCP connection
@@ -45,9 +68,11 @@ func key(ctx *bpf.SockOps) Conn {
 //
 //bpf:sockops
 func life(ctx *bpf.SockOps) int {
+	var ev Event
 	switch ctx.Op {
 	case bpf.SockOpsActiveEstablished, bpf.SockOpsPassiveEstablished:
-		born[key(ctx)] = bpf.KtimeGetNs()
+		key(ctx, &ev.Conn)
+		born[ev.Conn] = bpf.KtimeGetNs()
 		// State changes are only reported for connections that ask.
 		ctx.SetCallbacks(bpf.SockOpsStateFlag)
 
@@ -55,18 +80,14 @@ func life(ctx *bpf.SockOps) int {
 		if ctx.Args[1] != tcpClose { // Args[0] is the old state, Args[1] the new
 			return 1
 		}
-		c := key(ctx)
-		start, ok := born[c]
+		key(ctx, &ev.Conn)
+		start, ok := born[ev.Conn]
 		if !ok {
 			return 1
 		}
-		delete(born, c)
-		ev := Event{
-			Conn:     c,
-			Sent:     ctx.BytesAcked,
-			Received: ctx.BytesReceived,
-			Ns:       bpf.KtimeGetNs() - start,
-		}
+		delete(born, ev.Conn)
+		ev.Sent, ev.Received = ctx.BytesAcked, ctx.BytesReceived
+		ev.Ns = bpf.KtimeGetNs() - start
 		select {
 		case events <- ev:
 		default:

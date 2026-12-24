@@ -8,27 +8,12 @@ package main
 //go:generate go run github.com/miekg/bpf/cmd/go2bpf
 
 import (
-	"encoding/binary"
 	"fmt"
 	"log"
-	"net/netip"
 	"os"
 	"os/signal"
 	"time"
 )
-
-// addr turns an address as the kernel has it into one that prints.
-func addr(family uint32, a [4]uint32, port uint32) netip.AddrPort {
-	var b [16]byte
-	for i, w := range a {
-		binary.NativeEndian.PutUint32(b[4*i:], w)
-	}
-	ip := netip.AddrFrom16(b)
-	if family == 2 {
-		ip = netip.AddrFrom4([4]byte(b[:4]))
-	}
-	return netip.AddrPortFrom(ip, uint16(port))
-}
 
 func main() {
 	cgroup := "/sys/fs/cgroup"
@@ -55,7 +40,7 @@ func main() {
 		select {
 		case ev := <-objs.Events:
 			fmt.Printf("%-28s %-28s %10d %10d %12s\n",
-				addr(ev.Family, ev.Local, ev.LocalPort), addr(ev.Family, ev.Remote, ev.RemotePort),
+				ev.Local, ev.Remote,
 				ev.Sent, ev.Received, time.Duration(ev.Ns).Round(time.Microsecond))
 		case <-stop:
 			if n := objs.Lost.Load(); n > 0 {

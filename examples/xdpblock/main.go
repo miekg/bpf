@@ -38,12 +38,15 @@ func main() {
 		if err != nil {
 			log.Fatal(err)
 		}
+		// An IPv4 address is one, however it was written: the kernel
+		// side makes an IPv4 address of an IPv4 packet.
+		ip = ip.Unmap()
 		// In the table first: a packet that the filter says "probably"
 		// about must find it there.
-		if err := objs.Blocked.Put(Addr(ip.As16()), 0); err != nil {
+		if err := objs.Blocked.Put(ip, 0); err != nil {
 			log.Fatal(err)
 		}
-		if err := objs.Maybe.Add(Addr(ip.As16())); err != nil {
+		if err := objs.Maybe.Add(ip); err != nil {
 			log.Fatal(err)
 		}
 	}
@@ -63,7 +66,7 @@ func main() {
 		case <-tick.C:
 			fmt.Printf("--- %s\n", iface.Name)
 			for a, n := range objs.Blocked.All() {
-				fmt.Printf("%-40s %10d packets dropped\n", netip.AddrFrom16(a).Unmap(), n)
+				fmt.Printf("%-40s %10d packets dropped\n", a, n)
 			}
 		case <-stop:
 			return

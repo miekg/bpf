@@ -3,22 +3,28 @@
 package main
 
 import (
-	"encoding/binary"
 	"sync/atomic"
+	"unsafe"
 
 	"github.com/miekg/bpf"
+	"github.com/miekg/bpf/klib/pkt"
 )
 
 var packets = make(map[Proto]*Counter, 256)
 
 //bpf:xdp
 func count(ctx *bpf.XDP) int {
-	pkt := ctx.Packet()
-	size := uint64(len(pkt))
+	p := ctx.Packet()
+	size := uint64(len(p))
+	if len(p) < pkt.EthernetLen {
+		return bpf.XDPPass
+	}
 
-	key := Proto{EtherType: binary.BigEndian.Uint16(pkt[12:14])}
-	if key.EtherType == 0x0800 { // IPv4
-		key.IPProto = pkt[23]
+	// The headers are structs of package pkt, laid over the packet.
+	eth := (*pkt.Ethernet)(unsafe.Pointer(&p[0]))
+	key := Proto{EtherType: pkt.Htons(eth.Proto)}
+	if key.EtherType == pkt.EtherIPv4 && len(p) >= pkt.EthernetLen+pkt.IPv4Len {
+		key.IPProto = (*pkt.IPv4)(unsafe.Pointer(&p[pkt.EthernetLen])).Proto
 	}
 
 	c := packets[key]

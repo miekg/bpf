@@ -1,13 +1,12 @@
 package main
 
-// Conn names one end of a TCP connection. The types here are declared in a
-// file without a build tag because both sides use them.
+import "net/netip"
+
+// Conn names a TCP connection by its two ends. The types here are declared
+// in a file without a build tag because both sides use them, the addresses
+// included: a netip.AddrPort is the same value in the kernel and here.
 type Conn struct {
-	Family     uint32 // 2 for IPv4, 10 for IPv6
-	LocalPort  uint32
-	RemotePort uint32
-	Local      [4]uint32 // the address as the kernel has it; IPv4 uses the first word
-	Remote     [4]uint32
+	Local, Remote netip.AddrPort
 }
 
 // Event is what the kernel sends when a connection closes.
