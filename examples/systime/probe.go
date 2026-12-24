@@ -10,6 +10,14 @@ import (
 
 // task lists the fields of the kernel's task_struct used below.
 //
+// go2bpf writes the struct, from the type information of the kernel it runs
+// on, with
+//
+//	go2bpf -kernel task_struct:group_leader
+//
+// as TaskStruct with a field GroupLeader. Here they are task and Leader, and
+// the tag says that Leader is the kernel's group_leader.
+//
 //bpf:kernel task_struct
 type task struct {
 	Leader *task `bpf:"group_leader"` // the thread that started the process

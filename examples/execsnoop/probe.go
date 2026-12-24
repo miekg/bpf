@@ -11,6 +11,13 @@ import (
 // task lists the fields of the kernel's task_struct used below. Their
 // offsets are taken from the running kernel when the program is loaded.
 //
+// go2bpf writes the struct, from the type information of the kernel it runs
+// on, with
+//
+//	go2bpf -kernel task_struct:tgid,real_parent
+//
+// as TaskStruct, which is task here.
+//
 //bpf:kernel task_struct
 type task struct {
 	Tgid       int32

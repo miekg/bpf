@@ -4,6 +4,17 @@ package main
 
 import "github.com/miekg/bpf"
 
+// The way from a file to its name goes through four structs of the kernel:
+// file, path, dentry and qstr. go2bpf writes all four, from the type
+// information of the kernel it runs on, with
+//
+//	go2bpf -kernel file:f_path path:dentry dentry:d_name qstr:name
+//
+// naming a struct for every pointer that is to be followed. What is below
+// is that with shorter names, a tag where a field got another name, and the
+// name in qstr as a pointer to bytes, which is what %s wants, where go2bpf
+// writes a pointer it knows no more of as a uint64.
+
 //bpf:kernel file
 type file struct {
 	Path path `bpf:"f_path"`

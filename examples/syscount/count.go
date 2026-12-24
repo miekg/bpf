@@ -10,6 +10,13 @@ import (
 
 // task lists the fields of the kernel's task_struct used below.
 //
+// go2bpf writes the struct, from the type information of the kernel it runs
+// on, with
+//
+//	go2bpf -kernel task_struct:tgid,comm
+//
+// as TaskStruct, which is task here.
+//
 //bpf:kernel task_struct
 type task struct {
 	Tgid int32
