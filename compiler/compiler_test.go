@@ -23,6 +23,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -69,11 +70,23 @@ import (
 	"golang.org/x/tools/go/packages"
 )
 
+// compiled keeps what Compile gave for a directory. A package is compiled
+// for its own test, for the generated code and for the object file, and
+// every time is a run of the go command to list its packages, which is most
+// of what these tests wait for.
+var compiled sync.Map // directory to func() (*Result, error)
+
+// compileOnce is Compile, which is done once for a directory.
+func compileOnce(dir string) (*Result, error) {
+	f, _ := compiled.LoadOrStore(dir, sync.OnceValues(func() (*Result, error) { return Compile(dir) }))
+	return f.(func() (*Result, error))()
+}
+
 // load compiles the package in dir and loads it into the kernel, which runs
 // the verifier over every program.
 func load(t *testing.T, dir string) (*Result, *ebpf.Collection) {
 	t.Helper()
-	r, err := Compile(dir)
+	r, err := compileOnce(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1642,7 +1655,7 @@ func TestFentry(t *testing.T) {
 	if _, err := os.Stat("/sys/kernel/btf/vmlinux"); err != nil {
 		t.Skip("the kernel does not expose its type information")
 	}
-	r, err := Compile("../internal/tests/fentry")
+	r, err := compileOnce("../internal/tests/fentry")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1908,7 +1921,7 @@ func TestGeneratedCode(t *testing.T) {
 		if filepath.Base(dir) == "bad" {
 			continue
 		}
-		r, err := Compile(dir)
+		r, err := compileOnce(dir)
 		if err != nil {
 			if strings.Contains(err.Error(), "build constraints exclude all Go files") {
 				continue // a package for another architecture
@@ -2134,7 +2147,7 @@ func TestLSM(t *testing.T) {
 	if _, err := os.Stat("/sys/kernel/btf/vmlinux"); err != nil {
 		t.Skip("the kernel does not expose its type information")
 	}
-	r, err := Compile("../internal/tests/lsm")
+	r, err := compileOnce("../internal/tests/lsm")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2498,7 +2511,7 @@ func TestGlobal(t *testing.T) {
 }
 
 func TestQueuePushCopy(t *testing.T) {
-	r, err := Compile("../internal/tests/moremaps")
+	r, err := compileOnce("../internal/tests/moremaps")
 	must(t, err)
 	for _, p := range r.Progs {
 		if p.Name != "Lifo" {
@@ -2998,7 +3011,7 @@ func TestELF(t *testing.T) {
 				// Kinds of program that not every machine lets a test
 				// load: the object file is still made and read.
 				var err error
-				r, err = Compile(dir)
+				r, err = compileOnce(dir)
 				must(t, err)
 				direct = &ebpf.Collection{}
 			} else {

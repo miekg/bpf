@@ -37,7 +37,7 @@ jobs:
       matrix:
         kernel: ["6.12", "7.3"]
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -50,4 +50,4 @@ jobs:
       - name: Test on Linux ${{ matrix.kernel }}
         env:
           CGO_ENABLED: 0
-        run: vimto -sudo -memory size=2G -kernel ghcr.io/cilium/ci-kernels:${{ matrix.kernel }} -- go test -count 1 -v ./compiler ./rt
+        run: vimto -sudo -memory size=2G -kernel ghcr.io/cilium/ci-kernels:${{ matrix.kernel }} -- go test -count 1 -timeout 30m -v ./compiler ./rt
