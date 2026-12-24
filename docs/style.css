@@ -60,8 +60,33 @@ footer {
   margin: 0 auto;
   padding: 0 1.5rem;
 }
+/* The bar across the top: the name, and the way out. */
+nav.top {
+  display: flex;
+  align-items: baseline;
+  gap: 1.5rem;
+  max-width: 74rem;
+  margin: 0 auto;
+  padding: 0.9rem 1.5rem;
+  border-bottom: 1px solid var(--rule);
+  font: 0.9rem/1.4 var(--code);
+}
+nav.top .name {
+  margin-right: auto;
+  color: var(--soft);
+}
+nav.top a {
+  color: var(--ink);
+  text-decoration: none;
+  border-bottom: 1px solid var(--rule);
+}
+nav.top a:hover,
+nav.top a:focus-visible {
+  color: var(--go);
+  border-bottom-color: var(--go);
+}
 header {
-  padding-top: 4.5rem;
+  padding-top: 3.5rem;
 }
 h1 {
   font-size: clamp(2.6rem, 7vw, 5rem);

@@ -11,6 +11,11 @@
     <link rel="stylesheet" href="style.css" />
   </head>
   <body>
+    <nav class="top" aria-label="Elsewhere">
+      <span class="name">Go BPF</span>
+      <a href="https://github.com/miekg/bpf">GitHub</a>
+      <a href="https://miek.nl">miek.nl</a>
+    </nav>
     <header>
       <h1>eBPF in Go</h1>
       <blockquote cite="https://miek.nl">
@@ -319,9 +324,9 @@
             <th scope="row">What it can express</th>
             <td>Whatever C the verifier accepts.</td>
             <td>
-              Less. No goroutines, no heap, strings that can be compared but
-              not built. Loops, structs, arrays, slices, maps, channels,
-              interfaces over your own types, functions as arguments,
+              Less. No goroutines, no heap, strings that can be compared but not
+              built. Loops, structs, arrays, slices, maps, channels, interfaces
+              over your own types, functions as arguments,
               <code>defer</code> and function calls work.
             </td>
           </tr>
@@ -348,8 +353,7 @@
         The kernel side can import any package for its constants and types:
         <code>math.MaxUint32</code>, <code>syscall.AF_INET</code> and
         <code>time.Second</code> are numbers by the time the compiler sees them.
-        Of the functions, these exist. Calling anything else is a compile
-        error.
+        Of the functions, these exist. Calling anything else is a compile error.
       </p>
       <table class="std">
         <tbody>
@@ -520,8 +524,8 @@
               <code>netip.IPv6Loopback</code>,
               <code>netip.IPv6LinkLocalAllNodes</code>,
               <code>netip.PrefixFrom</code>, <code>netip.AddrPortFrom</code>;
-              <code>netip.Addr</code>, a plain value that can be a map key,
-              with <code>IsValid</code>, <code>Is4</code>, <code>Is6</code>,
+              <code>netip.Addr</code>, a plain value that can be a map key, with
+              <code>IsValid</code>, <code>Is4</code>, <code>Is6</code>,
               <code>Is4In6</code>, <code>BitLen</code>, <code>Unmap</code>,
               <code>As4</code>, <code>As16</code>, <code>Compare</code>,
               <code>Less</code>, <code>Next</code>, <code>Prev</code>,
@@ -556,18 +560,15 @@
       <h2 id="addresses">Addresses and packets</h2>
       <p>
         <code>net/netip</code> works in the kernel: import it as in any Go
-        program. A <code>netip.Addr</code> is one type for IPv4 and IPv6, and
-        it can be the key of a map. For the packet itself there is this
-        module's
-        <a href="https://github.com/miekg/bpf/tree/main/pkt"
-          ><code>pkt</code></a
+        program. A <code>netip.Addr</code> is one type for IPv4 and IPv6, and it
+        can be the key of a map. For the packet itself there is this module's
+        <a href="https://github.com/miekg/bpf/tree/main/pkt"><code>pkt</code></a
         >, <code>import "github.com/miekg/bpf/pkt"</code>, with the headers of
-        Ethernet, IP and UDP, checksums, and turning a packet round for a
-        reply.
+        Ethernet, IP and UDP, checksums, and turning a packet round for a reply.
       </p>
       <p>
-        Who sends the most, IPv4 and IPv6 in one map, with a network the
-        loader says to leave out:
+        Who sends the most, IPv4 and IPv6 in one map, with a network the loader
+        says to leave out:
       </p>
       <div class="pair">
         <figure class="pane">
@@ -669,9 +670,9 @@
       </div>
       <p>
         A <code>netip.Addr</code> is the same type on both sides, also as the
-        key of a map. There are no zones and nothing with text in the kernel,
-        so <code>ParseAddr</code> and <code>String</code> stay in the loader.
-        The full program is
+        key of a map. There are no zones and nothing with text in the kernel, so
+        <code>ParseAddr</code> and <code>String</code> stay in the loader. The
+        full program is
         <a href="https://github.com/miekg/bpf/tree/main/examples/talkers"
           >examples/talkers</a
         >, and the
