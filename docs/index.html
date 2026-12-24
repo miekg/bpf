@@ -543,16 +543,159 @@
       </table>
       <p>
         Not there: <code>fmt</code> (there is <code>bpf.Printf</code>), anything
-        that makes a new string such as <code>strings.Split</code>,
-        <code>strings.Builder</code> and <code>strconv</code>,
-        <code>sort</code>, <code>errors</code>, <code>time.Now</code> (there is
-        <code>bpf.KtimeGetNs</code>), <code>sync.Mutex</code>, and floating
-        point. The
+        that makes a new string such as <code>strings.Split</code> and
+        <code>strings.Builder</code>, <code>sort</code>,
+        <code>time.Now</code> (there is <code>bpf.KtimeGetNs</code>), and
+        floating point. The
         <a
           href="https://github.com/miekg/bpf/blob/main/docs/manual.md#the-standard-library"
           >manual</a
         >
         says what to write instead.
+      </p>
+
+      <h2 id="klib">Addresses, and the packages under klib</h2>
+      <p>
+        Some packages are not instructions the compiler emits but Go it
+        compiles into your program. They live under
+        <a href="https://github.com/miekg/bpf/tree/main/klib"
+          ><code>klib/</code></a
+        >, and there are two ways they are used.
+      </p>
+      <ul>
+        <li>
+          <strong><code>net/netip</code> and <code>unicode/utf8</code>:
+            import the standard package.</strong>
+          Write <code>import "net/netip"</code>, as in any Go program. The
+          compiler takes the functions from <code>klib/netip</code> and
+          <code>klib/utf8</code>, which are the same thing written in Go that
+          compiles to BPF. Do not import those two yourself: your code would
+          no longer be the Go that runs in a test.
+        </li>
+        <li>
+          <strong><code>klib/pkt</code>: import it by its own name.</strong>
+          <code>import "github.com/miekg/bpf/klib/pkt"</code> gives the
+          headers of Ethernet, IP and UDP, checksums, and turning a packet
+          round for a reply. It has no counterpart in the standard library.
+        </li>
+      </ul>
+      <p>
+        Who sends the most, IPv4 and IPv6 in one map, with a network the
+        loader says to leave out:
+      </p>
+      <div class="pair">
+        <figure class="pane">
+          <figcaption><strong>probe.go</strong> the kernel side</figcaption>
+          <script type="text/plain" class="code" data-lang="go">
+            //go:build bpf
+
+            package main
+
+            import (
+            	"net/netip"
+            	"unsafe"
+
+            	"github.com/miekg/bpf"
+            	"github.com/miekg/bpf/klib/pkt"
+            )
+
+            // One map for IPv4 and IPv6: the key is a netip.Addr.
+            var talkers = make(map[netip.Addr]uint64, 16384)
+
+            // A network that is not counted. The loader sets it.
+            var ignore netip.Prefix
+
+            //bpf:xdp
+            func count(ctx *bpf.XDP) int {
+            	src := source(ctx.Packet())
+            	if src.IsValid() && !ignore.Contains(src) {
+            		talkers[src]++
+            	}
+            	return bpf.XDPPass
+            }
+
+            // source makes an address of the bytes in the packet.
+            func source(p []byte) netip.Addr {
+            	if len(p) < pkt.EthernetLen+pkt.IPv4Len {
+            		return netip.Addr{}
+            	}
+            	switch (*pkt.Ethernet)(unsafe.Pointer(&p[0])).Proto {
+            	case pkt.Htons(pkt.EtherIPv4):
+            		return netip.AddrFrom4([4]byte(p[26:30]))
+            	case pkt.Htons(pkt.EtherIPv6):
+            		if len(p) >= pkt.EthernetLen+pkt.IPv6Len {
+            			return netip.AddrFrom16([16]byte(p[22:38]))
+            		}
+            	}
+            	return netip.Addr{}
+            }
+          </script>
+          <noscript
+            ><p class="nojs">
+              The code is shown with JavaScript; it is also in
+              <a href="https://github.com/miekg/bpf/tree/main/examples/talkers"
+                >examples/talkers</a
+              >.
+            </p></noscript
+          >
+          <div class="tally"></div>
+        </figure>
+        <figure class="pane">
+          <figcaption><strong>main.go</strong> the loader</figcaption>
+          <script type="text/plain" class="code" data-lang="go">
+            //go:build !bpf
+
+            package main
+
+            import (
+            	"fmt"
+            	"log"
+            	"net/netip"
+            )
+
+            func main() {
+            	objs, err := Load()
+            	if err != nil {
+            		log.Fatal(err)
+            	}
+            	defer objs.Close()
+
+            	// Text becomes an address here, where there is a parser.
+            	objs.Ignore.Store(netip.MustParsePrefix("10.0.0.0/8"))
+
+            	// ... attach, wait ...
+
+            	for addr, n := range objs.Talkers.All() {
+            		fmt.Println(addr, n) // 192.0.2.7 12
+            	}
+            }
+          </script>
+          <noscript
+            ><p class="nojs">
+              The code is shown with JavaScript; it is also in
+              <a href="https://github.com/miekg/bpf/tree/main/examples/talkers"
+                >examples/talkers</a
+              >.
+            </p></noscript
+          >
+          <div class="tally"></div>
+        </figure>
+      </div>
+      <p>
+        A <code>netip.Addr</code> is the same type on both sides, also as the
+        key of a map: what differs inside it between Go and the kernel, package
+        <code>rt</code> turns over on the way. There are no zones and nothing
+        with text in the kernel, so <code>ParseAddr</code> and
+        <code>String</code> stay in the loader. The full program is
+        <a href="https://github.com/miekg/bpf/tree/main/examples/talkers"
+          >examples/talkers</a
+        >, and the
+        <a
+          href="https://github.com/miekg/bpf/blob/main/docs/manual.md#packages-that-are-written-again"
+          >manual</a
+        >
+        has the rest, the 512 bytes of stack that 24-byte addresses use up
+        quickly among them.
       </p>
 
       <h2>Try it</h2>
