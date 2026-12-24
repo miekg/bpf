@@ -101,8 +101,8 @@ func bpfSpec() (*ebpf.CollectionSpec, error) {
 // file_permissionRelos lists the instructions of file_permission that add the offset of a kernel
 // struct field or call a kernel function.
 var file_permissionRelos = []rt.Relo{
-	{Insn: 14, Fields: []rt.FieldRef{{Struct: "file", Member: "f_path", Size: 0}, {Struct: "path", Member: "dentry", Size: 8}}, Offset: true},
-	{Insn: 15, Fields: []rt.FieldRef{{Struct: "dentry", Member: "d_name", Size: 0}, {Struct: "qstr", Member: "name", Size: 8}}, Offset: true},
+	{Insn: 16, Fields: []rt.FieldRef{{Struct: "file", Member: "f_path", Size: 0}, {Struct: "path", Member: "dentry", Size: 8}}, Offset: true},
+	{Insn: 17, Fields: []rt.FieldRef{{Struct: "dentry", Member: "d_name", Size: 0}, {Struct: "qstr", Member: "name", Size: 8}}, Offset: true},
 }
 
 // file_permissionFuncs names the functions in file_permissionInsns, by instruction index.
@@ -115,15 +115,15 @@ var file_permissionFuncs = []rt.Func{
 var file_permissionLines = []rt.Line{
 	{Insn: 0, File: "probe.go", Line: 30, Text: "func file_permission(ctx *bpf.LSM) int {"},
 	{Insn: 1, File: "probe.go", Line: 31, Text: "var comm [16]byte"},
-	{Insn: 3, File: "probe.go", Line: 32, Text: "bpf.GetCurrentComm(&comm)"},
-	{Insn: 8, File: "probe.go", Line: 34, Text: "uid := uint32(bpf.GetCurrentUidGid())"},
-	{Insn: 10, File: "probe.go", Line: 35, Text: "if uid != 1000 {"},
-	{Insn: 11, File: "probe.go", Line: 36, Text: "return 0"},
-	{Insn: 13, File: "probe.go", Line: 39, Text: "f := bpf.Arg[file](ctx, 0)"},
-	{Insn: 14, File: "probe.go", Line: 40, Text: "name := f.Path.Dentry.Name.Name"},
-	{Insn: 16, File: "probe.go", Line: 41, Text: "bpf.Printf(\"File %s mask %x\", name, uint32(ctx.Args[1]))"},
-	{Insn: 22, File: "probe.go", Line: 42, Text: "bpf.Printf(\"     opened by: %s\", &comm)"},
-	{Insn: 28, File: "probe.go", Line: 43, Text: "return 0"},
+	{Insn: 5, File: "probe.go", Line: 32, Text: "bpf.GetCurrentComm(&comm)"},
+	{Insn: 10, File: "probe.go", Line: 34, Text: "uid := uint32(bpf.GetCurrentUidGid())"},
+	{Insn: 12, File: "probe.go", Line: 35, Text: "if uid != 1000 {"},
+	{Insn: 13, File: "probe.go", Line: 36, Text: "return 0"},
+	{Insn: 15, File: "probe.go", Line: 39, Text: "f := bpf.Arg[file](ctx, 0)"},
+	{Insn: 16, File: "probe.go", Line: 40, Text: "name := f.Path.Dentry.Name.Name"},
+	{Insn: 18, File: "probe.go", Line: 41, Text: "bpf.Printf(\"File %s mask %x\", name, uint32(ctx.Args[1]))"},
+	{Insn: 24, File: "probe.go", Line: 42, Text: "bpf.Printf(\"     opened by: %s\", &comm)"},
+	{Insn: 30, File: "probe.go", Line: 43, Text: "return 0"},
 }
 
 // file_permissionInsns is func file_permission compiled to eBPF.
@@ -134,8 +134,10 @@ func file_permissionInsns() asm.Instructions {
 		asm.Instruction{OpCode: 0xbf, Dst: asm.R9, Src: asm.R1}.WithSymbol("file_permission"), // MovReg dst: r9 src: r1
 
 		// probe.go:31: var comm [16]byte
-		asm.Instruction{OpCode: 0x7a, Dst: asm.R10, Offset: -16}.WithSymbol("file_permission.b0"), // StMemDW dst: rfp src: r0 off: -16 imm: 0
-		{OpCode: 0x7a, Dst: asm.R10, Offset: -8},                                                  // StMemDW dst: rfp src: r0 off: -8 imm: 0
+		asm.Instruction{OpCode: 0x62, Dst: asm.R10, Offset: -16}.WithSymbol("file_permission.b0"), // StMemW dst: rfp src: r0 off: -16 imm: 0
+		{OpCode: 0x62, Dst: asm.R10, Offset: -12},                                                 // StMemW dst: rfp src: r0 off: -12 imm: 0
+		{OpCode: 0x62, Dst: asm.R10, Offset: -8},                                                  // StMemW dst: rfp src: r0 off: -8 imm: 0
+		{OpCode: 0x62, Dst: asm.R10, Offset: -4},                                                  // StMemW dst: rfp src: r0 off: -4 imm: 0
 
 		// probe.go:32: bpf.GetCurrentComm(&comm)
 		{OpCode: 0xbf, Dst: asm.R1, Src: asm.R10}, // MovReg dst: r1 src: rfp

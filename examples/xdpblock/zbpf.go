@@ -5,6 +5,8 @@
 package main
 
 import (
+	"net/netip"
+
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
 	"github.com/cilium/ebpf/link"
@@ -17,10 +19,10 @@ import (
 // channels and programs.
 type Objects struct {
 	// Blocked is the kernel-side map blocked.
-	Blocked *rt.Map[Addr, uint64]
+	Blocked *rt.Map[netip.Addr, uint64]
 
 	// Maybe is the kernel-side set maybe, a bloom filter.
-	Maybe *rt.Bloom[Addr]
+	Maybe *rt.Bloom[netip.Addr]
 
 	// Stages is the kernel-side array of programs stages.
 	Stages *rt.ProgArray
@@ -51,8 +53,8 @@ func Load() (*Objects, error) {
 		return nil, err
 	}
 	o := &Objects{coll: coll}
-	o.Blocked = rt.NewMap[Addr, uint64](coll.Maps["blocked"])
-	o.Maybe = rt.NewBloom[Addr](coll.Maps["maybe"])
+	o.Blocked = rt.NewMap[netip.Addr, uint64](coll.Maps["blocked"])
+	o.Maybe = rt.NewBloom[netip.Addr](coll.Maps["maybe"])
 	o.Stages = rt.NewProgArray(coll.Maps["stages"])
 	o.Entry = coll.Programs["entry"]
 	o.Ipv4 = coll.Programs["ipv4"]
@@ -98,10 +100,10 @@ func bpfSpec() (*ebpf.CollectionSpec, error) {
 	return &ebpf.CollectionSpec{
 		Maps: map[string]*ebpf.MapSpec{
 			"blocked": {
-				Name: "blocked", Type: ebpf.Hash, KeySize: 16, ValueSize: 8, MaxEntries: 1048576,
-				Key: rt.BTFOf[Addr](), Value: rt.BTFOf[uint64](),
+				Name: "blocked", Type: ebpf.Hash, KeySize: 24, ValueSize: 8, MaxEntries: 1048576,
+				Key: rt.BTFOf[netip.Addr](), Value: rt.BTFOf[uint64](),
 			},
-			"maybe":  {Name: "maybe", Type: ebpf.BloomFilter, KeySize: 0, ValueSize: 16, MaxEntries: 1048576},
+			"maybe":  {Name: "maybe", Type: ebpf.BloomFilter, KeySize: 0, ValueSize: 24, MaxEntries: 1048576},
 			"stages": {Name: "stages", Type: ebpf.ProgramArray, KeySize: 4, ValueSize: 4, MaxEntries: 2, Contents: []ebpf.MapKV{{Key: uint32(0), Value: "ipv4"}, {Key: uint32(1), Value: "ipv6"}}},
 		},
 		Programs: map[string]*ebpf.ProgramSpec{
@@ -115,31 +117,33 @@ func bpfSpec() (*ebpf.CollectionSpec, error) {
 // entryFuncs names the functions in entryInsns, by instruction index.
 var entryFuncs = []rt.Func{
 	{Insn: 0, Name: "entry", Params: []rt.Param{{Name: "ctx", Pointer: true}}},
+	{Insn: 40, Name: "pkt.Htons", Params: []rt.Param{{Name: "x", Pointer: false}}},
 }
 
 // entryLines maps the instructions of entryInsns to source lines. The kernel
 // quotes them in verifier errors.
 var entryLines = []rt.Line{
-	{Insn: 0, File: "probe.go", Line: 37, Text: "func entry(ctx *bpf.XDP) int {"},
-	{Insn: 1, File: "probe.go", Line: 38, Text: "pkt := ctx.Packet()"},
-	{Insn: 7, File: "probe.go", Line: 39, Text: "if len(pkt) < 14 {"},
-	{Insn: 10, File: "probe.go", Line: 40, Text: "return bpf.XDPPass"},
-	{Insn: 16, File: "probe.go", Line: 43, Text: "switch binary.BigEndian.Uint16(pkt[12:14]) {"},
-	{Insn: 39, File: "probe.go", Line: 44, Text: "case 0x0800:"},
-	{Insn: 41, File: "probe.go", Line: 51, Text: "if next := stages[stage]; next != nil {"},
-	{Insn: 51, File: "probe.go", Line: 46, Text: "case 0x86dd:"},
-	{Insn: 52, File: "probe.go", Line: 49, Text: "return bpf.XDPPass"},
-	{Insn: 54, File: "probe.go", Line: 54, Text: "return bpf.XDPPass // nothing in that slot"},
+	{Insn: 0, File: "probe.go", Line: 39, Text: "func entry(ctx *bpf.XDP) int {"},
+	{Insn: 1, File: "probe.go", Line: 40, Text: "p := ctx.Packet()"},
+	{Insn: 7, File: "probe.go", Line: 41, Text: "if len(p) < pkt.EthernetLen {"},
+	{Insn: 10, File: "probe.go", Line: 42, Text: "return bpf.XDPPass"},
+	{Insn: 16, File: "probe.go", Line: 45, Text: "switch (*pkt.Ethernet)(unsafe.Pointer(&p[0])).Proto {"},
+	{Insn: 17, File: "probe.go", Line: 46, Text: "case pkt.Htons(pkt.EtherIPv4):"},
+	{Insn: 21, File: "probe.go", Line: 53, Text: "if next := stages[stage]; next != nil {"},
+	{Insn: 31, File: "probe.go", Line: 48, Text: "case pkt.Htons(pkt.EtherIPv6):"},
+	{Insn: 34, File: "probe.go", Line: 51, Text: "return bpf.XDPPass"},
+	{Insn: 36, File: "probe.go", Line: 56, Text: "return bpf.XDPPass // nothing in that slot"},
+	{Insn: 40, File: "pkt.go", Line: 56, Text: "func Htons(x uint16) uint16 { return bits.ReverseBytes16(x) }"},
 }
 
 // entryInsns is func entry compiled to eBPF.
 func entryInsns() asm.Instructions {
 	return asm.Instructions{
 
-		// probe.go:37: func entry(ctx *bpf.XDP) int {
+		// probe.go:39: func entry(ctx *bpf.XDP) int {
 		asm.Instruction{OpCode: 0xbf, Dst: asm.R9, Src: asm.R1}.WithSymbol("entry"), // MovReg dst: r9 src: r1
 
-		// probe.go:38: pkt := ctx.Packet()
+		// probe.go:40: p := ctx.Packet()
 		asm.Instruction{OpCode: 0x61, Dst: asm.R2, Src: asm.R9}.WithSymbol("entry.b0"), // LdXMemW dst: r2 src: r9 off: 0 imm: 0
 		{OpCode: 0x61, Dst: asm.R3, Src: asm.R9, Offset: 4},                            // LdXMemW dst: r3 src: r9 off: 4 imm: 0
 		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R2, Offset: -24},                         // StXMemDW dst: rfp src: r2 off: -24 imm: 0
@@ -147,12 +151,12 @@ func entryInsns() asm.Instructions {
 		{OpCode: 0x1f, Dst: asm.R3, Src: asm.R2},                                       // SubReg dst: r3 src: r2
 		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R3, Offset: -8},                          // StXMemDW dst: rfp src: r3 off: -8 imm: 0
 
-		// probe.go:39: if len(pkt) < 14 {
+		// probe.go:41: if len(p) < pkt.EthernetLen {
 		{OpCode: 0xbf, Src: asm.R3}, // MovReg dst: r0 src: r3
 		{OpCode: 0x67},              // LShImm dst: r0 imm: 0
 		asm.Instruction{OpCode: 0x75, Offset: -1, Constant: 14}.WithReference("entry.b2"), // JSGEImm dst: r0 off: -1 imm: 14 <entry.b2>
 
-		// probe.go:40: return bpf.XDPPass
+		// probe.go:42: return bpf.XDPPass
 		asm.Instruction{OpCode: 0xb7, Constant: 2}.WithSymbol("entry.b1"), // MovImm dst: r0 imm: 2
 		{OpCode: 0x95}, // Exit
 		asm.Instruction{OpCode: 0xbf, Dst: asm.R4, Src: asm.R2}.WithSymbol("entry.b2"),                   // MovReg dst: r4 src: r2
@@ -160,36 +164,16 @@ func entryInsns() asm.Instructions {
 		{OpCode: 0x79, Dst: asm.R5, Src: asm.R10, Offset: -16},                                           // LdXMemDW dst: r5 src: rfp off: -16 imm: 0
 		asm.Instruction{OpCode: 0x2d, Dst: asm.R4, Src: asm.R5, Offset: -1}.WithReference("entry.panic"), // JGTReg dst: r4 off: -1 src: r5 <entry.panic>
 
-		// probe.go:43: switch binary.BigEndian.Uint16(pkt[12:14]) {
-		{OpCode: 0x67, Dst: asm.R3}, // LShImm dst: r3 imm: 0
-		asm.Instruction{OpCode: 0xa5, Dst: asm.R3, Offset: -1, Constant: 14}.WithReference("entry.panic"), // JLTImm dst: r3 off: -1 imm: 14 <entry.panic>
-		{OpCode: 0xb7, Dst: asm.R3, Constant: 14},                                                         // MovImm dst: r3 imm: 14
-		asm.Instruction{OpCode: 0xa5, Dst: asm.R3, Offset: -1, Constant: 12}.WithReference("entry.panic"), // JLTImm dst: r3 off: -1 imm: 12 <entry.panic>
-		{OpCode: 0x7, Dst: asm.R2, Constant: 12},                                                          // AddImm dst: r2 imm: 12
-		{OpCode: 0x17, Dst: asm.R3, Constant: 12},                                                         // SubImm dst: r3 imm: 12
-		{OpCode: 0xbf, Dst: asm.R1, Src: asm.R5},                                                          // MovReg dst: r1 src: r5
-		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R2, Offset: -48},                                            // StXMemDW dst: rfp src: r2 off: -48 imm: 0
-		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R1, Offset: -40},                                            // StXMemDW dst: rfp src: r1 off: -40 imm: 0
-		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R3, Offset: -32},                                            // StXMemDW dst: rfp src: r3 off: -32 imm: 0
-		{OpCode: 0x79, Dst: asm.R4, Src: asm.R10, Offset: -24},                                            // LdXMemDW dst: r4 src: rfp off: -24 imm: 0
-		{OpCode: 0x7, Dst: asm.R4, Constant: 14},                                                          // AddImm dst: r4 imm: 14
-		asm.Instruction{OpCode: 0x2d, Dst: asm.R4, Src: asm.R5, Offset: -1}.WithReference("entry.panic"),  // JGTReg dst: r4 off: -1 src: r5 <entry.panic>
-		{OpCode: 0xbf, Src: asm.R2},                                                                       // MovReg dst: r0 src: r2
-		{OpCode: 0xbf, Dst: asm.R5, Src: asm.R3},                                                          // MovReg dst: r5 src: r3
-		{OpCode: 0x67, Dst: asm.R5},                                                                       // LShImm dst: r5 imm: 0
-		asm.Instruction{OpCode: 0xa5, Dst: asm.R5, Offset: -1, Constant: 2}.WithReference("entry.panic"),  // JLTImm dst: r5 off: -1 imm: 2 <entry.panic>
-		{OpCode: 0xbf, Dst: asm.R4},                                                                       // MovReg dst: r4 src: r0
-		{OpCode: 0x7, Dst: asm.R4, Constant: 2},                                                           // AddImm dst: r4 imm: 2
-		{OpCode: 0xbf, Dst: asm.R5, Src: asm.R1},                                                          // MovReg dst: r5 src: r1
-		asm.Instruction{OpCode: 0x2d, Dst: asm.R4, Src: asm.R5, Offset: -1}.WithReference("entry.panic"),  // JGTReg dst: r4 off: -1 src: r5 <entry.panic>
-		{OpCode: 0x69, Dst: asm.R8},                                                                       // LdXMemH dst: r8 src: r0 off: 0 imm: 0
-		{OpCode: 0xdc, Dst: asm.R8, Constant: 16},                                                         // SwapBE dst: r8
+		// probe.go:45: switch (*pkt.Ethernet)(unsafe.Pointer(&p[0])).Proto {
+		{OpCode: 0x69, Dst: asm.R8, Src: asm.R2, Offset: 12}, // LdXMemH dst: r8 src: r2 off: 12 imm: 0
 
-		// probe.go:44: case 0x0800:
-		asm.Instruction{OpCode: 0x15, Dst: asm.R8, Offset: -1, Constant: 2048}.WithReference("entry.b4"), // JEqImm dst: r8 off: -1 imm: 2048 <entry.b4>
-		asm.Instruction{OpCode: 0x5, Offset: -1}.WithReference("entry.b6"),                               // Ja off: -1 <entry.b6>
+		// probe.go:46: case pkt.Htons(pkt.EtherIPv4):
+		{OpCode: 0xb7, Dst: asm.R1, Constant: 2048},                                                 // MovImm dst: r1 imm: 2048
+		asm.Instruction{OpCode: 0x85, Src: asm.PseudoCall, Constant: -1}.WithReference("pkt.Htons"), // Call -1 <pkt.Htons>
+		asm.Instruction{OpCode: 0x1d, Dst: asm.R8, Offset: -1}.WithReference("entry.b4"),            // JEqReg dst: r8 off: -1 src: r0 <entry.b4>
+		asm.Instruction{OpCode: 0x5, Offset: -1}.WithReference("entry.b6"),                          // Ja off: -1 <entry.b6>
 
-		// probe.go:51: if next := stages[stage]; next != nil {
+		// probe.go:53: if next := stages[stage]; next != nil {
 		asm.Instruction{OpCode: 0x35, Dst: asm.R7, Offset: -1, Constant: 2}.WithSymbol("entry.b3").WithReference("entry.panic"), // JGEImm dst: r7 off: -1 imm: 2 <entry.panic>
 		{OpCode: 0xbf, Dst: asm.R3, Src: asm.R7},                                                 // MovReg dst: r3 src: r7
 		{OpCode: 0xbf, Dst: asm.R1, Src: asm.R9},                                                 // MovReg dst: r1 src: r9
@@ -201,67 +185,76 @@ func entryInsns() asm.Instructions {
 		asm.Instruction{OpCode: 0xb7, Dst: asm.R7, Constant: 1}.WithSymbol("entry.b5"),           // MovImm dst: r7 imm: 1
 		asm.Instruction{OpCode: 0x5, Offset: -1}.WithReference("entry.b3"),                       // Ja off: -1 <entry.b3>
 
-		// probe.go:46: case 0x86dd:
-		asm.Instruction{OpCode: 0x15, Dst: asm.R8, Offset: -1, Constant: 34525}.WithSymbol("entry.b6").WithReference("entry.b5"), // JEqImm dst: r8 off: -1 imm: 34525 <entry.b5>
+		// probe.go:48: case pkt.Htons(pkt.EtherIPv6):
+		asm.Instruction{OpCode: 0xb7, Dst: asm.R1, Constant: 34525}.WithSymbol("entry.b6"),          // MovImm dst: r1 imm: 34525
+		asm.Instruction{OpCode: 0x85, Src: asm.PseudoCall, Constant: -1}.WithReference("pkt.Htons"), // Call -1 <pkt.Htons>
+		asm.Instruction{OpCode: 0x1d, Dst: asm.R8, Offset: -1}.WithReference("entry.b5"),            // JEqReg dst: r8 off: -1 src: r0 <entry.b5>
 
-		// probe.go:49: return bpf.XDPPass
+		// probe.go:51: return bpf.XDPPass
 		asm.Instruction{OpCode: 0xb7, Constant: 2}.WithSymbol("entry.b7"), // MovImm dst: r0 imm: 2
 		{OpCode: 0x95}, // Exit
 
-		// probe.go:54: return bpf.XDPPass // nothing in that slot
+		// probe.go:56: return bpf.XDPPass // nothing in that slot
 		asm.Instruction{OpCode: 0xb7, Constant: 2}.WithSymbol("entry.b9"), // MovImm dst: r0 imm: 2
 		{OpCode: 0x95}, // Exit
 		asm.Instruction{OpCode: 0xb7}.WithSymbol("entry.panic"), // MovImm dst: r0 imm: 0
 		{OpCode: 0x95}, // Exit
+
+		// pkt.go:56: func Htons(x uint16) uint16 { return bits.ReverseBytes16(x) }
+		asm.Instruction{OpCode: 0xbf, Dst: asm.R9, Src: asm.R1}.WithSymbol("pkt.Htons"),     // MovReg dst: r9 src: r1
+		asm.Instruction{OpCode: 0xdc, Dst: asm.R9, Constant: 16}.WithSymbol("pkt.Htons.b0"), // SwapBE dst: r9
+		{OpCode: 0xbf, Src: asm.R9}, // MovReg dst: r0 src: r9
+		{OpCode: 0x95},              // Exit
 	}
 }
 
 // ipv4Funcs names the functions in ipv4Insns, by instruction index.
 var ipv4Funcs = []rt.Func{
 	{Insn: 0, Name: "ipv4", Params: []rt.Param{{Name: "ctx", Pointer: true}}},
-	{Insn: 108, Name: "verdict", Params: []rt.Param{{Name: "src", Pointer: true, Size: 16}}},
+	{Insn: 36, Name: "netip.AddrFrom4", Params: []rt.Param{{Name: "results", Pointer: true, Size: 24}, {Name: "a", Pointer: true, Size: 4}}},
+	{Insn: 86, Name: "verdict", Params: []rt.Param{{Name: "src", Pointer: true, Size: 24}}},
 }
 
 // ipv4Lines maps the instructions of ipv4Insns to source lines. The kernel
 // quotes them in verifier errors.
 var ipv4Lines = []rt.Line{
-	{Insn: 0, File: "probe.go", Line: 58, Text: "func ipv4(ctx *bpf.XDP) int {"},
-	{Insn: 1, File: "probe.go", Line: 59, Text: "pkt := ctx.Packet()"},
-	{Insn: 7, File: "probe.go", Line: 60, Text: "if len(pkt) < 14+20 {"},
-	{Insn: 9, File: "probe.go", Line: 61, Text: "return bpf.XDPPass"},
-	{Insn: 15, File: "probe.go", Line: 63, Text: "var src Addr"},
-	{Insn: 17, File: "probe.go", Line: 64, Text: "src[10], src[11] = 0xff, 0xff"},
-	{Insn: 19, File: "probe.go", Line: 65, Text: "copy(src[12:], pkt[14+12:14+16])"},
-	{Insn: 97, File: "probe.go", Line: 66, Text: "return verdict(src)"},
-	{Insn: 108, File: "probe.go", Line: 80, Text: "func verdict(src Addr) int {"},
-	{Insn: 140, File: "probe.go", Line: 81, Text: "if _, ok := maybe[src]; !ok {"},
-	{Insn: 155, File: "probe.go", Line: 82, Text: "return bpf.XDPPass"},
-	{Insn: 157, File: "probe.go", Line: 85, Text: "n, ok := blocked[src]"},
-	{Insn: 171, File: "probe.go", Line: 87, Text: "return bpf.XDPPass"},
-	{Insn: 173, File: "probe.go", Line: 89, Text: "blocked[src] = n + 1"},
-	{Insn: 183, File: "probe.go", Line: 90, Text: "return bpf.XDPDrop"},
+	{Insn: 0, File: "probe.go", Line: 60, Text: "func ipv4(ctx *bpf.XDP) int {"},
+	{Insn: 1, File: "probe.go", Line: 61, Text: "p := ctx.Packet()"},
+	{Insn: 7, File: "probe.go", Line: 62, Text: "if len(p) < pkt.EthernetLen+pkt.IPv4Len {"},
+	{Insn: 10, File: "probe.go", Line: 63, Text: "return bpf.XDPPass"},
+	{Insn: 16, File: "probe.go", Line: 66, Text: "return verdict(netip.AddrFrom4(ip.Src))"},
+	{Insn: 36, File: "netip.go", Line: 34, Text: "func AddrFrom4(a [4]byte) Addr {"},
+	{Insn: 51, File: "netip.go", Line: 35, Text: "return Addr{0, 0xffff_0000_0000 | uint64(a[0])<<24 | uint64(a[1])<<16 | uint64(a[2])<<8 | uint64(a[3]), z4}"},
+	{Insn: 86, File: "probe.go", Line: 79, Text: "func verdict(src netip.Addr) int {"},
+	{Insn: 92, File: "probe.go", Line: 80, Text: "if _, ok := maybe[src]; !ok {"},
+	{Insn: 110, File: "probe.go", Line: 81, Text: "return bpf.XDPPass"},
+	{Insn: 112, File: "probe.go", Line: 84, Text: "n, ok := blocked[src]"},
+	{Insn: 126, File: "probe.go", Line: 86, Text: "return bpf.XDPPass"},
+	{Insn: 128, File: "probe.go", Line: 88, Text: "blocked[src] = n + 1"},
+	{Insn: 138, File: "probe.go", Line: 89, Text: "return bpf.XDPDrop"},
 }
 
 // ipv4Insns is func ipv4 compiled to eBPF.
 func ipv4Insns() asm.Instructions {
 	return asm.Instructions{
 
-		// probe.go:58: func ipv4(ctx *bpf.XDP) int {
+		// probe.go:60: func ipv4(ctx *bpf.XDP) int {
 		asm.Instruction{OpCode: 0xbf, Dst: asm.R9, Src: asm.R1}.WithSymbol("ipv4"), // MovReg dst: r9 src: r1
 
-		// probe.go:59: pkt := ctx.Packet()
+		// probe.go:61: p := ctx.Packet()
 		asm.Instruction{OpCode: 0x61, Dst: asm.R2, Src: asm.R9}.WithSymbol("ipv4.b0"), // LdXMemW dst: r2 src: r9 off: 0 imm: 0
-		{OpCode: 0x61, Src: asm.R9, Offset: 4},                                        // LdXMemW dst: r0 src: r9 off: 4 imm: 0
+		{OpCode: 0x61, Dst: asm.R3, Src: asm.R9, Offset: 4},                           // LdXMemW dst: r3 src: r9 off: 4 imm: 0
 		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R2, Offset: -24},                        // StXMemDW dst: rfp src: r2 off: -24 imm: 0
-		{OpCode: 0x7b, Dst: asm.R10, Offset: -16},                                     // StXMemDW dst: rfp src: r0 off: -16 imm: 0
-		{OpCode: 0x1f, Src: asm.R2},                                                   // SubReg dst: r0 src: r2
-		{OpCode: 0x7b, Dst: asm.R10, Offset: -8},                                      // StXMemDW dst: rfp src: r0 off: -8 imm: 0
+		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R3, Offset: -16},                        // StXMemDW dst: rfp src: r3 off: -16 imm: 0
+		{OpCode: 0x1f, Dst: asm.R3, Src: asm.R2},                                      // SubReg dst: r3 src: r2
+		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R3, Offset: -8},                         // StXMemDW dst: rfp src: r3 off: -8 imm: 0
 
-		// probe.go:60: if len(pkt) < 14+20 {
-		{OpCode: 0x67}, // LShImm dst: r0 imm: 0
+		// probe.go:62: if len(p) < pkt.EthernetLen+pkt.IPv4Len {
+		{OpCode: 0xbf, Src: asm.R3}, // MovReg dst: r0 src: r3
+		{OpCode: 0x67},              // LShImm dst: r0 imm: 0
 		asm.Instruction{OpCode: 0x75, Offset: -1, Constant: 34}.WithReference("ipv4.b2"), // JSGEImm dst: r0 off: -1 imm: 34 <ipv4.b2>
 
-		// probe.go:61: return bpf.XDPPass
+		// probe.go:63: return bpf.XDPPass
 		asm.Instruction{OpCode: 0xb7, Constant: 2}.WithSymbol("ipv4.b1"), // MovImm dst: r0 imm: 2
 		{OpCode: 0x95}, // Exit
 		asm.Instruction{OpCode: 0xbf, Dst: asm.R4, Src: asm.R2}.WithSymbol("ipv4.b2"),                   // MovReg dst: r4 src: r2
@@ -269,195 +262,147 @@ func ipv4Insns() asm.Instructions {
 		{OpCode: 0x79, Dst: asm.R5, Src: asm.R10, Offset: -16},                                          // LdXMemDW dst: r5 src: rfp off: -16 imm: 0
 		asm.Instruction{OpCode: 0x2d, Dst: asm.R4, Src: asm.R5, Offset: -1}.WithReference("ipv4.panic"), // JGTReg dst: r4 off: -1 src: r5 <ipv4.panic>
 
-		// probe.go:63: var src Addr
-		{OpCode: 0x7a, Dst: asm.R10, Offset: -40}, // StMemDW dst: rfp src: r0 off: -40 imm: 0
-		{OpCode: 0x7a, Dst: asm.R10, Offset: -32}, // StMemDW dst: rfp src: r0 off: -32 imm: 0
-
-		// probe.go:64: src[10], src[11] = 0xff, 0xff
-		{OpCode: 0x72, Dst: asm.R10, Offset: -30, Constant: 255}, // StMemB dst: rfp src: r0 off: -30 imm: 255
-		{OpCode: 0x72, Dst: asm.R10, Offset: -29, Constant: 255}, // StMemB dst: rfp src: r0 off: -29 imm: 255
-
-		// probe.go:65: copy(src[12:], pkt[14+12:14+16])
-		{OpCode: 0xbf, Dst: asm.R1, Src: asm.R10},                                                        // MovReg dst: r1 src: rfp
-		{OpCode: 0x7, Dst: asm.R1, Constant: -40},                                                        // AddImm dst: r1 imm: -40
-		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R1, Offset: -64},                                           // StXMemDW dst: rfp src: r1 off: -64 imm: 0
-		{OpCode: 0xb7, Dst: asm.R2},                                                                      // MovImm dst: r2 imm: 0
-		{OpCode: 0xb7, Dst: asm.R3, Constant: 16},                                                        // MovImm dst: r3 imm: 16
-		asm.Instruction{OpCode: 0xa5, Dst: asm.R3, Offset: -1, Constant: 12}.WithReference("ipv4.panic"), // JLTImm dst: r3 off: -1 imm: 12 <ipv4.panic>
-		{OpCode: 0x7, Dst: asm.R2, Constant: 12},                                                         // AddImm dst: r2 imm: 12
-		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R2, Offset: -56},                                           // StXMemDW dst: rfp src: r2 off: -56 imm: 0
-		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R3, Offset: -48},                                           // StXMemDW dst: rfp src: r3 off: -48 imm: 0
-		{OpCode: 0x79, Dst: asm.R2, Src: asm.R10, Offset: -24},                                           // LdXMemDW dst: r2 src: rfp off: -24 imm: 0
-		{OpCode: 0x79, Dst: asm.R3, Src: asm.R10, Offset: -8},                                            // LdXMemDW dst: r3 src: rfp off: -8 imm: 0
-		{OpCode: 0x67, Dst: asm.R3},                                                                      // LShImm dst: r3 imm: 0
-		asm.Instruction{OpCode: 0xa5, Dst: asm.R3, Offset: -1, Constant: 30}.WithReference("ipv4.panic"), // JLTImm dst: r3 off: -1 imm: 30 <ipv4.panic>
-		{OpCode: 0xb7, Dst: asm.R3, Constant: 30},                                                        // MovImm dst: r3 imm: 30
-		asm.Instruction{OpCode: 0xa5, Dst: asm.R3, Offset: -1, Constant: 26}.WithReference("ipv4.panic"), // JLTImm dst: r3 off: -1 imm: 26 <ipv4.panic>
-		{OpCode: 0x7, Dst: asm.R2, Constant: 26},                                                         // AddImm dst: r2 imm: 26
-		{OpCode: 0x17, Dst: asm.R3, Constant: 26},                                                        // SubImm dst: r3 imm: 26
-		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R2, Offset: -88},                                           // StXMemDW dst: rfp src: r2 off: -88 imm: 0
-		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R5, Offset: -80},                                           // StXMemDW dst: rfp src: r5 off: -80 imm: 0
-		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R3, Offset: -72},                                           // StXMemDW dst: rfp src: r3 off: -72 imm: 0
-		{OpCode: 0x79, Dst: asm.R4, Src: asm.R10, Offset: -24},                                           // LdXMemDW dst: r4 src: rfp off: -24 imm: 0
-		{OpCode: 0x7, Dst: asm.R4, Constant: 30},                                                         // AddImm dst: r4 imm: 30
-		asm.Instruction{OpCode: 0x2d, Dst: asm.R4, Src: asm.R5, Offset: -1}.WithReference("ipv4.panic"),  // JGTReg dst: r4 off: -1 src: r5 <ipv4.panic>
-		{OpCode: 0xbf, Dst: asm.R2, Src: asm.R3},                                                         // MovReg dst: r2 src: r3
-		{OpCode: 0x67, Dst: asm.R2},                                                                      // LShImm dst: r2 imm: 0
-		{OpCode: 0x79, Src: asm.R10, Offset: -48},                                                        // LdXMemDW dst: r0 src: rfp off: -48 imm: 0
-		{OpCode: 0x67}, // LShImm dst: r0 imm: 0
-		{OpCode: 0x79, Dst: asm.R1, Src: asm.R10, Offset: -56},                                          // LdXMemDW dst: r1 src: rfp off: -56 imm: 0
-		{OpCode: 0x1f, Src: asm.R1},                                                                     // SubReg dst: r0 src: r1
-		asm.Instruction{OpCode: 0xbd, Src: asm.R2, Offset: -1}.WithReference("ipv4.L1"),                 // JLEReg dst: r0 off: -1 src: r2 <ipv4.L1>
-		{OpCode: 0xbf, Src: asm.R2},                                                                     // MovReg dst: r0 src: r2
-		asm.Instruction{OpCode: 0x7b, Dst: asm.R10, Offset: -24}.WithSymbol("ipv4.L1"),                  // StXMemDW dst: rfp src: r0 off: -24 imm: 0
-		{OpCode: 0x7a, Dst: asm.R10, Offset: -16},                                                       // StMemDW dst: rfp src: r0 off: -16 imm: 0
-		{OpCode: 0x7a, Dst: asm.R10, Offset: -8},                                                        // StMemDW dst: rfp src: r0 off: -8 imm: 0
-		asm.Instruction{OpCode: 0x79, Dst: asm.R4, Src: asm.R10, Offset: -16}.WithSymbol("ipv4.L2"),     // LdXMemDW dst: r4 src: rfp off: -16 imm: 0
-		{OpCode: 0x79, Dst: asm.R1, Src: asm.R10, Offset: -24},                                          // LdXMemDW dst: r1 src: rfp off: -24 imm: 0
-		asm.Instruction{OpCode: 0x3d, Dst: asm.R4, Src: asm.R1, Offset: -1}.WithReference("ipv4.L3"),    // JGEReg dst: r4 off: -1 src: r1 <ipv4.L3>
-		{OpCode: 0x79, Dst: asm.R5, Src: asm.R10, Offset: -8},                                           // LdXMemDW dst: r5 src: rfp off: -8 imm: 0
-		asm.Instruction{OpCode: 0x15, Dst: asm.R5, Offset: -1}.WithReference("ipv4.L4"),                 // JEqImm dst: r5 off: -1 imm: 0 <ipv4.L4>
-		{OpCode: 0xbf, Dst: asm.R5, Src: asm.R1},                                                        // MovReg dst: r5 src: r1
-		{OpCode: 0x1f, Dst: asm.R5, Src: asm.R4},                                                        // SubReg dst: r5 src: r4
-		{OpCode: 0xbf, Dst: asm.R4, Src: asm.R5},                                                        // MovReg dst: r4 src: r5
-		{OpCode: 0x17, Dst: asm.R4, Constant: 1},                                                        // SubImm dst: r4 imm: 1
-		asm.Instruction{OpCode: 0x79, Dst: asm.R5, Src: asm.R10, Offset: -72}.WithSymbol("ipv4.L4"),     // LdXMemDW dst: r5 src: rfp off: -72 imm: 0
-		{OpCode: 0x67, Dst: asm.R5},                                                                     // LShImm dst: r5 imm: 0
-		asm.Instruction{OpCode: 0x3d, Dst: asm.R4, Src: asm.R5, Offset: -1}.WithReference("ipv4.panic"), // JGEReg dst: r4 off: -1 src: r5 <ipv4.panic>
-		{OpCode: 0x79, Src: asm.R10, Offset: -88},                                                       // LdXMemDW dst: r0 src: rfp off: -88 imm: 0
-		{OpCode: 0xf, Src: asm.R4},                                                                      // AddReg dst: r0 src: r4
-		{OpCode: 0xbf, Dst: asm.R4},                                                                     // MovReg dst: r4 src: r0
-		{OpCode: 0x7, Dst: asm.R4, Constant: 1},                                                         // AddImm dst: r4 imm: 1
-		{OpCode: 0x79, Dst: asm.R5, Src: asm.R10, Offset: -80},                                          // LdXMemDW dst: r5 src: rfp off: -80 imm: 0
-		asm.Instruction{OpCode: 0x2d, Dst: asm.R4, Src: asm.R5, Offset: -1}.WithReference("ipv4.panic"), // JGTReg dst: r4 off: -1 src: r5 <ipv4.panic>
-		{OpCode: 0x71, Dst: asm.R1},                                                                     // LdXMemB dst: r1 src: r0 off: 0 imm: 0
-		{OpCode: 0x79, Dst: asm.R4, Src: asm.R10, Offset: -16},                                          // LdXMemDW dst: r4 src: rfp off: -16 imm: 0
-		{OpCode: 0x79, Dst: asm.R5, Src: asm.R10, Offset: -8},                                           // LdXMemDW dst: r5 src: rfp off: -8 imm: 0
-		asm.Instruction{OpCode: 0x15, Dst: asm.R5, Offset: -1}.WithReference("ipv4.L5"),                 // JEqImm dst: r5 off: -1 imm: 0 <ipv4.L5>
-		{OpCode: 0x79, Dst: asm.R5, Src: asm.R10, Offset: -24},                                          // LdXMemDW dst: r5 src: rfp off: -24 imm: 0
-		{OpCode: 0x1f, Dst: asm.R5, Src: asm.R4},                                                        // SubReg dst: r5 src: r4
-		{OpCode: 0xbf, Dst: asm.R4, Src: asm.R5},                                                        // MovReg dst: r4 src: r5
-		{OpCode: 0x17, Dst: asm.R4, Constant: 1},                                                        // SubImm dst: r4 imm: 1
-		asm.Instruction{OpCode: 0x79, Dst: asm.R5, Src: asm.R10, Offset: -56}.WithSymbol("ipv4.L5"),     // LdXMemDW dst: r5 src: rfp off: -56 imm: 0
-		{OpCode: 0x79, Src: asm.R10, Offset: -48},                                                       // LdXMemDW dst: r0 src: rfp off: -48 imm: 0
-		{OpCode: 0x67},              // LShImm dst: r0 imm: 0
-		{OpCode: 0x1f, Src: asm.R5}, // SubReg dst: r0 src: r5
-		asm.Instruction{OpCode: 0x3d, Dst: asm.R4, Offset: -1}.WithReference("ipv4.panic"),              // JGEReg dst: r4 off: -1 src: r0 <ipv4.panic>
-		{OpCode: 0xf, Dst: asm.R4, Src: asm.R5},                                                         // AddReg dst: r4 src: r5
-		{OpCode: 0x79, Dst: asm.R5, Src: asm.R10, Offset: -48},                                          // LdXMemDW dst: r5 src: rfp off: -48 imm: 0
-		{OpCode: 0x67, Dst: asm.R5},                                                                     // LShImm dst: r5 imm: 0
-		asm.Instruction{OpCode: 0x3d, Dst: asm.R4, Src: asm.R5, Offset: -1}.WithReference("ipv4.panic"), // JGEReg dst: r4 off: -1 src: r5 <ipv4.panic>
-		{OpCode: 0x79, Src: asm.R10, Offset: -64},                                                       // LdXMemDW dst: r0 src: rfp off: -64 imm: 0
-		{OpCode: 0xf, Src: asm.R4},                                                                      // AddReg dst: r0 src: r4
-		{OpCode: 0x73, Src: asm.R1},                                                                     // StXMemB dst: r0 src: r1 off: 0 imm: 0
-		{OpCode: 0x79, Dst: asm.R4, Src: asm.R10, Offset: -16},                                          // LdXMemDW dst: r4 src: rfp off: -16 imm: 0
-		{OpCode: 0x7, Dst: asm.R4, Constant: 1},                                                         // AddImm dst: r4 imm: 1
-		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R4, Offset: -16},                                          // StXMemDW dst: rfp src: r4 off: -16 imm: 0
-		asm.Instruction{OpCode: 0x5, Offset: -1}.WithReference("ipv4.L2"),                               // Ja off: -1 <ipv4.L2>
-		asm.Instruction{OpCode: 0xbf, Src: asm.R1}.WithSymbol("ipv4.L3"),                                // MovReg dst: r0 src: r1
-		{OpCode: 0x7b, Dst: asm.R10, Offset: -96},                                                       // StXMemDW dst: rfp src: r0 off: -96 imm: 0
-
-		// probe.go:66: return verdict(src)
-		{OpCode: 0x79, Dst: asm.R5, Src: asm.R10, Offset: -40},                                    // LdXMemDW dst: r5 src: rfp off: -40 imm: 0
-		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R5, Offset: -24},                                    // StXMemDW dst: rfp src: r5 off: -24 imm: 0
-		{OpCode: 0x79, Dst: asm.R5, Src: asm.R10, Offset: -32},                                    // LdXMemDW dst: r5 src: rfp off: -32 imm: 0
-		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R5, Offset: -16},                                    // StXMemDW dst: rfp src: r5 off: -16 imm: 0
-		{OpCode: 0xbf, Dst: asm.R1, Src: asm.R10},                                                 // MovReg dst: r1 src: rfp
-		{OpCode: 0x7, Dst: asm.R1, Constant: -24},                                                 // AddImm dst: r1 imm: -24
-		asm.Instruction{OpCode: 0x85, Src: asm.PseudoCall, Constant: -1}.WithReference("verdict"), // Call -1 <verdict>
+		// probe.go:66: return verdict(netip.AddrFrom4(ip.Src))
+		{OpCode: 0x71, Dst: asm.R5, Src: asm.R2, Offset: 26},                                              // LdXMemB dst: r5 src: r2 off: 26 imm: 0
+		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -32},                                            // StXMemB dst: rfp src: r5 off: -32 imm: 0
+		{OpCode: 0x71, Dst: asm.R5, Src: asm.R2, Offset: 27},                                              // LdXMemB dst: r5 src: r2 off: 27 imm: 0
+		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -31},                                            // StXMemB dst: rfp src: r5 off: -31 imm: 0
+		{OpCode: 0x71, Dst: asm.R5, Src: asm.R2, Offset: 28},                                              // LdXMemB dst: r5 src: r2 off: 28 imm: 0
+		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -30},                                            // StXMemB dst: rfp src: r5 off: -30 imm: 0
+		{OpCode: 0x71, Dst: asm.R5, Src: asm.R2, Offset: 29},                                              // LdXMemB dst: r5 src: r2 off: 29 imm: 0
+		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -29},                                            // StXMemB dst: rfp src: r5 off: -29 imm: 0
+		{OpCode: 0xbf, Dst: asm.R1, Src: asm.R10},                                                         // MovReg dst: r1 src: rfp
+		{OpCode: 0x7, Dst: asm.R1, Constant: -24},                                                         // AddImm dst: r1 imm: -24
+		{OpCode: 0xbf, Dst: asm.R2, Src: asm.R10},                                                         // MovReg dst: r2 src: rfp
+		{OpCode: 0x7, Dst: asm.R2, Constant: -32},                                                         // AddImm dst: r2 imm: -32
+		asm.Instruction{OpCode: 0x85, Src: asm.PseudoCall, Constant: -1}.WithReference("netip.AddrFrom4"), // Call -1 <netip.AddrFrom4>
+		{OpCode: 0xbf, Dst: asm.R1, Src: asm.R10},                                                         // MovReg dst: r1 src: rfp
+		{OpCode: 0x7, Dst: asm.R1, Constant: -24},                                                         // AddImm dst: r1 imm: -24
+		asm.Instruction{OpCode: 0x85, Src: asm.PseudoCall, Constant: -1}.WithReference("verdict"),         // Call -1 <verdict>
 		{OpCode: 0xbf}, // MovReg dst: r0 src: r0
 		{OpCode: 0x95}, // Exit
 		asm.Instruction{OpCode: 0xb7}.WithSymbol("ipv4.panic"), // MovImm dst: r0 imm: 0
 		{OpCode: 0x95}, // Exit
 
-		// probe.go:80: func verdict(src Addr) int {
-		asm.Instruction{OpCode: 0x71, Dst: asm.R5, Src: asm.R1}.WithSymbol("verdict"), // LdXMemB dst: r5 src: r1 off: 0 imm: 0
-		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -16},                        // StXMemB dst: rfp src: r5 off: -16 imm: 0
-		{OpCode: 0x71, Dst: asm.R5, Src: asm.R1, Offset: 1},                           // LdXMemB dst: r5 src: r1 off: 1 imm: 0
-		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -15},                        // StXMemB dst: rfp src: r5 off: -15 imm: 0
-		{OpCode: 0x71, Dst: asm.R5, Src: asm.R1, Offset: 2},                           // LdXMemB dst: r5 src: r1 off: 2 imm: 0
-		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -14},                        // StXMemB dst: rfp src: r5 off: -14 imm: 0
-		{OpCode: 0x71, Dst: asm.R5, Src: asm.R1, Offset: 3},                           // LdXMemB dst: r5 src: r1 off: 3 imm: 0
-		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -13},                        // StXMemB dst: rfp src: r5 off: -13 imm: 0
-		{OpCode: 0x71, Dst: asm.R5, Src: asm.R1, Offset: 4},                           // LdXMemB dst: r5 src: r1 off: 4 imm: 0
-		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -12},                        // StXMemB dst: rfp src: r5 off: -12 imm: 0
-		{OpCode: 0x71, Dst: asm.R5, Src: asm.R1, Offset: 5},                           // LdXMemB dst: r5 src: r1 off: 5 imm: 0
-		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -11},                        // StXMemB dst: rfp src: r5 off: -11 imm: 0
-		{OpCode: 0x71, Dst: asm.R5, Src: asm.R1, Offset: 6},                           // LdXMemB dst: r5 src: r1 off: 6 imm: 0
-		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -10},                        // StXMemB dst: rfp src: r5 off: -10 imm: 0
-		{OpCode: 0x71, Dst: asm.R5, Src: asm.R1, Offset: 7},                           // LdXMemB dst: r5 src: r1 off: 7 imm: 0
-		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -9},                         // StXMemB dst: rfp src: r5 off: -9 imm: 0
-		{OpCode: 0x71, Dst: asm.R5, Src: asm.R1, Offset: 8},                           // LdXMemB dst: r5 src: r1 off: 8 imm: 0
-		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -8},                         // StXMemB dst: rfp src: r5 off: -8 imm: 0
-		{OpCode: 0x71, Dst: asm.R5, Src: asm.R1, Offset: 9},                           // LdXMemB dst: r5 src: r1 off: 9 imm: 0
-		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -7},                         // StXMemB dst: rfp src: r5 off: -7 imm: 0
-		{OpCode: 0x71, Dst: asm.R5, Src: asm.R1, Offset: 10},                          // LdXMemB dst: r5 src: r1 off: 10 imm: 0
-		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -6},                         // StXMemB dst: rfp src: r5 off: -6 imm: 0
-		{OpCode: 0x71, Dst: asm.R5, Src: asm.R1, Offset: 11},                          // LdXMemB dst: r5 src: r1 off: 11 imm: 0
-		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -5},                         // StXMemB dst: rfp src: r5 off: -5 imm: 0
-		{OpCode: 0x71, Dst: asm.R5, Src: asm.R1, Offset: 12},                          // LdXMemB dst: r5 src: r1 off: 12 imm: 0
-		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -4},                         // StXMemB dst: rfp src: r5 off: -4 imm: 0
-		{OpCode: 0x71, Dst: asm.R5, Src: asm.R1, Offset: 13},                          // LdXMemB dst: r5 src: r1 off: 13 imm: 0
-		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -3},                         // StXMemB dst: rfp src: r5 off: -3 imm: 0
-		{OpCode: 0x71, Dst: asm.R5, Src: asm.R1, Offset: 14},                          // LdXMemB dst: r5 src: r1 off: 14 imm: 0
-		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -2},                         // StXMemB dst: rfp src: r5 off: -2 imm: 0
-		{OpCode: 0x71, Dst: asm.R5, Src: asm.R1, Offset: 15},                          // LdXMemB dst: r5 src: r1 off: 15 imm: 0
-		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -1},                         // StXMemB dst: rfp src: r5 off: -1 imm: 0
+		// netip.go:34: func AddrFrom4(a [4]byte) Addr {
+		asm.Instruction{OpCode: 0x7b, Dst: asm.R10, Src: asm.R1, Offset: -8}.WithSymbol("netip.AddrFrom4"), // StXMemDW dst: rfp src: r1 off: -8 imm: 0
+		{OpCode: 0x71, Dst: asm.R5, Src: asm.R2},                                                           // LdXMemB dst: r5 src: r2 off: 0 imm: 0
+		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -16},                                             // StXMemB dst: rfp src: r5 off: -16 imm: 0
+		{OpCode: 0x71, Dst: asm.R5, Src: asm.R2, Offset: 1},                                                // LdXMemB dst: r5 src: r2 off: 1 imm: 0
+		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -15},                                             // StXMemB dst: rfp src: r5 off: -15 imm: 0
+		{OpCode: 0x71, Dst: asm.R5, Src: asm.R2, Offset: 2},                                                // LdXMemB dst: r5 src: r2 off: 2 imm: 0
+		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -14},                                             // StXMemB dst: rfp src: r5 off: -14 imm: 0
+		{OpCode: 0x71, Dst: asm.R5, Src: asm.R2, Offset: 3},                                                // LdXMemB dst: r5 src: r2 off: 3 imm: 0
+		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -13},                                             // StXMemB dst: rfp src: r5 off: -13 imm: 0
+		asm.Instruction{OpCode: 0x62, Dst: asm.R10, Offset: -24}.WithSymbol("netip.AddrFrom4.b0"),          // StMemW dst: rfp src: r0 off: -24 imm: 0
+		{OpCode: 0x62, Dst: asm.R10, Offset: -20},                                                          // StMemW dst: rfp src: r0 off: -20 imm: 0
+		{OpCode: 0x61, Dst: asm.R5, Src: asm.R10, Offset: -16},                                             // LdXMemW dst: r5 src: rfp off: -16 imm: 0
+		{OpCode: 0x63, Dst: asm.R10, Src: asm.R5, Offset: -24},                                             // StXMemW dst: rfp src: r5 off: -24 imm: 0
+		{OpCode: 0x71, Dst: asm.R5, Src: asm.R10, Offset: -23},                                             // LdXMemB dst: r5 src: rfp off: -23 imm: 0
+		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -23},                                             // StXMemB dst: rfp src: r5 off: -23 imm: 0
 
-		// probe.go:81: if _, ok := maybe[src]; !ok {
-		asm.Instruction{OpCode: 0x7a, Dst: asm.R10, Offset: -32}.WithSymbol("verdict.b0"),              // StMemDW dst: rfp src: r0 off: -32 imm: 0
-		{OpCode: 0x7a, Dst: asm.R10, Offset: -24},                                                      // StMemDW dst: rfp src: r0 off: -24 imm: 0
+		// netip.go:35: return Addr{0, 0xffff_0000_0000 | uint64(a[0])<<24 | uint64(a[1])<<16 | uint64(a[2])<<8 | uint64(a[3]), z4}
+		{OpCode: 0x7a, Dst: asm.R10, Offset: -48},              // StMemDW dst: rfp src: r0 off: -48 imm: 0
+		{OpCode: 0x7a, Dst: asm.R10, Offset: -40},              // StMemDW dst: rfp src: r0 off: -40 imm: 0
+		{OpCode: 0x7a, Dst: asm.R10, Offset: -32},              // StMemDW dst: rfp src: r0 off: -32 imm: 0
+		{OpCode: 0x7a, Dst: asm.R10, Offset: -48},              // StMemDW dst: rfp src: r0 off: -48 imm: 0
+		{OpCode: 0x71, Dst: asm.R9, Src: asm.R10, Offset: -24}, // LdXMemB dst: r9 src: rfp off: -24 imm: 0
+		{OpCode: 0x67, Dst: asm.R9, Constant: 24},              // LShImm dst: r9 imm: 24
+		{OpCode: 0x18, Constant: 281470681743360},              // LdImmDW dst: r0 imm: 281470681743360
+		{OpCode: 0x4f, Src: asm.R9},                            // OrReg dst: r0 src: r9
+		{OpCode: 0x71, Dst: asm.R8, Src: asm.R10, Offset: -23}, // LdXMemB dst: r8 src: rfp off: -23 imm: 0
+		{OpCode: 0x67, Dst: asm.R8, Constant: 16},              // LShImm dst: r8 imm: 16
+		{OpCode: 0xbf},              // MovReg dst: r0 src: r0
+		{OpCode: 0x4f, Src: asm.R8}, // OrReg dst: r0 src: r8
+		{OpCode: 0x71, Dst: asm.R9, Src: asm.R10, Offset: -22}, // LdXMemB dst: r9 src: rfp off: -22 imm: 0
+		{OpCode: 0x67, Dst: asm.R9, Constant: 8},               // LShImm dst: r9 imm: 8
+		{OpCode: 0xbf},                                         // MovReg dst: r0 src: r0
+		{OpCode: 0x4f, Src: asm.R9},                            // OrReg dst: r0 src: r9
+		{OpCode: 0x71, Dst: asm.R8, Src: asm.R10, Offset: -21}, // LdXMemB dst: r8 src: rfp off: -21 imm: 0
+		{OpCode: 0xbf},                                         // MovReg dst: r0 src: r0
+		{OpCode: 0x4f, Src: asm.R8},                            // OrReg dst: r0 src: r8
+		{OpCode: 0x7b, Dst: asm.R10, Offset: -40},              // StXMemDW dst: rfp src: r0 off: -40 imm: 0
+		{OpCode: 0x7a, Dst: asm.R10, Offset: -32, Constant: 1}, // StMemDW dst: rfp src: r0 off: -32 imm: 1
+		{OpCode: 0xb7, Dst: asm.R5},                            // MovImm dst: r5 imm: 0
+		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R5, Offset: -72}, // StXMemDW dst: rfp src: r5 off: -72 imm: 0
+		{OpCode: 0x7b, Dst: asm.R10, Offset: -64},              // StXMemDW dst: rfp src: r0 off: -64 imm: 0
+		{OpCode: 0xb7, Dst: asm.R5, Constant: 1},               // MovImm dst: r5 imm: 1
+		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R5, Offset: -56}, // StXMemDW dst: rfp src: r5 off: -56 imm: 0
+		{OpCode: 0x79, Dst: asm.R2, Src: asm.R10, Offset: -8},  // LdXMemDW dst: r2 src: rfp off: -8 imm: 0
+		{OpCode: 0x79, Dst: asm.R5, Src: asm.R10, Offset: -72}, // LdXMemDW dst: r5 src: rfp off: -72 imm: 0
+		{OpCode: 0x7b, Dst: asm.R2, Src: asm.R5},               // StXMemDW dst: r2 src: r5 off: 0 imm: 0
+		{OpCode: 0x79, Dst: asm.R5, Src: asm.R10, Offset: -64}, // LdXMemDW dst: r5 src: rfp off: -64 imm: 0
+		{OpCode: 0x7b, Dst: asm.R2, Src: asm.R5, Offset: 8},    // StXMemDW dst: r2 src: r5 off: 8 imm: 0
+		{OpCode: 0x79, Dst: asm.R5, Src: asm.R10, Offset: -56}, // LdXMemDW dst: r5 src: rfp off: -56 imm: 0
+		{OpCode: 0x7b, Dst: asm.R2, Src: asm.R5, Offset: 16},   // StXMemDW dst: r2 src: r5 off: 16 imm: 0
+		{OpCode: 0xb7}, // MovImm dst: r0 imm: 0
+		{OpCode: 0x95}, // Exit
+
+		// probe.go:79: func verdict(src netip.Addr) int {
+		asm.Instruction{OpCode: 0x79, Dst: asm.R5, Src: asm.R1}.WithSymbol("verdict"), // LdXMemDW dst: r5 src: r1 off: 0 imm: 0
+		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R5, Offset: -24},                        // StXMemDW dst: rfp src: r5 off: -24 imm: 0
+		{OpCode: 0x79, Dst: asm.R5, Src: asm.R1, Offset: 8},                           // LdXMemDW dst: r5 src: r1 off: 8 imm: 0
+		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R5, Offset: -16},                        // StXMemDW dst: rfp src: r5 off: -16 imm: 0
+		{OpCode: 0x79, Dst: asm.R5, Src: asm.R1, Offset: 16},                          // LdXMemDW dst: r5 src: r1 off: 16 imm: 0
+		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R5, Offset: -8},                         // StXMemDW dst: rfp src: r5 off: -8 imm: 0
+
+		// probe.go:80: if _, ok := maybe[src]; !ok {
+		asm.Instruction{OpCode: 0x7a, Dst: asm.R10, Offset: -48}.WithSymbol("verdict.b0"),              // StMemDW dst: rfp src: r0 off: -48 imm: 0
+		{OpCode: 0x7a, Dst: asm.R10, Offset: -40},                                                      // StMemDW dst: rfp src: r0 off: -40 imm: 0
+		{OpCode: 0x7a, Dst: asm.R10, Offset: -32},                                                      // StMemDW dst: rfp src: r0 off: -32 imm: 0
+		{OpCode: 0x79, Dst: asm.R5, Src: asm.R10, Offset: -24},                                         // LdXMemDW dst: r5 src: rfp off: -24 imm: 0
+		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R5, Offset: -48},                                         // StXMemDW dst: rfp src: r5 off: -48 imm: 0
 		{OpCode: 0x79, Dst: asm.R5, Src: asm.R10, Offset: -16},                                         // LdXMemDW dst: r5 src: rfp off: -16 imm: 0
-		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R5, Offset: -32},                                         // StXMemDW dst: rfp src: r5 off: -32 imm: 0
+		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R5, Offset: -40},                                         // StXMemDW dst: rfp src: r5 off: -40 imm: 0
 		{OpCode: 0x79, Dst: asm.R5, Src: asm.R10, Offset: -8},                                          // LdXMemDW dst: r5 src: rfp off: -8 imm: 0
-		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R5, Offset: -24},                                         // StXMemDW dst: rfp src: r5 off: -24 imm: 0
+		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R5, Offset: -32},                                         // StXMemDW dst: rfp src: r5 off: -32 imm: 0
 		{OpCode: 0xbf, Dst: asm.R2, Src: asm.R10},                                                      // MovReg dst: r2 src: rfp
-		{OpCode: 0x7, Dst: asm.R2, Constant: -32},                                                      // AddImm dst: r2 imm: -32
+		{OpCode: 0x7, Dst: asm.R2, Constant: -48},                                                      // AddImm dst: r2 imm: -48
 		asm.Instruction{OpCode: 0x18, Dst: asm.R1, Src: asm.PseudoMapFD}.WithReference("maybe"),        // LoadMapPtr dst: r1 fd: 0 <maybe>
 		{OpCode: 0x85, Constant: 89},                                                                   // Call FnMapPeekElem
 		{OpCode: 0xb7, Dst: asm.R1, Constant: 1},                                                       // MovImm dst: r1 imm: 1
-		asm.Instruction{OpCode: 0x15, Offset: -1}.WithReference("verdict.L6"),                          // JEqImm dst: r0 off: -1 imm: 0 <verdict.L6>
+		asm.Instruction{OpCode: 0x15, Offset: -1}.WithReference("verdict.L1"),                          // JEqImm dst: r0 off: -1 imm: 0 <verdict.L1>
 		{OpCode: 0xb7, Dst: asm.R1},                                                                    // MovImm dst: r1 imm: 0
-		asm.Instruction{OpCode: 0x7b, Dst: asm.R10, Src: asm.R1, Offset: -40}.WithSymbol("verdict.L6"), // StXMemDW dst: rfp src: r1 off: -40 imm: 0
+		asm.Instruction{OpCode: 0x7b, Dst: asm.R10, Src: asm.R1, Offset: -56}.WithSymbol("verdict.L1"), // StXMemDW dst: rfp src: r1 off: -56 imm: 0
 		asm.Instruction{OpCode: 0x55, Dst: asm.R1, Offset: -1}.WithReference("verdict.b2"),             // JNEImm dst: r1 off: -1 imm: 0 <verdict.b2>
 
-		// probe.go:82: return bpf.XDPPass
+		// probe.go:81: return bpf.XDPPass
 		asm.Instruction{OpCode: 0xb7, Constant: 2}.WithSymbol("verdict.b1"), // MovImm dst: r0 imm: 2
 		{OpCode: 0x95}, // Exit
 
-		// probe.go:85: n, ok := blocked[src]
+		// probe.go:84: n, ok := blocked[src]
 		asm.Instruction{OpCode: 0xbf, Dst: asm.R2, Src: asm.R10}.WithSymbol("verdict.b2"), // MovReg dst: r2 src: rfp
-		{OpCode: 0x7, Dst: asm.R2, Constant: -16},                                         // AddImm dst: r2 imm: -16
+		{OpCode: 0x7, Dst: asm.R2, Constant: -24},                                         // AddImm dst: r2 imm: -24
 		{OpCode: 0xb7}, // MovImm dst: r0 imm: 0
 		asm.Instruction{OpCode: 0x18, Dst: asm.R1, Src: asm.PseudoMapFD}.WithReference("blocked"), // LoadMapPtr dst: r1 fd: 0 <blocked>
 		{OpCode: 0x85, Constant: 1}, // Call FnMapLookupElem
-		asm.Instruction{OpCode: 0x15, Offset: -1}.WithSymbol("verdict.L7").WithReference("verdict.L8"), // JEqImm dst: r0 off: -1 imm: 0 <verdict.L8>
+		asm.Instruction{OpCode: 0x15, Offset: -1}.WithSymbol("verdict.L2").WithReference("verdict.L3"), // JEqImm dst: r0 off: -1 imm: 0 <verdict.L3>
 		{OpCode: 0x79, Dst: asm.R1},                                                                    // LdXMemDW dst: r1 src: r0 off: 0 imm: 0
-		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R1, Offset: -40},                                         // StXMemDW dst: rfp src: r1 off: -40 imm: 0
-		{OpCode: 0x7a, Dst: asm.R10, Offset: -32, Constant: 1},                                         // StMemDW dst: rfp src: r0 off: -32 imm: 1
-		asm.Instruction{OpCode: 0x5, Offset: -1}.WithReference("verdict.L9"),                           // Ja off: -1 <verdict.L9>
-		asm.Instruction{OpCode: 0x7a, Dst: asm.R10, Offset: -40}.WithSymbol("verdict.L8"),              // StMemDW dst: rfp src: r0 off: -40 imm: 0
-		{OpCode: 0x7a, Dst: asm.R10, Offset: -32},                                                      // StMemDW dst: rfp src: r0 off: -32 imm: 0
-		asm.Instruction{OpCode: 0x79, Dst: asm.R1, Src: asm.R10, Offset: -32}.WithSymbol("verdict.L9"), // LdXMemDW dst: r1 src: rfp off: -32 imm: 0
+		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R1, Offset: -56},                                         // StXMemDW dst: rfp src: r1 off: -56 imm: 0
+		{OpCode: 0x7a, Dst: asm.R10, Offset: -48, Constant: 1},                                         // StMemDW dst: rfp src: r0 off: -48 imm: 1
+		asm.Instruction{OpCode: 0x5, Offset: -1}.WithReference("verdict.L4"),                           // Ja off: -1 <verdict.L4>
+		asm.Instruction{OpCode: 0x7a, Dst: asm.R10, Offset: -56}.WithSymbol("verdict.L3"),              // StMemDW dst: rfp src: r0 off: -56 imm: 0
+		{OpCode: 0x7a, Dst: asm.R10, Offset: -48},                                                      // StMemDW dst: rfp src: r0 off: -48 imm: 0
+		asm.Instruction{OpCode: 0x79, Dst: asm.R1, Src: asm.R10, Offset: -48}.WithSymbol("verdict.L4"), // LdXMemDW dst: r1 src: rfp off: -48 imm: 0
 		asm.Instruction{OpCode: 0x55, Dst: asm.R1, Offset: -1}.WithReference("verdict.b4"),             // JNEImm dst: r1 off: -1 imm: 0 <verdict.b4>
 
-		// probe.go:87: return bpf.XDPPass
+		// probe.go:86: return bpf.XDPPass
 		asm.Instruction{OpCode: 0xb7, Constant: 2}.WithSymbol("verdict.b3"), // MovImm dst: r0 imm: 2
 		{OpCode: 0x95}, // Exit
 
-		// probe.go:89: blocked[src] = n + 1
-		asm.Instruction{OpCode: 0x79, Src: asm.R10, Offset: -40}.WithSymbol("verdict.b4"), // LdXMemDW dst: r0 src: rfp off: -40 imm: 0
+		// probe.go:88: blocked[src] = n + 1
+		asm.Instruction{OpCode: 0x79, Src: asm.R10, Offset: -56}.WithSymbol("verdict.b4"), // LdXMemDW dst: r0 src: rfp off: -56 imm: 0
 		{OpCode: 0x7, Constant: 1},                                                                // AddImm dst: r0 imm: 1
-		{OpCode: 0x7b, Dst: asm.R10, Offset: -24},                                                 // StXMemDW dst: rfp src: r0 off: -24 imm: 0
+		{OpCode: 0x7b, Dst: asm.R10, Offset: -40},                                                 // StXMemDW dst: rfp src: r0 off: -40 imm: 0
 		{OpCode: 0xbf, Dst: asm.R2, Src: asm.R10},                                                 // MovReg dst: r2 src: rfp
-		{OpCode: 0x7, Dst: asm.R2, Constant: -16},                                                 // AddImm dst: r2 imm: -16
+		{OpCode: 0x7, Dst: asm.R2, Constant: -24},                                                 // AddImm dst: r2 imm: -24
 		{OpCode: 0xbf, Dst: asm.R3, Src: asm.R10},                                                 // MovReg dst: r3 src: rfp
-		{OpCode: 0x7, Dst: asm.R3, Constant: -24},                                                 // AddImm dst: r3 imm: -24
+		{OpCode: 0x7, Dst: asm.R3, Constant: -40},                                                 // AddImm dst: r3 imm: -40
 		asm.Instruction{OpCode: 0x18, Dst: asm.R1, Src: asm.PseudoMapFD}.WithReference("blocked"), // LoadMapPtr dst: r1 fd: 0 <blocked>
 		{OpCode: 0xb7, Dst: asm.R4},                                                               // MovImm dst: r4 imm: 0
 		{OpCode: 0x85, Constant: 2},                                                               // Call FnMapUpdateElem
 
-		// probe.go:90: return bpf.XDPDrop
+		// probe.go:89: return bpf.XDPDrop
 		{OpCode: 0xb7, Constant: 1}, // MovImm dst: r0 imm: 1
 		{OpCode: 0x95},              // Exit
 	}
@@ -466,26 +411,27 @@ func ipv4Insns() asm.Instructions {
 // ipv6Funcs names the functions in ipv6Insns, by instruction index.
 var ipv6Funcs = []rt.Func{
 	{Insn: 0, Name: "ipv6", Params: []rt.Param{{Name: "ctx", Pointer: true}}},
-	{Insn: 98, Name: "verdict", Params: []rt.Param{{Name: "src", Pointer: true, Size: 16}}},
+	{Insn: 61, Name: "netip.AddrFrom16", Params: []rt.Param{{Name: "results", Pointer: true, Size: 24}, {Name: "a", Pointer: true, Size: 16}}},
+	{Insn: 214, Name: "verdict", Params: []rt.Param{{Name: "src", Pointer: true, Size: 24}}},
 }
 
 // ipv6Lines maps the instructions of ipv6Insns to source lines. The kernel
 // quotes them in verifier errors.
 var ipv6Lines = []rt.Line{
 	{Insn: 0, File: "probe.go", Line: 70, Text: "func ipv6(ctx *bpf.XDP) int {"},
-	{Insn: 1, File: "probe.go", Line: 71, Text: "pkt := ctx.Packet()"},
-	{Insn: 7, File: "probe.go", Line: 72, Text: "if len(pkt) < 14+40 {"},
-	{Insn: 9, File: "probe.go", Line: 73, Text: "return bpf.XDPPass"},
-	{Insn: 15, File: "probe.go", Line: 75, Text: "var src Addr"},
-	{Insn: 17, File: "probe.go", Line: 76, Text: "copy(src[:], pkt[14+8:14+24])"},
-	{Insn: 87, File: "probe.go", Line: 77, Text: "return verdict(src)"},
-	{Insn: 98, File: "probe.go", Line: 80, Text: "func verdict(src Addr) int {"},
-	{Insn: 130, File: "probe.go", Line: 81, Text: "if _, ok := maybe[src]; !ok {"},
-	{Insn: 145, File: "probe.go", Line: 82, Text: "return bpf.XDPPass"},
-	{Insn: 147, File: "probe.go", Line: 85, Text: "n, ok := blocked[src]"},
-	{Insn: 161, File: "probe.go", Line: 87, Text: "return bpf.XDPPass"},
-	{Insn: 163, File: "probe.go", Line: 89, Text: "blocked[src] = n + 1"},
-	{Insn: 173, File: "probe.go", Line: 90, Text: "return bpf.XDPDrop"},
+	{Insn: 1, File: "probe.go", Line: 71, Text: "p := ctx.Packet()"},
+	{Insn: 7, File: "probe.go", Line: 72, Text: "if len(p) < pkt.EthernetLen+pkt.IPv6Len {"},
+	{Insn: 10, File: "probe.go", Line: 73, Text: "return bpf.XDPPass"},
+	{Insn: 16, File: "probe.go", Line: 76, Text: "return verdict(netip.AddrFrom16(ip.Src))"},
+	{Insn: 61, File: "netip.go", Line: 38, Text: "func AddrFrom16(a [16]byte) Addr {"},
+	{Insn: 106, File: "netip.go", Line: 39, Text: "return Addr{binary.BigEndian.Uint64(a[:8]), binary.BigEndian.Uint64(a[8:]), z6}"},
+	{Insn: 214, File: "probe.go", Line: 79, Text: "func verdict(src netip.Addr) int {"},
+	{Insn: 220, File: "probe.go", Line: 80, Text: "if _, ok := maybe[src]; !ok {"},
+	{Insn: 238, File: "probe.go", Line: 81, Text: "return bpf.XDPPass"},
+	{Insn: 240, File: "probe.go", Line: 84, Text: "n, ok := blocked[src]"},
+	{Insn: 254, File: "probe.go", Line: 86, Text: "return bpf.XDPPass"},
+	{Insn: 256, File: "probe.go", Line: 88, Text: "blocked[src] = n + 1"},
+	{Insn: 266, File: "probe.go", Line: 89, Text: "return bpf.XDPDrop"},
 }
 
 // ipv6Insns is func ipv6 compiled to eBPF.
@@ -495,16 +441,17 @@ func ipv6Insns() asm.Instructions {
 		// probe.go:70: func ipv6(ctx *bpf.XDP) int {
 		asm.Instruction{OpCode: 0xbf, Dst: asm.R9, Src: asm.R1}.WithSymbol("ipv6"), // MovReg dst: r9 src: r1
 
-		// probe.go:71: pkt := ctx.Packet()
+		// probe.go:71: p := ctx.Packet()
 		asm.Instruction{OpCode: 0x61, Dst: asm.R2, Src: asm.R9}.WithSymbol("ipv6.b0"), // LdXMemW dst: r2 src: r9 off: 0 imm: 0
-		{OpCode: 0x61, Src: asm.R9, Offset: 4},                                        // LdXMemW dst: r0 src: r9 off: 4 imm: 0
+		{OpCode: 0x61, Dst: asm.R3, Src: asm.R9, Offset: 4},                           // LdXMemW dst: r3 src: r9 off: 4 imm: 0
 		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R2, Offset: -24},                        // StXMemDW dst: rfp src: r2 off: -24 imm: 0
-		{OpCode: 0x7b, Dst: asm.R10, Offset: -16},                                     // StXMemDW dst: rfp src: r0 off: -16 imm: 0
-		{OpCode: 0x1f, Src: asm.R2},                                                   // SubReg dst: r0 src: r2
-		{OpCode: 0x7b, Dst: asm.R10, Offset: -8},                                      // StXMemDW dst: rfp src: r0 off: -8 imm: 0
+		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R3, Offset: -16},                        // StXMemDW dst: rfp src: r3 off: -16 imm: 0
+		{OpCode: 0x1f, Dst: asm.R3, Src: asm.R2},                                      // SubReg dst: r3 src: r2
+		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R3, Offset: -8},                         // StXMemDW dst: rfp src: r3 off: -8 imm: 0
 
-		// probe.go:72: if len(pkt) < 14+40 {
-		{OpCode: 0x67}, // LShImm dst: r0 imm: 0
+		// probe.go:72: if len(p) < pkt.EthernetLen+pkt.IPv6Len {
+		{OpCode: 0xbf, Src: asm.R3}, // MovReg dst: r0 src: r3
+		{OpCode: 0x67},              // LShImm dst: r0 imm: 0
 		asm.Instruction{OpCode: 0x75, Offset: -1, Constant: 54}.WithReference("ipv6.b2"), // JSGEImm dst: r0 off: -1 imm: 54 <ipv6.b2>
 
 		// probe.go:73: return bpf.XDPPass
@@ -515,183 +462,275 @@ func ipv6Insns() asm.Instructions {
 		{OpCode: 0x79, Dst: asm.R5, Src: asm.R10, Offset: -16},                                          // LdXMemDW dst: r5 src: rfp off: -16 imm: 0
 		asm.Instruction{OpCode: 0x2d, Dst: asm.R4, Src: asm.R5, Offset: -1}.WithReference("ipv6.panic"), // JGTReg dst: r4 off: -1 src: r5 <ipv6.panic>
 
-		// probe.go:75: var src Addr
-		{OpCode: 0x7a, Dst: asm.R10, Offset: -40}, // StMemDW dst: rfp src: r0 off: -40 imm: 0
-		{OpCode: 0x7a, Dst: asm.R10, Offset: -32}, // StMemDW dst: rfp src: r0 off: -32 imm: 0
-
-		// probe.go:76: copy(src[:], pkt[14+8:14+24])
-		{OpCode: 0xbf, Dst: asm.R1, Src: asm.R10},                                                        // MovReg dst: r1 src: rfp
-		{OpCode: 0x7, Dst: asm.R1, Constant: -40},                                                        // AddImm dst: r1 imm: -40
-		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R1, Offset: -64},                                           // StXMemDW dst: rfp src: r1 off: -64 imm: 0
-		{OpCode: 0xb7, Dst: asm.R2},                                                                      // MovImm dst: r2 imm: 0
-		{OpCode: 0xb7, Dst: asm.R3, Constant: 16},                                                        // MovImm dst: r3 imm: 16
-		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R2, Offset: -56},                                           // StXMemDW dst: rfp src: r2 off: -56 imm: 0
-		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R3, Offset: -48},                                           // StXMemDW dst: rfp src: r3 off: -48 imm: 0
-		{OpCode: 0x79, Dst: asm.R2, Src: asm.R10, Offset: -24},                                           // LdXMemDW dst: r2 src: rfp off: -24 imm: 0
-		{OpCode: 0x79, Dst: asm.R3, Src: asm.R10, Offset: -8},                                            // LdXMemDW dst: r3 src: rfp off: -8 imm: 0
-		{OpCode: 0x67, Dst: asm.R3},                                                                      // LShImm dst: r3 imm: 0
-		asm.Instruction{OpCode: 0xa5, Dst: asm.R3, Offset: -1, Constant: 38}.WithReference("ipv6.panic"), // JLTImm dst: r3 off: -1 imm: 38 <ipv6.panic>
-		{OpCode: 0xb7, Dst: asm.R3, Constant: 38},                                                        // MovImm dst: r3 imm: 38
-		asm.Instruction{OpCode: 0xa5, Dst: asm.R3, Offset: -1, Constant: 22}.WithReference("ipv6.panic"), // JLTImm dst: r3 off: -1 imm: 22 <ipv6.panic>
-		{OpCode: 0x7, Dst: asm.R2, Constant: 22},                                                         // AddImm dst: r2 imm: 22
-		{OpCode: 0x17, Dst: asm.R3, Constant: 22},                                                        // SubImm dst: r3 imm: 22
-		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R2, Offset: -88},                                           // StXMemDW dst: rfp src: r2 off: -88 imm: 0
-		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R5, Offset: -80},                                           // StXMemDW dst: rfp src: r5 off: -80 imm: 0
-		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R3, Offset: -72},                                           // StXMemDW dst: rfp src: r3 off: -72 imm: 0
-		{OpCode: 0x79, Dst: asm.R4, Src: asm.R10, Offset: -24},                                           // LdXMemDW dst: r4 src: rfp off: -24 imm: 0
-		{OpCode: 0x7, Dst: asm.R4, Constant: 38},                                                         // AddImm dst: r4 imm: 38
-		asm.Instruction{OpCode: 0x2d, Dst: asm.R4, Src: asm.R5, Offset: -1}.WithReference("ipv6.panic"),  // JGTReg dst: r4 off: -1 src: r5 <ipv6.panic>
-		{OpCode: 0xbf, Dst: asm.R2, Src: asm.R3},                                                         // MovReg dst: r2 src: r3
-		{OpCode: 0x67, Dst: asm.R2},                                                                      // LShImm dst: r2 imm: 0
-		{OpCode: 0x79, Src: asm.R10, Offset: -48},                                                        // LdXMemDW dst: r0 src: rfp off: -48 imm: 0
-		{OpCode: 0x67}, // LShImm dst: r0 imm: 0
-		{OpCode: 0x79, Dst: asm.R1, Src: asm.R10, Offset: -56},                                          // LdXMemDW dst: r1 src: rfp off: -56 imm: 0
-		{OpCode: 0x1f, Src: asm.R1},                                                                     // SubReg dst: r0 src: r1
-		asm.Instruction{OpCode: 0xbd, Src: asm.R2, Offset: -1}.WithReference("ipv6.L1"),                 // JLEReg dst: r0 off: -1 src: r2 <ipv6.L1>
-		{OpCode: 0xbf, Src: asm.R2},                                                                     // MovReg dst: r0 src: r2
-		asm.Instruction{OpCode: 0x7b, Dst: asm.R10, Offset: -24}.WithSymbol("ipv6.L1"),                  // StXMemDW dst: rfp src: r0 off: -24 imm: 0
-		{OpCode: 0x7a, Dst: asm.R10, Offset: -16},                                                       // StMemDW dst: rfp src: r0 off: -16 imm: 0
-		{OpCode: 0x7a, Dst: asm.R10, Offset: -8},                                                        // StMemDW dst: rfp src: r0 off: -8 imm: 0
-		asm.Instruction{OpCode: 0x79, Dst: asm.R4, Src: asm.R10, Offset: -16}.WithSymbol("ipv6.L2"),     // LdXMemDW dst: r4 src: rfp off: -16 imm: 0
-		{OpCode: 0x79, Dst: asm.R1, Src: asm.R10, Offset: -24},                                          // LdXMemDW dst: r1 src: rfp off: -24 imm: 0
-		asm.Instruction{OpCode: 0x3d, Dst: asm.R4, Src: asm.R1, Offset: -1}.WithReference("ipv6.L3"),    // JGEReg dst: r4 off: -1 src: r1 <ipv6.L3>
-		{OpCode: 0x79, Dst: asm.R5, Src: asm.R10, Offset: -8},                                           // LdXMemDW dst: r5 src: rfp off: -8 imm: 0
-		asm.Instruction{OpCode: 0x15, Dst: asm.R5, Offset: -1}.WithReference("ipv6.L4"),                 // JEqImm dst: r5 off: -1 imm: 0 <ipv6.L4>
-		{OpCode: 0xbf, Dst: asm.R5, Src: asm.R1},                                                        // MovReg dst: r5 src: r1
-		{OpCode: 0x1f, Dst: asm.R5, Src: asm.R4},                                                        // SubReg dst: r5 src: r4
-		{OpCode: 0xbf, Dst: asm.R4, Src: asm.R5},                                                        // MovReg dst: r4 src: r5
-		{OpCode: 0x17, Dst: asm.R4, Constant: 1},                                                        // SubImm dst: r4 imm: 1
-		asm.Instruction{OpCode: 0x79, Dst: asm.R5, Src: asm.R10, Offset: -72}.WithSymbol("ipv6.L4"),     // LdXMemDW dst: r5 src: rfp off: -72 imm: 0
-		{OpCode: 0x67, Dst: asm.R5},                                                                     // LShImm dst: r5 imm: 0
-		asm.Instruction{OpCode: 0x3d, Dst: asm.R4, Src: asm.R5, Offset: -1}.WithReference("ipv6.panic"), // JGEReg dst: r4 off: -1 src: r5 <ipv6.panic>
-		{OpCode: 0x79, Src: asm.R10, Offset: -88},                                                       // LdXMemDW dst: r0 src: rfp off: -88 imm: 0
-		{OpCode: 0xf, Src: asm.R4},                                                                      // AddReg dst: r0 src: r4
-		{OpCode: 0xbf, Dst: asm.R4},                                                                     // MovReg dst: r4 src: r0
-		{OpCode: 0x7, Dst: asm.R4, Constant: 1},                                                         // AddImm dst: r4 imm: 1
-		{OpCode: 0x79, Dst: asm.R5, Src: asm.R10, Offset: -80},                                          // LdXMemDW dst: r5 src: rfp off: -80 imm: 0
-		asm.Instruction{OpCode: 0x2d, Dst: asm.R4, Src: asm.R5, Offset: -1}.WithReference("ipv6.panic"), // JGTReg dst: r4 off: -1 src: r5 <ipv6.panic>
-		{OpCode: 0x71, Dst: asm.R1},                                                                     // LdXMemB dst: r1 src: r0 off: 0 imm: 0
-		{OpCode: 0x79, Dst: asm.R4, Src: asm.R10, Offset: -16},                                          // LdXMemDW dst: r4 src: rfp off: -16 imm: 0
-		{OpCode: 0x79, Dst: asm.R5, Src: asm.R10, Offset: -8},                                           // LdXMemDW dst: r5 src: rfp off: -8 imm: 0
-		asm.Instruction{OpCode: 0x15, Dst: asm.R5, Offset: -1}.WithReference("ipv6.L5"),                 // JEqImm dst: r5 off: -1 imm: 0 <ipv6.L5>
-		{OpCode: 0x79, Dst: asm.R5, Src: asm.R10, Offset: -24},                                          // LdXMemDW dst: r5 src: rfp off: -24 imm: 0
-		{OpCode: 0x1f, Dst: asm.R5, Src: asm.R4},                                                        // SubReg dst: r5 src: r4
-		{OpCode: 0xbf, Dst: asm.R4, Src: asm.R5},                                                        // MovReg dst: r4 src: r5
-		{OpCode: 0x17, Dst: asm.R4, Constant: 1},                                                        // SubImm dst: r4 imm: 1
-		asm.Instruction{OpCode: 0x79, Dst: asm.R5, Src: asm.R10, Offset: -48}.WithSymbol("ipv6.L5"),     // LdXMemDW dst: r5 src: rfp off: -48 imm: 0
-		{OpCode: 0x67, Dst: asm.R5},                                                                     // LShImm dst: r5 imm: 0
-		asm.Instruction{OpCode: 0x3d, Dst: asm.R4, Src: asm.R5, Offset: -1}.WithReference("ipv6.panic"), // JGEReg dst: r4 off: -1 src: r5 <ipv6.panic>
-		{OpCode: 0x79, Src: asm.R10, Offset: -64},                                                       // LdXMemDW dst: r0 src: rfp off: -64 imm: 0
-		{OpCode: 0xf, Src: asm.R4},                                                                      // AddReg dst: r0 src: r4
-		{OpCode: 0x73, Src: asm.R1},                                                                     // StXMemB dst: r0 src: r1 off: 0 imm: 0
-		{OpCode: 0x79, Dst: asm.R4, Src: asm.R10, Offset: -16},                                          // LdXMemDW dst: r4 src: rfp off: -16 imm: 0
-		{OpCode: 0x7, Dst: asm.R4, Constant: 1},                                                         // AddImm dst: r4 imm: 1
-		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R4, Offset: -16},                                          // StXMemDW dst: rfp src: r4 off: -16 imm: 0
-		asm.Instruction{OpCode: 0x5, Offset: -1}.WithReference("ipv6.L2"),                               // Ja off: -1 <ipv6.L2>
-		asm.Instruction{OpCode: 0xbf, Src: asm.R1}.WithSymbol("ipv6.L3"),                                // MovReg dst: r0 src: r1
-		{OpCode: 0x7b, Dst: asm.R10, Offset: -96},                                                       // StXMemDW dst: rfp src: r0 off: -96 imm: 0
-
-		// probe.go:77: return verdict(src)
-		{OpCode: 0x79, Dst: asm.R5, Src: asm.R10, Offset: -40},                                    // LdXMemDW dst: r5 src: rfp off: -40 imm: 0
-		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R5, Offset: -24},                                    // StXMemDW dst: rfp src: r5 off: -24 imm: 0
-		{OpCode: 0x79, Dst: asm.R5, Src: asm.R10, Offset: -32},                                    // LdXMemDW dst: r5 src: rfp off: -32 imm: 0
-		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R5, Offset: -16},                                    // StXMemDW dst: rfp src: r5 off: -16 imm: 0
-		{OpCode: 0xbf, Dst: asm.R1, Src: asm.R10},                                                 // MovReg dst: r1 src: rfp
-		{OpCode: 0x7, Dst: asm.R1, Constant: -24},                                                 // AddImm dst: r1 imm: -24
-		asm.Instruction{OpCode: 0x85, Src: asm.PseudoCall, Constant: -1}.WithReference("verdict"), // Call -1 <verdict>
+		// probe.go:76: return verdict(netip.AddrFrom16(ip.Src))
+		{OpCode: 0x71, Dst: asm.R5, Src: asm.R2, Offset: 22},                                               // LdXMemB dst: r5 src: r2 off: 22 imm: 0
+		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -40},                                             // StXMemB dst: rfp src: r5 off: -40 imm: 0
+		{OpCode: 0x71, Dst: asm.R5, Src: asm.R2, Offset: 23},                                               // LdXMemB dst: r5 src: r2 off: 23 imm: 0
+		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -39},                                             // StXMemB dst: rfp src: r5 off: -39 imm: 0
+		{OpCode: 0x71, Dst: asm.R5, Src: asm.R2, Offset: 24},                                               // LdXMemB dst: r5 src: r2 off: 24 imm: 0
+		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -38},                                             // StXMemB dst: rfp src: r5 off: -38 imm: 0
+		{OpCode: 0x71, Dst: asm.R5, Src: asm.R2, Offset: 25},                                               // LdXMemB dst: r5 src: r2 off: 25 imm: 0
+		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -37},                                             // StXMemB dst: rfp src: r5 off: -37 imm: 0
+		{OpCode: 0x71, Dst: asm.R5, Src: asm.R2, Offset: 26},                                               // LdXMemB dst: r5 src: r2 off: 26 imm: 0
+		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -36},                                             // StXMemB dst: rfp src: r5 off: -36 imm: 0
+		{OpCode: 0x71, Dst: asm.R5, Src: asm.R2, Offset: 27},                                               // LdXMemB dst: r5 src: r2 off: 27 imm: 0
+		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -35},                                             // StXMemB dst: rfp src: r5 off: -35 imm: 0
+		{OpCode: 0x71, Dst: asm.R5, Src: asm.R2, Offset: 28},                                               // LdXMemB dst: r5 src: r2 off: 28 imm: 0
+		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -34},                                             // StXMemB dst: rfp src: r5 off: -34 imm: 0
+		{OpCode: 0x71, Dst: asm.R5, Src: asm.R2, Offset: 29},                                               // LdXMemB dst: r5 src: r2 off: 29 imm: 0
+		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -33},                                             // StXMemB dst: rfp src: r5 off: -33 imm: 0
+		{OpCode: 0x71, Dst: asm.R5, Src: asm.R2, Offset: 30},                                               // LdXMemB dst: r5 src: r2 off: 30 imm: 0
+		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -32},                                             // StXMemB dst: rfp src: r5 off: -32 imm: 0
+		{OpCode: 0x71, Dst: asm.R5, Src: asm.R2, Offset: 31},                                               // LdXMemB dst: r5 src: r2 off: 31 imm: 0
+		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -31},                                             // StXMemB dst: rfp src: r5 off: -31 imm: 0
+		{OpCode: 0x71, Dst: asm.R5, Src: asm.R2, Offset: 32},                                               // LdXMemB dst: r5 src: r2 off: 32 imm: 0
+		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -30},                                             // StXMemB dst: rfp src: r5 off: -30 imm: 0
+		{OpCode: 0x71, Dst: asm.R5, Src: asm.R2, Offset: 33},                                               // LdXMemB dst: r5 src: r2 off: 33 imm: 0
+		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -29},                                             // StXMemB dst: rfp src: r5 off: -29 imm: 0
+		{OpCode: 0x71, Dst: asm.R5, Src: asm.R2, Offset: 34},                                               // LdXMemB dst: r5 src: r2 off: 34 imm: 0
+		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -28},                                             // StXMemB dst: rfp src: r5 off: -28 imm: 0
+		{OpCode: 0x71, Dst: asm.R5, Src: asm.R2, Offset: 35},                                               // LdXMemB dst: r5 src: r2 off: 35 imm: 0
+		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -27},                                             // StXMemB dst: rfp src: r5 off: -27 imm: 0
+		{OpCode: 0x71, Dst: asm.R5, Src: asm.R2, Offset: 36},                                               // LdXMemB dst: r5 src: r2 off: 36 imm: 0
+		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -26},                                             // StXMemB dst: rfp src: r5 off: -26 imm: 0
+		{OpCode: 0x71, Dst: asm.R5, Src: asm.R2, Offset: 37},                                               // LdXMemB dst: r5 src: r2 off: 37 imm: 0
+		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -25},                                             // StXMemB dst: rfp src: r5 off: -25 imm: 0
+		{OpCode: 0xbf, Dst: asm.R1, Src: asm.R10},                                                          // MovReg dst: r1 src: rfp
+		{OpCode: 0x7, Dst: asm.R1, Constant: -24},                                                          // AddImm dst: r1 imm: -24
+		{OpCode: 0xbf, Dst: asm.R2, Src: asm.R10},                                                          // MovReg dst: r2 src: rfp
+		{OpCode: 0x7, Dst: asm.R2, Constant: -40},                                                          // AddImm dst: r2 imm: -40
+		asm.Instruction{OpCode: 0x85, Src: asm.PseudoCall, Constant: -1}.WithReference("netip.AddrFrom16"), // Call -1 <netip.AddrFrom16>
+		asm.Instruction{OpCode: 0x55, Offset: -1}.WithReference("ipv6.panic"),                              // JNEImm dst: r0 off: -1 imm: 0 <ipv6.panic>
+		{OpCode: 0xbf, Dst: asm.R1, Src: asm.R10},                                                          // MovReg dst: r1 src: rfp
+		{OpCode: 0x7, Dst: asm.R1, Constant: -24},                                                          // AddImm dst: r1 imm: -24
+		asm.Instruction{OpCode: 0x85, Src: asm.PseudoCall, Constant: -1}.WithReference("verdict"),          // Call -1 <verdict>
 		{OpCode: 0xbf}, // MovReg dst: r0 src: r0
 		{OpCode: 0x95}, // Exit
 		asm.Instruction{OpCode: 0xb7}.WithSymbol("ipv6.panic"), // MovImm dst: r0 imm: 0
 		{OpCode: 0x95}, // Exit
 
-		// probe.go:80: func verdict(src Addr) int {
-		asm.Instruction{OpCode: 0x71, Dst: asm.R5, Src: asm.R1}.WithSymbol("verdict"), // LdXMemB dst: r5 src: r1 off: 0 imm: 0
-		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -16},                        // StXMemB dst: rfp src: r5 off: -16 imm: 0
-		{OpCode: 0x71, Dst: asm.R5, Src: asm.R1, Offset: 1},                           // LdXMemB dst: r5 src: r1 off: 1 imm: 0
-		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -15},                        // StXMemB dst: rfp src: r5 off: -15 imm: 0
-		{OpCode: 0x71, Dst: asm.R5, Src: asm.R1, Offset: 2},                           // LdXMemB dst: r5 src: r1 off: 2 imm: 0
-		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -14},                        // StXMemB dst: rfp src: r5 off: -14 imm: 0
-		{OpCode: 0x71, Dst: asm.R5, Src: asm.R1, Offset: 3},                           // LdXMemB dst: r5 src: r1 off: 3 imm: 0
-		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -13},                        // StXMemB dst: rfp src: r5 off: -13 imm: 0
-		{OpCode: 0x71, Dst: asm.R5, Src: asm.R1, Offset: 4},                           // LdXMemB dst: r5 src: r1 off: 4 imm: 0
-		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -12},                        // StXMemB dst: rfp src: r5 off: -12 imm: 0
-		{OpCode: 0x71, Dst: asm.R5, Src: asm.R1, Offset: 5},                           // LdXMemB dst: r5 src: r1 off: 5 imm: 0
-		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -11},                        // StXMemB dst: rfp src: r5 off: -11 imm: 0
-		{OpCode: 0x71, Dst: asm.R5, Src: asm.R1, Offset: 6},                           // LdXMemB dst: r5 src: r1 off: 6 imm: 0
-		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -10},                        // StXMemB dst: rfp src: r5 off: -10 imm: 0
-		{OpCode: 0x71, Dst: asm.R5, Src: asm.R1, Offset: 7},                           // LdXMemB dst: r5 src: r1 off: 7 imm: 0
-		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -9},                         // StXMemB dst: rfp src: r5 off: -9 imm: 0
-		{OpCode: 0x71, Dst: asm.R5, Src: asm.R1, Offset: 8},                           // LdXMemB dst: r5 src: r1 off: 8 imm: 0
-		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -8},                         // StXMemB dst: rfp src: r5 off: -8 imm: 0
-		{OpCode: 0x71, Dst: asm.R5, Src: asm.R1, Offset: 9},                           // LdXMemB dst: r5 src: r1 off: 9 imm: 0
-		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -7},                         // StXMemB dst: rfp src: r5 off: -7 imm: 0
-		{OpCode: 0x71, Dst: asm.R5, Src: asm.R1, Offset: 10},                          // LdXMemB dst: r5 src: r1 off: 10 imm: 0
-		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -6},                         // StXMemB dst: rfp src: r5 off: -6 imm: 0
-		{OpCode: 0x71, Dst: asm.R5, Src: asm.R1, Offset: 11},                          // LdXMemB dst: r5 src: r1 off: 11 imm: 0
-		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -5},                         // StXMemB dst: rfp src: r5 off: -5 imm: 0
-		{OpCode: 0x71, Dst: asm.R5, Src: asm.R1, Offset: 12},                          // LdXMemB dst: r5 src: r1 off: 12 imm: 0
-		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -4},                         // StXMemB dst: rfp src: r5 off: -4 imm: 0
-		{OpCode: 0x71, Dst: asm.R5, Src: asm.R1, Offset: 13},                          // LdXMemB dst: r5 src: r1 off: 13 imm: 0
-		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -3},                         // StXMemB dst: rfp src: r5 off: -3 imm: 0
-		{OpCode: 0x71, Dst: asm.R5, Src: asm.R1, Offset: 14},                          // LdXMemB dst: r5 src: r1 off: 14 imm: 0
-		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -2},                         // StXMemB dst: rfp src: r5 off: -2 imm: 0
-		{OpCode: 0x71, Dst: asm.R5, Src: asm.R1, Offset: 15},                          // LdXMemB dst: r5 src: r1 off: 15 imm: 0
-		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -1},                         // StXMemB dst: rfp src: r5 off: -1 imm: 0
+		// netip.go:38: func AddrFrom16(a [16]byte) Addr {
+		asm.Instruction{OpCode: 0x7b, Dst: asm.R10, Src: asm.R1, Offset: -8}.WithSymbol("netip.AddrFrom16"), // StXMemDW dst: rfp src: r1 off: -8 imm: 0
+		{OpCode: 0x71, Dst: asm.R5, Src: asm.R2},                                                            // LdXMemB dst: r5 src: r2 off: 0 imm: 0
+		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -24},                                              // StXMemB dst: rfp src: r5 off: -24 imm: 0
+		{OpCode: 0x71, Dst: asm.R5, Src: asm.R2, Offset: 1},                                                 // LdXMemB dst: r5 src: r2 off: 1 imm: 0
+		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -23},                                              // StXMemB dst: rfp src: r5 off: -23 imm: 0
+		{OpCode: 0x71, Dst: asm.R5, Src: asm.R2, Offset: 2},                                                 // LdXMemB dst: r5 src: r2 off: 2 imm: 0
+		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -22},                                              // StXMemB dst: rfp src: r5 off: -22 imm: 0
+		{OpCode: 0x71, Dst: asm.R5, Src: asm.R2, Offset: 3},                                                 // LdXMemB dst: r5 src: r2 off: 3 imm: 0
+		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -21},                                              // StXMemB dst: rfp src: r5 off: -21 imm: 0
+		{OpCode: 0x71, Dst: asm.R5, Src: asm.R2, Offset: 4},                                                 // LdXMemB dst: r5 src: r2 off: 4 imm: 0
+		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -20},                                              // StXMemB dst: rfp src: r5 off: -20 imm: 0
+		{OpCode: 0x71, Dst: asm.R5, Src: asm.R2, Offset: 5},                                                 // LdXMemB dst: r5 src: r2 off: 5 imm: 0
+		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -19},                                              // StXMemB dst: rfp src: r5 off: -19 imm: 0
+		{OpCode: 0x71, Dst: asm.R5, Src: asm.R2, Offset: 6},                                                 // LdXMemB dst: r5 src: r2 off: 6 imm: 0
+		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -18},                                              // StXMemB dst: rfp src: r5 off: -18 imm: 0
+		{OpCode: 0x71, Dst: asm.R5, Src: asm.R2, Offset: 7},                                                 // LdXMemB dst: r5 src: r2 off: 7 imm: 0
+		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -17},                                              // StXMemB dst: rfp src: r5 off: -17 imm: 0
+		{OpCode: 0x71, Dst: asm.R5, Src: asm.R2, Offset: 8},                                                 // LdXMemB dst: r5 src: r2 off: 8 imm: 0
+		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -16},                                              // StXMemB dst: rfp src: r5 off: -16 imm: 0
+		{OpCode: 0x71, Dst: asm.R5, Src: asm.R2, Offset: 9},                                                 // LdXMemB dst: r5 src: r2 off: 9 imm: 0
+		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -15},                                              // StXMemB dst: rfp src: r5 off: -15 imm: 0
+		{OpCode: 0x71, Dst: asm.R5, Src: asm.R2, Offset: 10},                                                // LdXMemB dst: r5 src: r2 off: 10 imm: 0
+		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -14},                                              // StXMemB dst: rfp src: r5 off: -14 imm: 0
+		{OpCode: 0x71, Dst: asm.R5, Src: asm.R2, Offset: 11},                                                // LdXMemB dst: r5 src: r2 off: 11 imm: 0
+		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -13},                                              // StXMemB dst: rfp src: r5 off: -13 imm: 0
+		{OpCode: 0x71, Dst: asm.R5, Src: asm.R2, Offset: 12},                                                // LdXMemB dst: r5 src: r2 off: 12 imm: 0
+		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -12},                                              // StXMemB dst: rfp src: r5 off: -12 imm: 0
+		{OpCode: 0x71, Dst: asm.R5, Src: asm.R2, Offset: 13},                                                // LdXMemB dst: r5 src: r2 off: 13 imm: 0
+		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -11},                                              // StXMemB dst: rfp src: r5 off: -11 imm: 0
+		{OpCode: 0x71, Dst: asm.R5, Src: asm.R2, Offset: 14},                                                // LdXMemB dst: r5 src: r2 off: 14 imm: 0
+		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -10},                                              // StXMemB dst: rfp src: r5 off: -10 imm: 0
+		{OpCode: 0x71, Dst: asm.R5, Src: asm.R2, Offset: 15},                                                // LdXMemB dst: r5 src: r2 off: 15 imm: 0
+		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -9},                                               // StXMemB dst: rfp src: r5 off: -9 imm: 0
+		asm.Instruction{OpCode: 0x62, Dst: asm.R10, Offset: -40}.WithSymbol("netip.AddrFrom16.b0"),          // StMemW dst: rfp src: r0 off: -40 imm: 0
+		{OpCode: 0x62, Dst: asm.R10, Offset: -36},                                                           // StMemW dst: rfp src: r0 off: -36 imm: 0
+		{OpCode: 0x62, Dst: asm.R10, Offset: -32},                                                           // StMemW dst: rfp src: r0 off: -32 imm: 0
+		{OpCode: 0x62, Dst: asm.R10, Offset: -28},                                                           // StMemW dst: rfp src: r0 off: -28 imm: 0
+		{OpCode: 0x79, Dst: asm.R5, Src: asm.R10, Offset: -24},                                              // LdXMemDW dst: r5 src: rfp off: -24 imm: 0
+		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R5, Offset: -40},                                              // StXMemDW dst: rfp src: r5 off: -40 imm: 0
+		{OpCode: 0x79, Dst: asm.R5, Src: asm.R10, Offset: -16},                                              // LdXMemDW dst: r5 src: rfp off: -16 imm: 0
+		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R5, Offset: -32},                                              // StXMemDW dst: rfp src: r5 off: -32 imm: 0
+		{OpCode: 0x71, Dst: asm.R5, Src: asm.R10, Offset: -39},                                              // LdXMemB dst: r5 src: rfp off: -39 imm: 0
+		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -39},                                              // StXMemB dst: rfp src: r5 off: -39 imm: 0
+		{OpCode: 0x71, Dst: asm.R5, Src: asm.R10, Offset: -31},                                              // LdXMemB dst: r5 src: rfp off: -31 imm: 0
+		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -31},                                              // StXMemB dst: rfp src: r5 off: -31 imm: 0
 
-		// probe.go:81: if _, ok := maybe[src]; !ok {
-		asm.Instruction{OpCode: 0x7a, Dst: asm.R10, Offset: -32}.WithSymbol("verdict.b0"),              // StMemDW dst: rfp src: r0 off: -32 imm: 0
-		{OpCode: 0x7a, Dst: asm.R10, Offset: -24},                                                      // StMemDW dst: rfp src: r0 off: -24 imm: 0
+		// netip.go:39: return Addr{binary.BigEndian.Uint64(a[:8]), binary.BigEndian.Uint64(a[8:]), z6}
+		{OpCode: 0x7a, Dst: asm.R10, Offset: -64},              // StMemDW dst: rfp src: r0 off: -64 imm: 0
+		{OpCode: 0x7a, Dst: asm.R10, Offset: -56},              // StMemDW dst: rfp src: r0 off: -56 imm: 0
+		{OpCode: 0x7a, Dst: asm.R10, Offset: -48},              // StMemDW dst: rfp src: r0 off: -48 imm: 0
+		{OpCode: 0xbf, Dst: asm.R1, Src: asm.R10},              // MovReg dst: r1 src: rfp
+		{OpCode: 0x7, Dst: asm.R1, Constant: -40},              // AddImm dst: r1 imm: -40
+		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R1, Offset: -88}, // StXMemDW dst: rfp src: r1 off: -88 imm: 0
+		{OpCode: 0xb7, Dst: asm.R2},                            // MovImm dst: r2 imm: 0
+		{OpCode: 0xb7, Dst: asm.R3, Constant: 16},              // MovImm dst: r3 imm: 16
+		{OpCode: 0xb7, Dst: asm.R5, Constant: 8},               // MovImm dst: r5 imm: 8
+		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R2, Offset: -80}, // StXMemDW dst: rfp src: r2 off: -80 imm: 0
+		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R5, Offset: -72}, // StXMemDW dst: rfp src: r5 off: -72 imm: 0
+		{OpCode: 0x67, Dst: asm.R5},                            // LShImm dst: r5 imm: 0
+		asm.Instruction{OpCode: 0xb5, Dst: asm.R5, Offset: -1, Constant: 7}.WithReference("netip.AddrFrom16.panic"), // JLEImm dst: r5 off: -1 imm: 7 <netip.AddrFrom16.panic>
+		{OpCode: 0x17, Dst: asm.R5, Constant: 7},                                                       // SubImm dst: r5 imm: 7
+		asm.Instruction{OpCode: 0xb5, Dst: asm.R5, Offset: -1}.WithReference("netip.AddrFrom16.panic"), // JLEImm dst: r5 off: -1 imm: 0 <netip.AddrFrom16.panic>
+		{OpCode: 0xb7, Dst: asm.R4},                                                                    // MovImm dst: r4 imm: 0
+		{OpCode: 0xbf, Src: asm.R1},                                                                    // MovReg dst: r0 src: r1
+		{OpCode: 0xf, Src: asm.R4},                                                                     // AddReg dst: r0 src: r4
+		{OpCode: 0x71, Dst: asm.R9},                                                                    // LdXMemB dst: r9 src: r0 off: 0 imm: 0
+		{OpCode: 0x71, Dst: asm.R2, Offset: 1},                                                         // LdXMemB dst: r2 src: r0 off: 1 imm: 0
+		{OpCode: 0x67, Dst: asm.R2, Constant: 8},                                                       // LShImm dst: r2 imm: 8
+		{OpCode: 0x4f, Dst: asm.R9, Src: asm.R2},                                                       // OrReg dst: r9 src: r2
+		{OpCode: 0x71, Dst: asm.R2, Offset: 2},                                                         // LdXMemB dst: r2 src: r0 off: 2 imm: 0
+		{OpCode: 0x67, Dst: asm.R2, Constant: 16},                                                      // LShImm dst: r2 imm: 16
+		{OpCode: 0x4f, Dst: asm.R9, Src: asm.R2},                                                       // OrReg dst: r9 src: r2
+		{OpCode: 0x71, Dst: asm.R2, Offset: 3},                                                         // LdXMemB dst: r2 src: r0 off: 3 imm: 0
+		{OpCode: 0x67, Dst: asm.R2, Constant: 24},                                                      // LShImm dst: r2 imm: 24
+		{OpCode: 0x4f, Dst: asm.R9, Src: asm.R2},                                                       // OrReg dst: r9 src: r2
+		{OpCode: 0x71, Dst: asm.R2, Offset: 4},                                                         // LdXMemB dst: r2 src: r0 off: 4 imm: 0
+		{OpCode: 0x67, Dst: asm.R2, Constant: 32},                                                      // LShImm dst: r2 imm: 32
+		{OpCode: 0x4f, Dst: asm.R9, Src: asm.R2},                                                       // OrReg dst: r9 src: r2
+		{OpCode: 0x71, Dst: asm.R2, Offset: 5},                                                         // LdXMemB dst: r2 src: r0 off: 5 imm: 0
+		{OpCode: 0x67, Dst: asm.R2, Constant: 40},                                                      // LShImm dst: r2 imm: 40
+		{OpCode: 0x4f, Dst: asm.R9, Src: asm.R2},                                                       // OrReg dst: r9 src: r2
+		{OpCode: 0x71, Dst: asm.R2, Offset: 6},                                                         // LdXMemB dst: r2 src: r0 off: 6 imm: 0
+		{OpCode: 0x67, Dst: asm.R2, Constant: 48},                                                      // LShImm dst: r2 imm: 48
+		{OpCode: 0x4f, Dst: asm.R9, Src: asm.R2},                                                       // OrReg dst: r9 src: r2
+		{OpCode: 0x71, Dst: asm.R2, Offset: 7},                                                         // LdXMemB dst: r2 src: r0 off: 7 imm: 0
+		{OpCode: 0x67, Dst: asm.R2, Constant: 56},                                                      // LShImm dst: r2 imm: 56
+		{OpCode: 0x4f, Dst: asm.R9, Src: asm.R2},                                                       // OrReg dst: r9 src: r2
+		{OpCode: 0xdc, Dst: asm.R9, Constant: 64},                                                      // SwapBE dst: r9
+		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R9, Offset: -64},                                         // StXMemDW dst: rfp src: r9 off: -64 imm: 0
+		{OpCode: 0xbf, Dst: asm.R1, Src: asm.R10},                                                      // MovReg dst: r1 src: rfp
+		{OpCode: 0x7, Dst: asm.R1, Constant: -40},                                                      // AddImm dst: r1 imm: -40
+		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R1, Offset: -88},                                         // StXMemDW dst: rfp src: r1 off: -88 imm: 0
+		{OpCode: 0xb7, Dst: asm.R2},                                                                    // MovImm dst: r2 imm: 0
+		{OpCode: 0xb7, Dst: asm.R3, Constant: 16},                                                      // MovImm dst: r3 imm: 16
+		asm.Instruction{OpCode: 0xa5, Dst: asm.R3, Offset: -1, Constant: 8}.WithReference("netip.AddrFrom16.panic"), // JLTImm dst: r3 off: -1 imm: 8 <netip.AddrFrom16.panic>
+		{OpCode: 0x7, Dst: asm.R2, Constant: 8},                // AddImm dst: r2 imm: 8
+		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R2, Offset: -80}, // StXMemDW dst: rfp src: r2 off: -80 imm: 0
+		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R3, Offset: -72}, // StXMemDW dst: rfp src: r3 off: -72 imm: 0
+		{OpCode: 0xbf, Dst: asm.R5, Src: asm.R2},               // MovReg dst: r5 src: r2
+		{OpCode: 0xbf, Src: asm.R3},                            // MovReg dst: r0 src: r3
+		{OpCode: 0x67},                                         // LShImm dst: r0 imm: 0
+		{OpCode: 0x1f, Src: asm.R5},                            // SubReg dst: r0 src: r5
+		asm.Instruction{OpCode: 0xb5, Offset: -1, Constant: 7}.WithReference("netip.AddrFrom16.panic"), // JLEImm dst: r0 off: -1 imm: 7 <netip.AddrFrom16.panic>
+		{OpCode: 0x17, Constant: 7}, // SubImm dst: r0 imm: 7
+		asm.Instruction{OpCode: 0xb5, Offset: -1}.WithReference("netip.AddrFrom16.panic"), // JLEImm dst: r0 off: -1 imm: 0 <netip.AddrFrom16.panic>
+		{OpCode: 0xb7, Dst: asm.R4},              // MovImm dst: r4 imm: 0
+		{OpCode: 0xf, Dst: asm.R4, Src: asm.R5},  // AddReg dst: r4 src: r5
+		{OpCode: 0xbf, Dst: asm.R5, Src: asm.R3}, // MovReg dst: r5 src: r3
+		{OpCode: 0x67, Dst: asm.R5},              // LShImm dst: r5 imm: 0
+		{OpCode: 0x7, Dst: asm.R4, Constant: 7},  // AddImm dst: r4 imm: 7
+		asm.Instruction{OpCode: 0x3d, Dst: asm.R4, Src: asm.R5, Offset: -1}.WithReference("netip.AddrFrom16.panic"), // JGEReg dst: r4 off: -1 src: r5 <netip.AddrFrom16.panic>
+		{OpCode: 0x17, Dst: asm.R4, Constant: 7},               // SubImm dst: r4 imm: 7
+		{OpCode: 0xbf, Src: asm.R1},                            // MovReg dst: r0 src: r1
+		{OpCode: 0xf, Src: asm.R4},                             // AddReg dst: r0 src: r4
+		{OpCode: 0x71, Dst: asm.R9},                            // LdXMemB dst: r9 src: r0 off: 0 imm: 0
+		{OpCode: 0x71, Dst: asm.R2, Offset: 1},                 // LdXMemB dst: r2 src: r0 off: 1 imm: 0
+		{OpCode: 0x67, Dst: asm.R2, Constant: 8},               // LShImm dst: r2 imm: 8
+		{OpCode: 0x4f, Dst: asm.R9, Src: asm.R2},               // OrReg dst: r9 src: r2
+		{OpCode: 0x71, Dst: asm.R2, Offset: 2},                 // LdXMemB dst: r2 src: r0 off: 2 imm: 0
+		{OpCode: 0x67, Dst: asm.R2, Constant: 16},              // LShImm dst: r2 imm: 16
+		{OpCode: 0x4f, Dst: asm.R9, Src: asm.R2},               // OrReg dst: r9 src: r2
+		{OpCode: 0x71, Dst: asm.R2, Offset: 3},                 // LdXMemB dst: r2 src: r0 off: 3 imm: 0
+		{OpCode: 0x67, Dst: asm.R2, Constant: 24},              // LShImm dst: r2 imm: 24
+		{OpCode: 0x4f, Dst: asm.R9, Src: asm.R2},               // OrReg dst: r9 src: r2
+		{OpCode: 0x71, Dst: asm.R2, Offset: 4},                 // LdXMemB dst: r2 src: r0 off: 4 imm: 0
+		{OpCode: 0x67, Dst: asm.R2, Constant: 32},              // LShImm dst: r2 imm: 32
+		{OpCode: 0x4f, Dst: asm.R9, Src: asm.R2},               // OrReg dst: r9 src: r2
+		{OpCode: 0x71, Dst: asm.R2, Offset: 5},                 // LdXMemB dst: r2 src: r0 off: 5 imm: 0
+		{OpCode: 0x67, Dst: asm.R2, Constant: 40},              // LShImm dst: r2 imm: 40
+		{OpCode: 0x4f, Dst: asm.R9, Src: asm.R2},               // OrReg dst: r9 src: r2
+		{OpCode: 0x71, Dst: asm.R2, Offset: 6},                 // LdXMemB dst: r2 src: r0 off: 6 imm: 0
+		{OpCode: 0x67, Dst: asm.R2, Constant: 48},              // LShImm dst: r2 imm: 48
+		{OpCode: 0x4f, Dst: asm.R9, Src: asm.R2},               // OrReg dst: r9 src: r2
+		{OpCode: 0x71, Dst: asm.R2, Offset: 7},                 // LdXMemB dst: r2 src: r0 off: 7 imm: 0
+		{OpCode: 0x67, Dst: asm.R2, Constant: 56},              // LShImm dst: r2 imm: 56
+		{OpCode: 0x4f, Dst: asm.R9, Src: asm.R2},               // OrReg dst: r9 src: r2
+		{OpCode: 0xdc, Dst: asm.R9, Constant: 64},              // SwapBE dst: r9
+		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R9, Offset: -56}, // StXMemDW dst: rfp src: r9 off: -56 imm: 0
+		{OpCode: 0x7a, Dst: asm.R10, Offset: -48, Constant: 2}, // StMemDW dst: rfp src: r0 off: -48 imm: 2
+		{OpCode: 0x79, Dst: asm.R5, Src: asm.R10, Offset: -64}, // LdXMemDW dst: r5 src: rfp off: -64 imm: 0
+		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R5, Offset: -88}, // StXMemDW dst: rfp src: r5 off: -88 imm: 0
+		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R9, Offset: -80}, // StXMemDW dst: rfp src: r9 off: -80 imm: 0
+		{OpCode: 0xb7, Dst: asm.R5, Constant: 2},               // MovImm dst: r5 imm: 2
+		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R5, Offset: -72}, // StXMemDW dst: rfp src: r5 off: -72 imm: 0
+		{OpCode: 0x79, Dst: asm.R2, Src: asm.R10, Offset: -8},  // LdXMemDW dst: r2 src: rfp off: -8 imm: 0
+		{OpCode: 0x79, Dst: asm.R5, Src: asm.R10, Offset: -88}, // LdXMemDW dst: r5 src: rfp off: -88 imm: 0
+		{OpCode: 0x7b, Dst: asm.R2, Src: asm.R5},               // StXMemDW dst: r2 src: r5 off: 0 imm: 0
+		{OpCode: 0x79, Dst: asm.R5, Src: asm.R10, Offset: -80}, // LdXMemDW dst: r5 src: rfp off: -80 imm: 0
+		{OpCode: 0x7b, Dst: asm.R2, Src: asm.R5, Offset: 8},    // StXMemDW dst: r2 src: r5 off: 8 imm: 0
+		{OpCode: 0x79, Dst: asm.R5, Src: asm.R10, Offset: -72}, // LdXMemDW dst: r5 src: rfp off: -72 imm: 0
+		{OpCode: 0x7b, Dst: asm.R2, Src: asm.R5, Offset: 16},   // StXMemDW dst: r2 src: r5 off: 16 imm: 0
+		{OpCode: 0xb7}, // MovImm dst: r0 imm: 0
+		{OpCode: 0x95}, // Exit
+		asm.Instruction{OpCode: 0xb7, Constant: 1}.WithSymbol("netip.AddrFrom16.panic"), // MovImm dst: r0 imm: 1
+		{OpCode: 0x95}, // Exit
+
+		// probe.go:79: func verdict(src netip.Addr) int {
+		asm.Instruction{OpCode: 0x79, Dst: asm.R5, Src: asm.R1}.WithSymbol("verdict"), // LdXMemDW dst: r5 src: r1 off: 0 imm: 0
+		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R5, Offset: -24},                        // StXMemDW dst: rfp src: r5 off: -24 imm: 0
+		{OpCode: 0x79, Dst: asm.R5, Src: asm.R1, Offset: 8},                           // LdXMemDW dst: r5 src: r1 off: 8 imm: 0
+		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R5, Offset: -16},                        // StXMemDW dst: rfp src: r5 off: -16 imm: 0
+		{OpCode: 0x79, Dst: asm.R5, Src: asm.R1, Offset: 16},                          // LdXMemDW dst: r5 src: r1 off: 16 imm: 0
+		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R5, Offset: -8},                         // StXMemDW dst: rfp src: r5 off: -8 imm: 0
+
+		// probe.go:80: if _, ok := maybe[src]; !ok {
+		asm.Instruction{OpCode: 0x7a, Dst: asm.R10, Offset: -48}.WithSymbol("verdict.b0"),              // StMemDW dst: rfp src: r0 off: -48 imm: 0
+		{OpCode: 0x7a, Dst: asm.R10, Offset: -40},                                                      // StMemDW dst: rfp src: r0 off: -40 imm: 0
+		{OpCode: 0x7a, Dst: asm.R10, Offset: -32},                                                      // StMemDW dst: rfp src: r0 off: -32 imm: 0
+		{OpCode: 0x79, Dst: asm.R5, Src: asm.R10, Offset: -24},                                         // LdXMemDW dst: r5 src: rfp off: -24 imm: 0
+		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R5, Offset: -48},                                         // StXMemDW dst: rfp src: r5 off: -48 imm: 0
 		{OpCode: 0x79, Dst: asm.R5, Src: asm.R10, Offset: -16},                                         // LdXMemDW dst: r5 src: rfp off: -16 imm: 0
-		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R5, Offset: -32},                                         // StXMemDW dst: rfp src: r5 off: -32 imm: 0
+		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R5, Offset: -40},                                         // StXMemDW dst: rfp src: r5 off: -40 imm: 0
 		{OpCode: 0x79, Dst: asm.R5, Src: asm.R10, Offset: -8},                                          // LdXMemDW dst: r5 src: rfp off: -8 imm: 0
-		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R5, Offset: -24},                                         // StXMemDW dst: rfp src: r5 off: -24 imm: 0
+		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R5, Offset: -32},                                         // StXMemDW dst: rfp src: r5 off: -32 imm: 0
 		{OpCode: 0xbf, Dst: asm.R2, Src: asm.R10},                                                      // MovReg dst: r2 src: rfp
-		{OpCode: 0x7, Dst: asm.R2, Constant: -32},                                                      // AddImm dst: r2 imm: -32
+		{OpCode: 0x7, Dst: asm.R2, Constant: -48},                                                      // AddImm dst: r2 imm: -48
 		asm.Instruction{OpCode: 0x18, Dst: asm.R1, Src: asm.PseudoMapFD}.WithReference("maybe"),        // LoadMapPtr dst: r1 fd: 0 <maybe>
 		{OpCode: 0x85, Constant: 89},                                                                   // Call FnMapPeekElem
 		{OpCode: 0xb7, Dst: asm.R1, Constant: 1},                                                       // MovImm dst: r1 imm: 1
-		asm.Instruction{OpCode: 0x15, Offset: -1}.WithReference("verdict.L6"),                          // JEqImm dst: r0 off: -1 imm: 0 <verdict.L6>
+		asm.Instruction{OpCode: 0x15, Offset: -1}.WithReference("verdict.L1"),                          // JEqImm dst: r0 off: -1 imm: 0 <verdict.L1>
 		{OpCode: 0xb7, Dst: asm.R1},                                                                    // MovImm dst: r1 imm: 0
-		asm.Instruction{OpCode: 0x7b, Dst: asm.R10, Src: asm.R1, Offset: -40}.WithSymbol("verdict.L6"), // StXMemDW dst: rfp src: r1 off: -40 imm: 0
+		asm.Instruction{OpCode: 0x7b, Dst: asm.R10, Src: asm.R1, Offset: -56}.WithSymbol("verdict.L1"), // StXMemDW dst: rfp src: r1 off: -56 imm: 0
 		asm.Instruction{OpCode: 0x55, Dst: asm.R1, Offset: -1}.WithReference("verdict.b2"),             // JNEImm dst: r1 off: -1 imm: 0 <verdict.b2>
 
-		// probe.go:82: return bpf.XDPPass
+		// probe.go:81: return bpf.XDPPass
 		asm.Instruction{OpCode: 0xb7, Constant: 2}.WithSymbol("verdict.b1"), // MovImm dst: r0 imm: 2
 		{OpCode: 0x95}, // Exit
 
-		// probe.go:85: n, ok := blocked[src]
+		// probe.go:84: n, ok := blocked[src]
 		asm.Instruction{OpCode: 0xbf, Dst: asm.R2, Src: asm.R10}.WithSymbol("verdict.b2"), // MovReg dst: r2 src: rfp
-		{OpCode: 0x7, Dst: asm.R2, Constant: -16},                                         // AddImm dst: r2 imm: -16
+		{OpCode: 0x7, Dst: asm.R2, Constant: -24},                                         // AddImm dst: r2 imm: -24
 		{OpCode: 0xb7}, // MovImm dst: r0 imm: 0
 		asm.Instruction{OpCode: 0x18, Dst: asm.R1, Src: asm.PseudoMapFD}.WithReference("blocked"), // LoadMapPtr dst: r1 fd: 0 <blocked>
 		{OpCode: 0x85, Constant: 1}, // Call FnMapLookupElem
-		asm.Instruction{OpCode: 0x15, Offset: -1}.WithSymbol("verdict.L7").WithReference("verdict.L8"), // JEqImm dst: r0 off: -1 imm: 0 <verdict.L8>
+		asm.Instruction{OpCode: 0x15, Offset: -1}.WithSymbol("verdict.L2").WithReference("verdict.L3"), // JEqImm dst: r0 off: -1 imm: 0 <verdict.L3>
 		{OpCode: 0x79, Dst: asm.R1},                                                                    // LdXMemDW dst: r1 src: r0 off: 0 imm: 0
-		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R1, Offset: -40},                                         // StXMemDW dst: rfp src: r1 off: -40 imm: 0
-		{OpCode: 0x7a, Dst: asm.R10, Offset: -32, Constant: 1},                                         // StMemDW dst: rfp src: r0 off: -32 imm: 1
-		asm.Instruction{OpCode: 0x5, Offset: -1}.WithReference("verdict.L9"),                           // Ja off: -1 <verdict.L9>
-		asm.Instruction{OpCode: 0x7a, Dst: asm.R10, Offset: -40}.WithSymbol("verdict.L8"),              // StMemDW dst: rfp src: r0 off: -40 imm: 0
-		{OpCode: 0x7a, Dst: asm.R10, Offset: -32},                                                      // StMemDW dst: rfp src: r0 off: -32 imm: 0
-		asm.Instruction{OpCode: 0x79, Dst: asm.R1, Src: asm.R10, Offset: -32}.WithSymbol("verdict.L9"), // LdXMemDW dst: r1 src: rfp off: -32 imm: 0
+		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R1, Offset: -56},                                         // StXMemDW dst: rfp src: r1 off: -56 imm: 0
+		{OpCode: 0x7a, Dst: asm.R10, Offset: -48, Constant: 1},                                         // StMemDW dst: rfp src: r0 off: -48 imm: 1
+		asm.Instruction{OpCode: 0x5, Offset: -1}.WithReference("verdict.L4"),                           // Ja off: -1 <verdict.L4>
+		asm.Instruction{OpCode: 0x7a, Dst: asm.R10, Offset: -56}.WithSymbol("verdict.L3"),              // StMemDW dst: rfp src: r0 off: -56 imm: 0
+		{OpCode: 0x7a, Dst: asm.R10, Offset: -48},                                                      // StMemDW dst: rfp src: r0 off: -48 imm: 0
+		asm.Instruction{OpCode: 0x79, Dst: asm.R1, Src: asm.R10, Offset: -48}.WithSymbol("verdict.L4"), // LdXMemDW dst: r1 src: rfp off: -48 imm: 0
 		asm.Instruction{OpCode: 0x55, Dst: asm.R1, Offset: -1}.WithReference("verdict.b4"),             // JNEImm dst: r1 off: -1 imm: 0 <verdict.b4>
 
-		// probe.go:87: return bpf.XDPPass
+		// probe.go:86: return bpf.XDPPass
 		asm.Instruction{OpCode: 0xb7, Constant: 2}.WithSymbol("verdict.b3"), // MovImm dst: r0 imm: 2
 		{OpCode: 0x95}, // Exit
 
-		// probe.go:89: blocked[src] = n + 1
-		asm.Instruction{OpCode: 0x79, Src: asm.R10, Offset: -40}.WithSymbol("verdict.b4"), // LdXMemDW dst: r0 src: rfp off: -40 imm: 0
+		// probe.go:88: blocked[src] = n + 1
+		asm.Instruction{OpCode: 0x79, Src: asm.R10, Offset: -56}.WithSymbol("verdict.b4"), // LdXMemDW dst: r0 src: rfp off: -56 imm: 0
 		{OpCode: 0x7, Constant: 1},                                                                // AddImm dst: r0 imm: 1
-		{OpCode: 0x7b, Dst: asm.R10, Offset: -24},                                                 // StXMemDW dst: rfp src: r0 off: -24 imm: 0
+		{OpCode: 0x7b, Dst: asm.R10, Offset: -40},                                                 // StXMemDW dst: rfp src: r0 off: -40 imm: 0
 		{OpCode: 0xbf, Dst: asm.R2, Src: asm.R10},                                                 // MovReg dst: r2 src: rfp
-		{OpCode: 0x7, Dst: asm.R2, Constant: -16},                                                 // AddImm dst: r2 imm: -16
+		{OpCode: 0x7, Dst: asm.R2, Constant: -24},                                                 // AddImm dst: r2 imm: -24
 		{OpCode: 0xbf, Dst: asm.R3, Src: asm.R10},                                                 // MovReg dst: r3 src: rfp
-		{OpCode: 0x7, Dst: asm.R3, Constant: -24},                                                 // AddImm dst: r3 imm: -24
+		{OpCode: 0x7, Dst: asm.R3, Constant: -40},                                                 // AddImm dst: r3 imm: -40
 		asm.Instruction{OpCode: 0x18, Dst: asm.R1, Src: asm.PseudoMapFD}.WithReference("blocked"), // LoadMapPtr dst: r1 fd: 0 <blocked>
 		{OpCode: 0xb7, Dst: asm.R4},                                                               // MovImm dst: r4 imm: 0
 		{OpCode: 0x85, Constant: 2},                                                               // Call FnMapUpdateElem
 
-		// probe.go:90: return bpf.XDPDrop
+		// probe.go:89: return bpf.XDPDrop
 		{OpCode: 0xb7, Constant: 1}, // MovImm dst: r0 imm: 1
 		{OpCode: 0x95},              // Exit
 	}

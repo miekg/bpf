@@ -3,15 +3,17 @@
 package main
 
 import (
-	"encoding/binary"
+	"net/netip"
+	"unsafe"
 
 	"github.com/miekg/bpf"
+	"github.com/miekg/bpf/klib/pkt"
 )
 
 var (
 	// The sources to drop, and how many packets of each were. Userland
-	// fills it.
-	blocked = make(map[Addr]uint64, 1<<20)
+	// fills it. The key is a netip.Addr on both sides, IPv4 or IPv6.
+	blocked = make(map[netip.Addr]uint64, 1<<20)
 
 	// The same addresses as a bloom filter: a set that says "certainly
 	// not in it" or "probably in it", and is small enough to stay in the
@@ -20,7 +22,7 @@ var (
 	// from here.
 	//
 	//bpf:bloom
-	maybe = make(map[Addr]struct{}, 1<<20)
+	maybe = make(map[netip.Addr]struct{}, 1<<20)
 )
 
 const (
@@ -35,15 +37,15 @@ var stages = [2]func(*bpf.XDP) int{v4: ipv4, v6: ipv6}
 
 //bpf:xdp
 func entry(ctx *bpf.XDP) int {
-	pkt := ctx.Packet()
-	if len(pkt) < 14 {
+	p := ctx.Packet()
+	if len(p) < pkt.EthernetLen {
 		return bpf.XDPPass
 	}
 	var stage uint32
-	switch binary.BigEndian.Uint16(pkt[12:14]) {
-	case 0x0800:
+	switch (*pkt.Ethernet)(unsafe.Pointer(&p[0])).Proto {
+	case pkt.Htons(pkt.EtherIPv4):
 		stage = v4
-	case 0x86dd:
+	case pkt.Htons(pkt.EtherIPv6):
 		stage = v6
 	default:
 		return bpf.XDPPass
@@ -56,28 +58,25 @@ func entry(ctx *bpf.XDP) int {
 
 //bpf:xdp
 func ipv4(ctx *bpf.XDP) int {
-	pkt := ctx.Packet()
-	if len(pkt) < 14+20 {
+	p := ctx.Packet()
+	if len(p) < pkt.EthernetLen+pkt.IPv4Len {
 		return bpf.XDPPass
 	}
-	var src Addr
-	src[10], src[11] = 0xff, 0xff
-	copy(src[12:], pkt[14+12:14+16])
-	return verdict(src)
+	ip := (*pkt.IPv4)(unsafe.Pointer(&p[pkt.EthernetLen]))
+	return verdict(netip.AddrFrom4(ip.Src))
 }
 
 //bpf:xdp
 func ipv6(ctx *bpf.XDP) int {
-	pkt := ctx.Packet()
-	if len(pkt) < 14+40 {
+	p := ctx.Packet()
+	if len(p) < pkt.EthernetLen+pkt.IPv6Len {
 		return bpf.XDPPass
 	}
-	var src Addr
-	copy(src[:], pkt[14+8:14+24])
-	return verdict(src)
+	ip := (*pkt.IPv6)(unsafe.Pointer(&p[pkt.EthernetLen]))
+	return verdict(netip.AddrFrom16(ip.Src))
 }
 
-func verdict(src Addr) int {
+func verdict(src netip.Addr) int {
 	if _, ok := maybe[src]; !ok {
 		return bpf.XDPPass
 	}
