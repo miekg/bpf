@@ -141,8 +141,8 @@ func bpfSpec() (*ebpf.CollectionSpec, error) {
 // execveRelos lists the instructions of execve that add the offset of a kernel
 // struct field or call a kernel function.
 var execveRelos = []rt.Relo{
-	{Insn: 50, Fields: []rt.FieldRef{{Struct: "task_struct", Member: "real_parent", Size: 8}}},
-	{Insn: 57, Fields: []rt.FieldRef{{Struct: "task_struct", Member: "tgid", Size: 4}}},
+	{Insn: 64, Fields: []rt.FieldRef{{Struct: "task_struct", Member: "real_parent", Size: 8}}},
+	{Insn: 71, Fields: []rt.FieldRef{{Struct: "task_struct", Member: "tgid", Size: 4}}},
 }
 
 // execveFuncs names the functions in execveInsns, by instruction index.
@@ -160,14 +160,14 @@ var execveLines = []rt.Line{
 	{Insn: 25, File: "probe.go", Line: 34, Text: "if quiet {"},
 	{Insn: 28, File: "probe.go", Line: 35, Text: "return 0"},
 	{Insn: 30, File: "probe.go", Line: 38, Text: "var ev Event"},
-	{Insn: 42, File: "probe.go", Line: 39, Text: "ev.Pid = uint32(bpf.GetCurrentPidTgid() >> 32)"},
-	{Insn: 47, File: "probe.go", Line: 40, Text: "ev.PPid = uint32(bpf.CurrentTask[task]().RealParent.Tgid)"},
-	{Insn: 67, File: "probe.go", Line: 41, Text: "ev.Uid = uid"},
-	{Insn: 69, File: "probe.go", Line: 42, Text: "bpf.GetCurrentComm(&ev.Comm)"},
-	{Insn: 74, File: "probe.go", Line: 43, Text: "bpf.ProbeReadUserStr(&ev.File, ctx.Args[0])"},
-	{Insn: 80, File: "probe.go", Line: 44, Text: "select {"},
-	{Insn: 91, File: "probe.go", Line: 49, Text: "return 0"},
-	{Insn: 93, File: "probe.go", Line: 47, Text: "atomic.AddUint64(&lost, 1)"},
+	{Insn: 54, File: "probe.go", Line: 39, Text: "ev.Pid = uint32(bpf.GetCurrentPidTgid() >> 32)"},
+	{Insn: 61, File: "probe.go", Line: 40, Text: "ev.PPid = uint32(bpf.CurrentTask[task]().RealParent.Tgid)"},
+	{Insn: 81, File: "probe.go", Line: 41, Text: "ev.Uid = uid"},
+	{Insn: 85, File: "probe.go", Line: 42, Text: "bpf.GetCurrentComm(&ev.Comm)"},
+	{Insn: 90, File: "probe.go", Line: 43, Text: "bpf.ProbeReadUserStr(&ev.File, ctx.Args[0])"},
+	{Insn: 96, File: "probe.go", Line: 44, Text: "select {"},
+	{Insn: 107, File: "probe.go", Line: 49, Text: "return 0"},
+	{Insn: 109, File: "probe.go", Line: 47, Text: "atomic.AddUint64(&lost, 1)"},
 }
 
 // execveInsns is func execve compiled to eBPF.
@@ -217,18 +217,30 @@ func execveInsns() asm.Instructions {
 		{OpCode: 0x95}, // Exit
 
 		// probe.go:38: var ev Event
-		asm.Instruction{OpCode: 0x7a, Dst: asm.R10, Offset: -112}.WithSymbol("execve.b2"), // StMemDW dst: rfp src: r0 off: -112 imm: 0
-		{OpCode: 0x7a, Dst: asm.R10, Offset: -104},                                        // StMemDW dst: rfp src: r0 off: -104 imm: 0
-		{OpCode: 0x7a, Dst: asm.R10, Offset: -96},                                         // StMemDW dst: rfp src: r0 off: -96 imm: 0
-		{OpCode: 0x7a, Dst: asm.R10, Offset: -88},                                         // StMemDW dst: rfp src: r0 off: -88 imm: 0
-		{OpCode: 0x7a, Dst: asm.R10, Offset: -80},                                         // StMemDW dst: rfp src: r0 off: -80 imm: 0
-		{OpCode: 0x7a, Dst: asm.R10, Offset: -72},                                         // StMemDW dst: rfp src: r0 off: -72 imm: 0
-		{OpCode: 0x7a, Dst: asm.R10, Offset: -64},                                         // StMemDW dst: rfp src: r0 off: -64 imm: 0
-		{OpCode: 0x7a, Dst: asm.R10, Offset: -56},                                         // StMemDW dst: rfp src: r0 off: -56 imm: 0
-		{OpCode: 0x7a, Dst: asm.R10, Offset: -48},                                         // StMemDW dst: rfp src: r0 off: -48 imm: 0
-		{OpCode: 0x7a, Dst: asm.R10, Offset: -40},                                         // StMemDW dst: rfp src: r0 off: -40 imm: 0
-		{OpCode: 0x7a, Dst: asm.R10, Offset: -32},                                         // StMemDW dst: rfp src: r0 off: -32 imm: 0
-		{OpCode: 0x7a, Dst: asm.R10, Offset: -24},                                         // StMemDW dst: rfp src: r0 off: -24 imm: 0
+		asm.Instruction{OpCode: 0x62, Dst: asm.R10, Offset: -112}.WithSymbol("execve.b2"), // StMemW dst: rfp src: r0 off: -112 imm: 0
+		{OpCode: 0x62, Dst: asm.R10, Offset: -108},                                        // StMemW dst: rfp src: r0 off: -108 imm: 0
+		{OpCode: 0x62, Dst: asm.R10, Offset: -104},                                        // StMemW dst: rfp src: r0 off: -104 imm: 0
+		{OpCode: 0x62, Dst: asm.R10, Offset: -100},                                        // StMemW dst: rfp src: r0 off: -100 imm: 0
+		{OpCode: 0x62, Dst: asm.R10, Offset: -96},                                         // StMemW dst: rfp src: r0 off: -96 imm: 0
+		{OpCode: 0x62, Dst: asm.R10, Offset: -92},                                         // StMemW dst: rfp src: r0 off: -92 imm: 0
+		{OpCode: 0x62, Dst: asm.R10, Offset: -88},                                         // StMemW dst: rfp src: r0 off: -88 imm: 0
+		{OpCode: 0x62, Dst: asm.R10, Offset: -84},                                         // StMemW dst: rfp src: r0 off: -84 imm: 0
+		{OpCode: 0x62, Dst: asm.R10, Offset: -80},                                         // StMemW dst: rfp src: r0 off: -80 imm: 0
+		{OpCode: 0x62, Dst: asm.R10, Offset: -76},                                         // StMemW dst: rfp src: r0 off: -76 imm: 0
+		{OpCode: 0x62, Dst: asm.R10, Offset: -72},                                         // StMemW dst: rfp src: r0 off: -72 imm: 0
+		{OpCode: 0x62, Dst: asm.R10, Offset: -68},                                         // StMemW dst: rfp src: r0 off: -68 imm: 0
+		{OpCode: 0x62, Dst: asm.R10, Offset: -64},                                         // StMemW dst: rfp src: r0 off: -64 imm: 0
+		{OpCode: 0x62, Dst: asm.R10, Offset: -60},                                         // StMemW dst: rfp src: r0 off: -60 imm: 0
+		{OpCode: 0x62, Dst: asm.R10, Offset: -56},                                         // StMemW dst: rfp src: r0 off: -56 imm: 0
+		{OpCode: 0x62, Dst: asm.R10, Offset: -52},                                         // StMemW dst: rfp src: r0 off: -52 imm: 0
+		{OpCode: 0x62, Dst: asm.R10, Offset: -48},                                         // StMemW dst: rfp src: r0 off: -48 imm: 0
+		{OpCode: 0x62, Dst: asm.R10, Offset: -44},                                         // StMemW dst: rfp src: r0 off: -44 imm: 0
+		{OpCode: 0x62, Dst: asm.R10, Offset: -40},                                         // StMemW dst: rfp src: r0 off: -40 imm: 0
+		{OpCode: 0x62, Dst: asm.R10, Offset: -36},                                         // StMemW dst: rfp src: r0 off: -36 imm: 0
+		{OpCode: 0x62, Dst: asm.R10, Offset: -32},                                         // StMemW dst: rfp src: r0 off: -32 imm: 0
+		{OpCode: 0x62, Dst: asm.R10, Offset: -28},                                         // StMemW dst: rfp src: r0 off: -28 imm: 0
+		{OpCode: 0x62, Dst: asm.R10, Offset: -24},                                         // StMemW dst: rfp src: r0 off: -24 imm: 0
+		{OpCode: 0x62, Dst: asm.R10, Offset: -20},                                         // StMemW dst: rfp src: r0 off: -20 imm: 0
 
 		// probe.go:39: ev.Pid = uint32(bpf.GetCurrentPidTgid() >> 32)
 		{OpCode: 0x85, Constant: 14},                            // Call FnGetCurrentPidTgid
@@ -236,6 +248,8 @@ func execveInsns() asm.Instructions {
 		{OpCode: 0x77, Dst: asm.R8, Constant: 32},               // RShImm dst: r8 imm: 32
 		{OpCode: 0xbc, Dst: asm.R8, Src: asm.R8},                // MovReg32 dst: r8 src: r8
 		{OpCode: 0x63, Dst: asm.R10, Src: asm.R8, Offset: -112}, // StXMemW dst: rfp src: r8 off: -112 imm: 0
+		{OpCode: 0x71, Dst: asm.R5, Src: asm.R10, Offset: -111}, // LdXMemB dst: r5 src: rfp off: -111 imm: 0
+		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -111}, // StXMemB dst: rfp src: r5 off: -111 imm: 0
 
 		// probe.go:40: ev.PPid = uint32(bpf.CurrentTask[task]().RealParent.Tgid)
 		{OpCode: 0x85, Constant: 35},                            // Call FnGetCurrentTask
@@ -262,6 +276,8 @@ func execveInsns() asm.Instructions {
 		// probe.go:41: ev.Uid = uid
 		{OpCode: 0x79, Dst: asm.R1, Src: asm.R10, Offset: -8},   // LdXMemDW dst: r1 src: rfp off: -8 imm: 0
 		{OpCode: 0x63, Dst: asm.R10, Src: asm.R1, Offset: -104}, // StXMemW dst: rfp src: r1 off: -104 imm: 0
+		{OpCode: 0x71, Dst: asm.R5, Src: asm.R10, Offset: -103}, // LdXMemB dst: r5 src: rfp off: -103 imm: 0
+		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -103}, // StXMemB dst: rfp src: r5 off: -103 imm: 0
 
 		// probe.go:42: bpf.GetCurrentComm(&ev.Comm)
 		{OpCode: 0xbf, Dst: asm.R1, Src: asm.R10},  // MovReg dst: r1 src: rfp

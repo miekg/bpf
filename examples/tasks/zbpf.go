@@ -90,16 +90,16 @@ func bpfSpec() (*ebpf.CollectionSpec, error) {
 // tasksRelos lists the instructions of tasks that add the offset of a kernel
 // struct field or call a kernel function.
 var tasksRelos = []rt.Relo{
-	{Insn: 23, Fields: []rt.FieldRef{{Struct: "task_struct", Member: "pid", Size: 4}}, Offset: true},
-	{Insn: 27, Fields: []rt.FieldRef{{Struct: "task_struct", Member: "tgid", Size: 4}}, Offset: true},
-	{Insn: 31, Fields: []rt.FieldRef{{Struct: "task_struct", Member: "real_parent", Size: 8}}, Offset: true},
-	{Insn: 32, Fields: []rt.FieldRef{{Struct: "task_struct", Member: "tgid", Size: 4}}, Offset: true},
-	{Insn: 37, Fields: []rt.FieldRef{{Struct: "task_struct", Member: "comm", Size: 16}}},
-	{Insn: 50, Fields: []rt.FieldRef{{Struct: "task_struct", Member: "nvcsw", Size: 8}}, Offset: true},
-	{Insn: 52, Fields: []rt.FieldRef{{Struct: "task_struct", Member: "nivcsw", Size: 8}}, Offset: true},
-	{Insn: 70, Fields: []rt.FieldRef{{Struct: "bpf_iter_meta", Member: "seq", Size: 0}}, Offset: true},
-	{Insn: 77, Fields: []rt.FieldRef{{Struct: "task_struct", Member: "pid", Size: 4}}, Offset: true},
-	{Insn: 80, Fields: []rt.FieldRef{{Struct: "task_struct", Member: "tgid", Size: 4}}, Offset: true},
+	{Insn: 35, Fields: []rt.FieldRef{{Struct: "task_struct", Member: "pid", Size: 4}}, Offset: true},
+	{Insn: 41, Fields: []rt.FieldRef{{Struct: "task_struct", Member: "tgid", Size: 4}}, Offset: true},
+	{Insn: 45, Fields: []rt.FieldRef{{Struct: "task_struct", Member: "real_parent", Size: 8}}, Offset: true},
+	{Insn: 46, Fields: []rt.FieldRef{{Struct: "task_struct", Member: "tgid", Size: 4}}, Offset: true},
+	{Insn: 53, Fields: []rt.FieldRef{{Struct: "task_struct", Member: "comm", Size: 16}}},
+	{Insn: 70, Fields: []rt.FieldRef{{Struct: "task_struct", Member: "nvcsw", Size: 8}}, Offset: true},
+	{Insn: 74, Fields: []rt.FieldRef{{Struct: "task_struct", Member: "nivcsw", Size: 8}}, Offset: true},
+	{Insn: 106, Fields: []rt.FieldRef{{Struct: "bpf_iter_meta", Member: "seq", Size: 0}}, Offset: true},
+	{Insn: 113, Fields: []rt.FieldRef{{Struct: "task_struct", Member: "pid", Size: 4}}, Offset: true},
+	{Insn: 116, Fields: []rt.FieldRef{{Struct: "task_struct", Member: "tgid", Size: 4}}, Offset: true},
 }
 
 // tasksFuncs names the functions in tasksInsns, by instruction index.
@@ -117,16 +117,16 @@ var tasksLines = []rt.Line{
 	{Insn: 5, File: "probe.go", Line: 31, Text: "if !threads && t.Pid != t.Tgid {"},
 	{Insn: 9, File: "probe.go", Line: 32, Text: "return 0"},
 	{Insn: 11, File: "probe.go", Line: 34, Text: "rec := Task{"},
-	{Insn: 23, File: "probe.go", Line: 35, Text: "Pid:         t.Pid,"},
-	{Insn: 27, File: "probe.go", Line: 36, Text: "Tgid:        t.Tgid,"},
-	{Insn: 31, File: "probe.go", Line: 37, Text: "PPid:        t.RealParent.Tgid,"},
-	{Insn: 36, File: "probe.go", Line: 38, Text: "Comm:        t.Comm,"},
-	{Insn: 50, File: "probe.go", Line: 39, Text: "Voluntary:   t.Nvcsw,"},
-	{Insn: 52, File: "probe.go", Line: 40, Text: "Involuntary: t.Nivcsw,"},
-	{Insn: 54, File: "probe.go", Line: 34, Text: "rec := Task{"},
-	{Insn: 66, File: "probe.go", Line: 42, Text: "bpf.SeqWrite(ctx, &rec)"},
-	{Insn: 75, File: "probe.go", Line: 43, Text: "return 0"},
-	{Insn: 77, File: "probe.go", Line: 31, Text: "if !threads && t.Pid != t.Tgid {"},
+	{Insn: 35, File: "probe.go", Line: 35, Text: "Pid:         t.Pid,"},
+	{Insn: 41, File: "probe.go", Line: 36, Text: "Tgid:        t.Tgid,"},
+	{Insn: 45, File: "probe.go", Line: 37, Text: "PPid:        t.RealParent.Tgid,"},
+	{Insn: 52, File: "probe.go", Line: 38, Text: "Comm:        t.Comm,"},
+	{Insn: 70, File: "probe.go", Line: 39, Text: "Voluntary:   t.Nvcsw,"},
+	{Insn: 74, File: "probe.go", Line: 40, Text: "Involuntary: t.Nivcsw,"},
+	{Insn: 78, File: "probe.go", Line: 34, Text: "rec := Task{"},
+	{Insn: 102, File: "probe.go", Line: 42, Text: "bpf.SeqWrite(ctx, &rec)"},
+	{Insn: 111, File: "probe.go", Line: 43, Text: "return 0"},
+	{Insn: 113, File: "probe.go", Line: 31, Text: "if !threads && t.Pid != t.Tgid {"},
 }
 
 // tasksInsns is func tasks compiled to eBPF.
@@ -157,24 +157,38 @@ func tasksInsns() asm.Instructions {
 		{OpCode: 0x95}, // Exit
 
 		// probe.go:34: rec := Task{
-		asm.Instruction{OpCode: 0x7a, Dst: asm.R10, Offset: -48}.WithSymbol("tasks.b4"), // StMemDW dst: rfp src: r0 off: -48 imm: 0
-		{OpCode: 0x7a, Dst: asm.R10, Offset: -40},                                       // StMemDW dst: rfp src: r0 off: -40 imm: 0
-		{OpCode: 0x7a, Dst: asm.R10, Offset: -32},                                       // StMemDW dst: rfp src: r0 off: -32 imm: 0
-		{OpCode: 0x7a, Dst: asm.R10, Offset: -24},                                       // StMemDW dst: rfp src: r0 off: -24 imm: 0
-		{OpCode: 0x7a, Dst: asm.R10, Offset: -16},                                       // StMemDW dst: rfp src: r0 off: -16 imm: 0
-		{OpCode: 0x7a, Dst: asm.R10, Offset: -8},                                        // StMemDW dst: rfp src: r0 off: -8 imm: 0
-		{OpCode: 0x7a, Dst: asm.R10, Offset: -96},                                       // StMemDW dst: rfp src: r0 off: -96 imm: 0
-		{OpCode: 0x7a, Dst: asm.R10, Offset: -88},                                       // StMemDW dst: rfp src: r0 off: -88 imm: 0
-		{OpCode: 0x7a, Dst: asm.R10, Offset: -80},                                       // StMemDW dst: rfp src: r0 off: -80 imm: 0
-		{OpCode: 0x7a, Dst: asm.R10, Offset: -72},                                       // StMemDW dst: rfp src: r0 off: -72 imm: 0
-		{OpCode: 0x7a, Dst: asm.R10, Offset: -64},                                       // StMemDW dst: rfp src: r0 off: -64 imm: 0
-		{OpCode: 0x7a, Dst: asm.R10, Offset: -56},                                       // StMemDW dst: rfp src: r0 off: -56 imm: 0
+		asm.Instruction{OpCode: 0x62, Dst: asm.R10, Offset: -48}.WithSymbol("tasks.b4"), // StMemW dst: rfp src: r0 off: -48 imm: 0
+		{OpCode: 0x62, Dst: asm.R10, Offset: -44},                                       // StMemW dst: rfp src: r0 off: -44 imm: 0
+		{OpCode: 0x62, Dst: asm.R10, Offset: -40},                                       // StMemW dst: rfp src: r0 off: -40 imm: 0
+		{OpCode: 0x62, Dst: asm.R10, Offset: -36},                                       // StMemW dst: rfp src: r0 off: -36 imm: 0
+		{OpCode: 0x62, Dst: asm.R10, Offset: -32},                                       // StMemW dst: rfp src: r0 off: -32 imm: 0
+		{OpCode: 0x62, Dst: asm.R10, Offset: -28},                                       // StMemW dst: rfp src: r0 off: -28 imm: 0
+		{OpCode: 0x62, Dst: asm.R10, Offset: -24},                                       // StMemW dst: rfp src: r0 off: -24 imm: 0
+		{OpCode: 0x62, Dst: asm.R10, Offset: -20},                                       // StMemW dst: rfp src: r0 off: -20 imm: 0
+		{OpCode: 0x62, Dst: asm.R10, Offset: -16},                                       // StMemW dst: rfp src: r0 off: -16 imm: 0
+		{OpCode: 0x62, Dst: asm.R10, Offset: -12},                                       // StMemW dst: rfp src: r0 off: -12 imm: 0
+		{OpCode: 0x62, Dst: asm.R10, Offset: -8},                                        // StMemW dst: rfp src: r0 off: -8 imm: 0
+		{OpCode: 0x62, Dst: asm.R10, Offset: -4},                                        // StMemW dst: rfp src: r0 off: -4 imm: 0
+		{OpCode: 0x62, Dst: asm.R10, Offset: -96},                                       // StMemW dst: rfp src: r0 off: -96 imm: 0
+		{OpCode: 0x62, Dst: asm.R10, Offset: -92},                                       // StMemW dst: rfp src: r0 off: -92 imm: 0
+		{OpCode: 0x62, Dst: asm.R10, Offset: -88},                                       // StMemW dst: rfp src: r0 off: -88 imm: 0
+		{OpCode: 0x62, Dst: asm.R10, Offset: -84},                                       // StMemW dst: rfp src: r0 off: -84 imm: 0
+		{OpCode: 0x62, Dst: asm.R10, Offset: -80},                                       // StMemW dst: rfp src: r0 off: -80 imm: 0
+		{OpCode: 0x62, Dst: asm.R10, Offset: -76},                                       // StMemW dst: rfp src: r0 off: -76 imm: 0
+		{OpCode: 0x62, Dst: asm.R10, Offset: -72},                                       // StMemW dst: rfp src: r0 off: -72 imm: 0
+		{OpCode: 0x62, Dst: asm.R10, Offset: -68},                                       // StMemW dst: rfp src: r0 off: -68 imm: 0
+		{OpCode: 0x62, Dst: asm.R10, Offset: -64},                                       // StMemW dst: rfp src: r0 off: -64 imm: 0
+		{OpCode: 0x62, Dst: asm.R10, Offset: -60},                                       // StMemW dst: rfp src: r0 off: -60 imm: 0
+		{OpCode: 0x62, Dst: asm.R10, Offset: -56},                                       // StMemW dst: rfp src: r0 off: -56 imm: 0
+		{OpCode: 0x62, Dst: asm.R10, Offset: -52},                                       // StMemW dst: rfp src: r0 off: -52 imm: 0
 
 		// probe.go:35: Pid:         t.Pid,
 		{OpCode: 0x61, Dst: asm.R7, Src: asm.R8},               // LdXMemW dst: r7 src: r8 off: 0 imm: 0
 		{OpCode: 0x67, Dst: asm.R7, Constant: 32},              // LShImm dst: r7 imm: 32
 		{OpCode: 0xc7, Dst: asm.R7, Constant: 32},              // ArShImm dst: r7 imm: 32
 		{OpCode: 0x63, Dst: asm.R10, Src: asm.R7, Offset: -96}, // StXMemW dst: rfp src: r7 off: -96 imm: 0
+		{OpCode: 0x71, Dst: asm.R5, Src: asm.R10, Offset: -95}, // LdXMemB dst: r5 src: rfp off: -95 imm: 0
+		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -95}, // StXMemB dst: rfp src: r5 off: -95 imm: 0
 
 		// probe.go:36: Tgid:        t.Tgid,
 		{OpCode: 0x61, Dst: asm.R7, Src: asm.R8},               // LdXMemW dst: r7 src: r8 off: 0 imm: 0
@@ -188,6 +202,8 @@ func tasksInsns() asm.Instructions {
 		{OpCode: 0x67, Dst: asm.R7, Constant: 32},              // LShImm dst: r7 imm: 32
 		{OpCode: 0xc7, Dst: asm.R7, Constant: 32},              // ArShImm dst: r7 imm: 32
 		{OpCode: 0x63, Dst: asm.R10, Src: asm.R7, Offset: -88}, // StXMemW dst: rfp src: r7 off: -88 imm: 0
+		{OpCode: 0x71, Dst: asm.R5, Src: asm.R10, Offset: -87}, // LdXMemB dst: r5 src: rfp off: -87 imm: 0
+		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -87}, // StXMemB dst: rfp src: r5 off: -87 imm: 0
 
 		// probe.go:38: Comm:        t.Comm,
 		{OpCode: 0xbf, Dst: asm.R3, Src: asm.R8},                // MovReg dst: r3 src: r8
@@ -204,14 +220,22 @@ func tasksInsns() asm.Instructions {
 		{OpCode: 0x63, Dst: asm.R10, Src: asm.R5, Offset: -76},  // StXMemW dst: rfp src: r5 off: -76 imm: 0
 		{OpCode: 0x61, Dst: asm.R5, Src: asm.R10, Offset: -100}, // LdXMemW dst: r5 src: rfp off: -100 imm: 0
 		{OpCode: 0x63, Dst: asm.R10, Src: asm.R5, Offset: -72},  // StXMemW dst: rfp src: r5 off: -72 imm: 0
+		{OpCode: 0x71, Dst: asm.R5, Src: asm.R10, Offset: -79},  // LdXMemB dst: r5 src: rfp off: -79 imm: 0
+		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -79},  // StXMemB dst: rfp src: r5 off: -79 imm: 0
+		{OpCode: 0x71, Dst: asm.R5, Src: asm.R10, Offset: -71},  // LdXMemB dst: r5 src: rfp off: -71 imm: 0
+		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -71},  // StXMemB dst: rfp src: r5 off: -71 imm: 0
 
 		// probe.go:39: Voluntary:   t.Nvcsw,
 		{OpCode: 0x79, Dst: asm.R7, Src: asm.R8},               // LdXMemDW dst: r7 src: r8 off: 0 imm: 0
 		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R7, Offset: -64}, // StXMemDW dst: rfp src: r7 off: -64 imm: 0
+		{OpCode: 0x71, Dst: asm.R5, Src: asm.R10, Offset: -63}, // LdXMemB dst: r5 src: rfp off: -63 imm: 0
+		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -63}, // StXMemB dst: rfp src: r5 off: -63 imm: 0
 
 		// probe.go:40: Involuntary: t.Nivcsw,
 		{OpCode: 0x79, Dst: asm.R7, Src: asm.R8},               // LdXMemDW dst: r7 src: r8 off: 0 imm: 0
 		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R7, Offset: -56}, // StXMemDW dst: rfp src: r7 off: -56 imm: 0
+		{OpCode: 0x71, Dst: asm.R5, Src: asm.R10, Offset: -55}, // LdXMemB dst: r5 src: rfp off: -55 imm: 0
+		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -55}, // StXMemB dst: rfp src: r5 off: -55 imm: 0
 
 		// probe.go:34: rec := Task{
 		{OpCode: 0x79, Dst: asm.R5, Src: asm.R10, Offset: -96}, // LdXMemDW dst: r5 src: rfp off: -96 imm: 0
@@ -224,8 +248,20 @@ func tasksInsns() asm.Instructions {
 		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R5, Offset: -24}, // StXMemDW dst: rfp src: r5 off: -24 imm: 0
 		{OpCode: 0x79, Dst: asm.R5, Src: asm.R10, Offset: -64}, // LdXMemDW dst: r5 src: rfp off: -64 imm: 0
 		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R5, Offset: -16}, // StXMemDW dst: rfp src: r5 off: -16 imm: 0
-		{OpCode: 0xbf, Dst: asm.R5, Src: asm.R7},               // MovReg dst: r5 src: r7
+		{OpCode: 0x79, Dst: asm.R5, Src: asm.R10, Offset: -56}, // LdXMemDW dst: r5 src: rfp off: -56 imm: 0
 		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R5, Offset: -8},  // StXMemDW dst: rfp src: r5 off: -8 imm: 0
+		{OpCode: 0x71, Dst: asm.R5, Src: asm.R10, Offset: -47}, // LdXMemB dst: r5 src: rfp off: -47 imm: 0
+		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -47}, // StXMemB dst: rfp src: r5 off: -47 imm: 0
+		{OpCode: 0x71, Dst: asm.R5, Src: asm.R10, Offset: -39}, // LdXMemB dst: r5 src: rfp off: -39 imm: 0
+		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -39}, // StXMemB dst: rfp src: r5 off: -39 imm: 0
+		{OpCode: 0x71, Dst: asm.R5, Src: asm.R10, Offset: -31}, // LdXMemB dst: r5 src: rfp off: -31 imm: 0
+		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -31}, // StXMemB dst: rfp src: r5 off: -31 imm: 0
+		{OpCode: 0x71, Dst: asm.R5, Src: asm.R10, Offset: -23}, // LdXMemB dst: r5 src: rfp off: -23 imm: 0
+		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -23}, // StXMemB dst: rfp src: r5 off: -23 imm: 0
+		{OpCode: 0x71, Dst: asm.R5, Src: asm.R10, Offset: -15}, // LdXMemB dst: r5 src: rfp off: -15 imm: 0
+		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -15}, // StXMemB dst: rfp src: r5 off: -15 imm: 0
+		{OpCode: 0x71, Dst: asm.R5, Src: asm.R10, Offset: -7},  // LdXMemB dst: r5 src: rfp off: -7 imm: 0
+		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -7},  // StXMemB dst: rfp src: r5 off: -7 imm: 0
 
 		// probe.go:42: bpf.SeqWrite(ctx, &rec)
 		{OpCode: 0xbf, Dst: asm.R1, Src: asm.R10},               // MovReg dst: r1 src: rfp

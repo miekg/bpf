@@ -124,7 +124,7 @@ func bpfSpec() (*ebpf.CollectionSpec, error) {
 // struct field or call a kernel function.
 var enterRelos = []rt.Relo{
 	{Insn: 3, Fields: []rt.FieldRef{{Struct: "task_struct", Member: "tgid", Size: 4}}, Offset: true},
-	{Insn: 33, Fields: []rt.FieldRef{{Struct: "task_struct", Member: "comm", Size: 16}}},
+	{Insn: 38, Fields: []rt.FieldRef{{Struct: "task_struct", Member: "comm", Size: 16}}},
 }
 
 // enterFuncs names the functions in enterInsns, by instruction index.
@@ -145,7 +145,7 @@ var enterLines = []rt.Line{
 	{Insn: 23, File: "count.go", Line: 44, Text: "s.Calls++"},
 	{Insn: 26, File: "count.go", Line: 45, Text: "return 0"},
 	{Insn: 28, File: "count.go", Line: 47, Text: "calls[pid] = &Stat{Calls: 1, Comm: t.Comm}"},
-	{Insn: 49, File: "count.go", Line: 48, Text: "return 0"},
+	{Insn: 58, File: "count.go", Line: 48, Text: "return 0"},
 }
 
 // enterInsns is func enter compiled to eBPF.
@@ -199,10 +199,15 @@ func enterInsns() asm.Instructions {
 		{OpCode: 0x95}, // Exit
 
 		// count.go:47: calls[pid] = &Stat{Calls: 1, Comm: t.Comm}
-		asm.Instruction{OpCode: 0x7a, Dst: asm.R10, Offset: -32}.WithSymbol("enter.b4"),         // StMemDW dst: rfp src: r0 off: -32 imm: 0
-		{OpCode: 0x7a, Dst: asm.R10, Offset: -24},                                               // StMemDW dst: rfp src: r0 off: -24 imm: 0
-		{OpCode: 0x7a, Dst: asm.R10, Offset: -16},                                               // StMemDW dst: rfp src: r0 off: -16 imm: 0
+		asm.Instruction{OpCode: 0x62, Dst: asm.R10, Offset: -32}.WithSymbol("enter.b4"),         // StMemW dst: rfp src: r0 off: -32 imm: 0
+		{OpCode: 0x62, Dst: asm.R10, Offset: -28},                                               // StMemW dst: rfp src: r0 off: -28 imm: 0
+		{OpCode: 0x62, Dst: asm.R10, Offset: -24},                                               // StMemW dst: rfp src: r0 off: -24 imm: 0
+		{OpCode: 0x62, Dst: asm.R10, Offset: -20},                                               // StMemW dst: rfp src: r0 off: -20 imm: 0
+		{OpCode: 0x62, Dst: asm.R10, Offset: -16},                                               // StMemW dst: rfp src: r0 off: -16 imm: 0
+		{OpCode: 0x62, Dst: asm.R10, Offset: -12},                                               // StMemW dst: rfp src: r0 off: -12 imm: 0
 		{OpCode: 0x7a, Dst: asm.R10, Offset: -32, Constant: 1},                                  // StMemDW dst: rfp src: r0 off: -32 imm: 1
+		{OpCode: 0x71, Dst: asm.R5, Src: asm.R10, Offset: -31},                                  // LdXMemB dst: r5 src: rfp off: -31 imm: 0
+		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -31},                                  // StXMemB dst: rfp src: r5 off: -31 imm: 0
 		{OpCode: 0xbf, Dst: asm.R3, Src: asm.R9},                                                // MovReg dst: r3 src: r9
 		{OpCode: 0x7, Dst: asm.R3},                                                              // AddImm dst: r3 imm: 0
 		{OpCode: 0xbf, Dst: asm.R1, Src: asm.R10},                                               // MovReg dst: r1 src: rfp
@@ -213,6 +218,10 @@ func enterInsns() asm.Instructions {
 		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R5, Offset: -24},                                  // StXMemDW dst: rfp src: r5 off: -24 imm: 0
 		{OpCode: 0x79, Dst: asm.R5, Src: asm.R10, Offset: -40},                                  // LdXMemDW dst: r5 src: rfp off: -40 imm: 0
 		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R5, Offset: -16},                                  // StXMemDW dst: rfp src: r5 off: -16 imm: 0
+		{OpCode: 0x71, Dst: asm.R5, Src: asm.R10, Offset: -23},                                  // LdXMemB dst: r5 src: rfp off: -23 imm: 0
+		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -23},                                  // StXMemB dst: rfp src: r5 off: -23 imm: 0
+		{OpCode: 0x71, Dst: asm.R5, Src: asm.R10, Offset: -15},                                  // LdXMemB dst: r5 src: rfp off: -15 imm: 0
+		{OpCode: 0x73, Dst: asm.R10, Src: asm.R5, Offset: -15},                                  // StXMemB dst: rfp src: r5 off: -15 imm: 0
 		{OpCode: 0xbf, Dst: asm.R2, Src: asm.R10},                                               // MovReg dst: r2 src: rfp
 		{OpCode: 0x7, Dst: asm.R2, Constant: -8},                                                // AddImm dst: r2 imm: -8
 		{OpCode: 0xbf, Dst: asm.R3, Src: asm.R10},                                               // MovReg dst: r3 src: rfp

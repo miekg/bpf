@@ -81,34 +81,39 @@ func bpfSpec() (*ebpf.CollectionSpec, error) {
 // countFuncs names the functions in countInsns, by instruction index.
 var countFuncs = []rt.Func{
 	{Insn: 0, Name: "count", Params: []rt.Param{{Name: "ctx", Pointer: true}}},
+	{Insn: 69, Name: "pkt.Htons", Params: []rt.Param{{Name: "x", Pointer: false}}},
 }
 
 // countLines maps the instructions of countInsns to source lines. The kernel
 // quotes them in verifier errors.
 var countLines = []rt.Line{
-	{Insn: 0, File: "probe.go", Line: 15, Text: "func count(ctx *bpf.XDP) int {"},
-	{Insn: 1, File: "probe.go", Line: 16, Text: "pkt := ctx.Packet()"},
-	{Insn: 7, File: "probe.go", Line: 17, Text: "size := uint64(len(pkt))"},
-	{Insn: 9, File: "probe.go", Line: 19, Text: "key := Proto{EtherType: binary.BigEndian.Uint16(pkt[12:14])}"},
-	{Insn: 36, File: "probe.go", Line: 20, Text: "if key.EtherType == 0x0800 { // IPv4"},
-	{Insn: 38, File: "probe.go", Line: 21, Text: "key.IPProto = pkt[23]"},
-	{Insn: 45, File: "probe.go", Line: 24, Text: "c := packets[key]"},
-	{Insn: 51, File: "probe.go", Line: 25, Text: "if c == nil {"},
-	{Insn: 52, File: "probe.go", Line: 26, Text: "packets[key] = &Counter{Packets: 1, Bytes: size}"},
-	{Insn: 65, File: "probe.go", Line: 27, Text: "return bpf.XDPPass"},
-	{Insn: 67, File: "probe.go", Line: 29, Text: "atomic.AddUint64(&c.Packets, 1)"},
-	{Insn: 69, File: "probe.go", Line: 30, Text: "atomic.AddUint64(&c.Bytes, size)"},
-	{Insn: 70, File: "probe.go", Line: 31, Text: "return bpf.XDPPass"},
+	{Insn: 0, File: "probe.go", Line: 16, Text: "func count(ctx *bpf.XDP) int {"},
+	{Insn: 1, File: "probe.go", Line: 17, Text: "p := ctx.Packet()"},
+	{Insn: 7, File: "probe.go", Line: 18, Text: "size := uint64(len(p))"},
+	{Insn: 9, File: "probe.go", Line: 19, Text: "if len(p) < pkt.EthernetLen {"},
+	{Insn: 12, File: "probe.go", Line: 20, Text: "return bpf.XDPPass"},
+	{Insn: 18, File: "probe.go", Line: 25, Text: "key := Proto{EtherType: pkt.Htons(eth.Proto)}"},
+	{Insn: 25, File: "probe.go", Line: 26, Text: "if key.EtherType == pkt.EtherIPv4 && len(p) >= pkt.EthernetLen+pkt.IPv4Len {"},
+	{Insn: 32, File: "probe.go", Line: 27, Text: "key.IPProto = (*pkt.IPv4)(unsafe.Pointer(&p[pkt.EthernetLen])).Proto"},
+	{Insn: 35, File: "probe.go", Line: 30, Text: "c := packets[key]"},
+	{Insn: 41, File: "probe.go", Line: 31, Text: "if c == nil {"},
+	{Insn: 43, File: "probe.go", Line: 26, Text: "if key.EtherType == pkt.EtherIPv4 && len(p) >= pkt.EthernetLen+pkt.IPv4Len {"},
+	{Insn: 47, File: "probe.go", Line: 32, Text: "packets[key] = &Counter{Packets: 1, Bytes: size}"},
+	{Insn: 60, File: "probe.go", Line: 33, Text: "return bpf.XDPPass"},
+	{Insn: 62, File: "probe.go", Line: 35, Text: "atomic.AddUint64(&c.Packets, 1)"},
+	{Insn: 64, File: "probe.go", Line: 36, Text: "atomic.AddUint64(&c.Bytes, size)"},
+	{Insn: 65, File: "probe.go", Line: 37, Text: "return bpf.XDPPass"},
+	{Insn: 69, File: "pkt.go", Line: 56, Text: "func Htons(x uint16) uint16 { return bits.ReverseBytes16(x) }"},
 }
 
 // countInsns is func count compiled to eBPF.
 func countInsns() asm.Instructions {
 	return asm.Instructions{
 
-		// probe.go:15: func count(ctx *bpf.XDP) int {
+		// probe.go:16: func count(ctx *bpf.XDP) int {
 		asm.Instruction{OpCode: 0xbf, Dst: asm.R9, Src: asm.R1}.WithSymbol("count"), // MovReg dst: r9 src: r1
 
-		// probe.go:16: pkt := ctx.Packet()
+		// probe.go:17: p := ctx.Packet()
 		asm.Instruction{OpCode: 0x61, Dst: asm.R2, Src: asm.R9}.WithSymbol("count.b0"), // LdXMemW dst: r2 src: r9 off: 0 imm: 0
 		{OpCode: 0x61, Dst: asm.R3, Src: asm.R9, Offset: 4},                            // LdXMemW dst: r3 src: r9 off: 4 imm: 0
 		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R2, Offset: -24},                         // StXMemDW dst: rfp src: r2 off: -24 imm: 0
@@ -116,93 +121,100 @@ func countInsns() asm.Instructions {
 		{OpCode: 0x1f, Dst: asm.R3, Src: asm.R2},                                       // SubReg dst: r3 src: r2
 		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R3, Offset: -8},                          // StXMemDW dst: rfp src: r3 off: -8 imm: 0
 
-		// probe.go:17: size := uint64(len(pkt))
+		// probe.go:18: size := uint64(len(p))
 		{OpCode: 0xbf, Dst: asm.R9, Src: asm.R3}, // MovReg dst: r9 src: r3
 		{OpCode: 0x67, Dst: asm.R9},              // LShImm dst: r9 imm: 0
 
-		// probe.go:19: key := Proto{EtherType: binary.BigEndian.Uint16(pkt[12:14])}
-		{OpCode: 0x7a, Dst: asm.R10, Offset: -32}, // StMemDW dst: rfp src: r0 off: -32 imm: 0
-		{OpCode: 0x7a, Dst: asm.R10, Offset: -40}, // StMemDW dst: rfp src: r0 off: -40 imm: 0
-		{OpCode: 0x67, Dst: asm.R3},               // LShImm dst: r3 imm: 0
-		asm.Instruction{OpCode: 0xa5, Dst: asm.R3, Offset: -1, Constant: 14}.WithReference("count.panic"), // JLTImm dst: r3 off: -1 imm: 14 <count.panic>
-		{OpCode: 0xb7, Dst: asm.R3, Constant: 14},                                                         // MovImm dst: r3 imm: 14
-		asm.Instruction{OpCode: 0xa5, Dst: asm.R3, Offset: -1, Constant: 12}.WithReference("count.panic"), // JLTImm dst: r3 off: -1 imm: 12 <count.panic>
-		{OpCode: 0x7, Dst: asm.R2, Constant: 12},                                                          // AddImm dst: r2 imm: 12
-		{OpCode: 0x17, Dst: asm.R3, Constant: 12},                                                         // SubImm dst: r3 imm: 12
-		{OpCode: 0x79, Dst: asm.R1, Src: asm.R10, Offset: -16},                                            // LdXMemDW dst: r1 src: rfp off: -16 imm: 0
-		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R2, Offset: -64},                                            // StXMemDW dst: rfp src: r2 off: -64 imm: 0
-		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R1, Offset: -56},                                            // StXMemDW dst: rfp src: r1 off: -56 imm: 0
-		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R3, Offset: -48},                                            // StXMemDW dst: rfp src: r3 off: -48 imm: 0
-		{OpCode: 0x79, Dst: asm.R4, Src: asm.R10, Offset: -24},                                            // LdXMemDW dst: r4 src: rfp off: -24 imm: 0
-		{OpCode: 0x7, Dst: asm.R4, Constant: 14},                                                          // AddImm dst: r4 imm: 14
-		asm.Instruction{OpCode: 0x2d, Dst: asm.R4, Src: asm.R1, Offset: -1}.WithReference("count.panic"),  // JGTReg dst: r4 off: -1 src: r1 <count.panic>
-		{OpCode: 0xbf, Src: asm.R2},                                                                       // MovReg dst: r0 src: r2
-		{OpCode: 0xbf, Dst: asm.R5, Src: asm.R3},                                                          // MovReg dst: r5 src: r3
-		{OpCode: 0x67, Dst: asm.R5},                                                                       // LShImm dst: r5 imm: 0
-		asm.Instruction{OpCode: 0xa5, Dst: asm.R5, Offset: -1, Constant: 2}.WithReference("count.panic"),  // JLTImm dst: r5 off: -1 imm: 2 <count.panic>
-		{OpCode: 0xbf, Dst: asm.R4},                                                                       // MovReg dst: r4 src: r0
-		{OpCode: 0x7, Dst: asm.R4, Constant: 2},                                                           // AddImm dst: r4 imm: 2
-		asm.Instruction{OpCode: 0x2d, Dst: asm.R4, Src: asm.R1, Offset: -1}.WithReference("count.panic"),  // JGTReg dst: r4 off: -1 src: r1 <count.panic>
-		{OpCode: 0x69, Dst: asm.R8},                                                                       // LdXMemH dst: r8 src: r0 off: 0 imm: 0
-		{OpCode: 0xdc, Dst: asm.R8, Constant: 16},                                                         // SwapBE dst: r8
-		{OpCode: 0x6b, Dst: asm.R10, Src: asm.R8, Offset: -40},                                            // StXMemH dst: rfp src: r8 off: -40 imm: 0
-		{OpCode: 0x61, Dst: asm.R5, Src: asm.R10, Offset: -40},                                            // LdXMemW dst: r5 src: rfp off: -40 imm: 0
-		{OpCode: 0x63, Dst: asm.R10, Src: asm.R5, Offset: -32},                                            // StXMemW dst: rfp src: r5 off: -32 imm: 0
+		// probe.go:19: if len(p) < pkt.EthernetLen {
+		{OpCode: 0xbf, Src: asm.R3}, // MovReg dst: r0 src: r3
+		{OpCode: 0x67},              // LShImm dst: r0 imm: 0
+		asm.Instruction{OpCode: 0x75, Offset: -1, Constant: 14}.WithReference("count.b2"), // JSGEImm dst: r0 off: -1 imm: 14 <count.b2>
 
-		// probe.go:20: if key.EtherType == 0x0800 { // IPv4
-		{OpCode: 0x69, Dst: asm.R8, Src: asm.R10, Offset: -32},                                           // LdXMemH dst: r8 src: rfp off: -32 imm: 0
-		asm.Instruction{OpCode: 0x55, Dst: asm.R8, Offset: -1, Constant: 2048}.WithReference("count.b2"), // JNEImm dst: r8 off: -1 imm: 2048 <count.b2>
-
-		// probe.go:21: key.IPProto = pkt[23]
-		asm.Instruction{OpCode: 0x79, Src: asm.R10, Offset: -24}.WithSymbol("count.b1"), // LdXMemDW dst: r0 src: rfp off: -24 imm: 0
-		{OpCode: 0xbf, Dst: asm.R4},              // MovReg dst: r4 src: r0
-		{OpCode: 0x7, Dst: asm.R4, Constant: 24}, // AddImm dst: r4 imm: 24
-		{OpCode: 0xbf, Dst: asm.R5, Src: asm.R1}, // MovReg dst: r5 src: r1
+		// probe.go:20: return bpf.XDPPass
+		asm.Instruction{OpCode: 0xb7, Constant: 2}.WithSymbol("count.b1"), // MovImm dst: r0 imm: 2
+		{OpCode: 0x95}, // Exit
+		asm.Instruction{OpCode: 0xbf, Dst: asm.R4, Src: asm.R2}.WithSymbol("count.b2"),                   // MovReg dst: r4 src: r2
+		{OpCode: 0x7, Dst: asm.R4, Constant: 14},                                                         // AddImm dst: r4 imm: 14
+		{OpCode: 0x79, Dst: asm.R5, Src: asm.R10, Offset: -16},                                           // LdXMemDW dst: r5 src: rfp off: -16 imm: 0
 		asm.Instruction{OpCode: 0x2d, Dst: asm.R4, Src: asm.R5, Offset: -1}.WithReference("count.panic"), // JGTReg dst: r4 off: -1 src: r5 <count.panic>
-		{OpCode: 0x71, Dst: asm.R8, Offset: 23},                                                          // LdXMemB dst: r8 src: r0 off: 23 imm: 0
-		{OpCode: 0x73, Dst: asm.R10, Src: asm.R8, Offset: -30},                                           // StXMemB dst: rfp src: r8 off: -30 imm: 0
 
-		// probe.go:24: c := packets[key]
-		asm.Instruction{OpCode: 0xbf, Dst: asm.R2, Src: asm.R10}.WithSymbol("count.b2"), // MovReg dst: r2 src: rfp
+		// probe.go:25: key := Proto{EtherType: pkt.Htons(eth.Proto)}
+		{OpCode: 0x7a, Dst: asm.R10, Offset: -32},                                                   // StMemDW dst: rfp src: r0 off: -32 imm: 0
+		{OpCode: 0x7a, Dst: asm.R10, Offset: -40},                                                   // StMemDW dst: rfp src: r0 off: -40 imm: 0
+		{OpCode: 0x69, Dst: asm.R1, Src: asm.R2, Offset: 12},                                        // LdXMemH dst: r1 src: r2 off: 12 imm: 0
+		asm.Instruction{OpCode: 0x85, Src: asm.PseudoCall, Constant: -1}.WithReference("pkt.Htons"), // Call -1 <pkt.Htons>
+		{OpCode: 0x6b, Dst: asm.R10, Offset: -40},                                                   // StXMemH dst: rfp src: r0 off: -40 imm: 0
+		{OpCode: 0x61, Dst: asm.R5, Src: asm.R10, Offset: -40},                                      // LdXMemW dst: r5 src: rfp off: -40 imm: 0
+		{OpCode: 0x63, Dst: asm.R10, Src: asm.R5, Offset: -32},                                      // StXMemW dst: rfp src: r5 off: -32 imm: 0
+
+		// probe.go:26: if key.EtherType == pkt.EtherIPv4 && len(p) >= pkt.EthernetLen+pkt.IPv4Len {
+		{OpCode: 0x69, Dst: asm.R8, Src: asm.R10, Offset: -32},                                           // LdXMemH dst: r8 src: rfp off: -32 imm: 0
+		asm.Instruction{OpCode: 0x15, Dst: asm.R8, Offset: -1, Constant: 2048}.WithReference("count.b5"), // JEqImm dst: r8 off: -1 imm: 2048 <count.b5>
+		asm.Instruction{OpCode: 0x5, Offset: -1}.WithReference("count.b4"),                               // Ja off: -1 <count.b4>
+		asm.Instruction{OpCode: 0x79, Dst: asm.R4, Src: asm.R10, Offset: -24}.WithSymbol("count.b3"),     // LdXMemDW dst: r4 src: rfp off: -24 imm: 0
+		{OpCode: 0x7, Dst: asm.R4, Constant: 34},                                                         // AddImm dst: r4 imm: 34
+		{OpCode: 0x79, Dst: asm.R5, Src: asm.R10, Offset: -16},                                           // LdXMemDW dst: r5 src: rfp off: -16 imm: 0
+		asm.Instruction{OpCode: 0x2d, Dst: asm.R4, Src: asm.R5, Offset: -1}.WithReference("count.panic"), // JGTReg dst: r4 off: -1 src: r5 <count.panic>
+
+		// probe.go:27: key.IPProto = (*pkt.IPv4)(unsafe.Pointer(&p[pkt.EthernetLen])).Proto
+		{OpCode: 0x79, Src: asm.R10, Offset: -24},              // LdXMemDW dst: r0 src: rfp off: -24 imm: 0
+		{OpCode: 0x71, Dst: asm.R8, Offset: 23},                // LdXMemB dst: r8 src: r0 off: 23 imm: 0
+		{OpCode: 0x73, Dst: asm.R10, Src: asm.R8, Offset: -30}, // StXMemB dst: rfp src: r8 off: -30 imm: 0
+
+		// probe.go:30: c := packets[key]
+		asm.Instruction{OpCode: 0xbf, Dst: asm.R2, Src: asm.R10}.WithSymbol("count.b4"), // MovReg dst: r2 src: rfp
 		{OpCode: 0x7, Dst: asm.R2, Constant: -32},                                       // AddImm dst: r2 imm: -32
 		{OpCode: 0xb7}, // MovImm dst: r0 imm: 0
 		asm.Instruction{OpCode: 0x18, Dst: asm.R1, Src: asm.PseudoMapFD}.WithReference("packets"), // LoadMapPtr dst: r1 fd: 0 <packets>
 		{OpCode: 0x85, Constant: 1},                                       // Call FnMapLookupElem
 		asm.Instruction{OpCode: 0xbf, Dst: asm.R8}.WithSymbol("count.L1"), // MovReg dst: r8 src: r0
 
-		// probe.go:25: if c == nil {
-		asm.Instruction{OpCode: 0x55, Dst: asm.R8, Offset: -1}.WithReference("count.b4"), // JNEImm dst: r8 off: -1 imm: 0 <count.b4>
+		// probe.go:31: if c == nil {
+		asm.Instruction{OpCode: 0x15, Dst: asm.R8, Offset: -1}.WithReference("count.b6"), // JEqImm dst: r8 off: -1 imm: 0 <count.b6>
+		asm.Instruction{OpCode: 0x5, Offset: -1}.WithReference("count.b7"),               // Ja off: -1 <count.b7>
 
-		// probe.go:26: packets[key] = &Counter{Packets: 1, Bytes: size}
-		asm.Instruction{OpCode: 0x61, Dst: asm.R5, Src: asm.R10, Offset: -32}.WithSymbol("count.b3"), // LdXMemW dst: r5 src: rfp off: -32 imm: 0
-		{OpCode: 0x63, Dst: asm.R10, Src: asm.R5, Offset: -24},                                       // StXMemW dst: rfp src: r5 off: -24 imm: 0
-		{OpCode: 0x7a, Dst: asm.R10, Offset: -16},                                                    // StMemDW dst: rfp src: r0 off: -16 imm: 0
-		{OpCode: 0x7a, Dst: asm.R10, Offset: -8},                                                     // StMemDW dst: rfp src: r0 off: -8 imm: 0
-		{OpCode: 0x7a, Dst: asm.R10, Offset: -16, Constant: 1},                                       // StMemDW dst: rfp src: r0 off: -16 imm: 1
-		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R9, Offset: -8},                                        // StXMemDW dst: rfp src: r9 off: -8 imm: 0
+		// probe.go:26: if key.EtherType == pkt.EtherIPv4 && len(p) >= pkt.EthernetLen+pkt.IPv4Len {
+		asm.Instruction{OpCode: 0x79, Src: asm.R10, Offset: -8}.WithSymbol("count.b5"), // LdXMemDW dst: r0 src: rfp off: -8 imm: 0
+		{OpCode: 0x67}, // LShImm dst: r0 imm: 0
+		asm.Instruction{OpCode: 0x75, Offset: -1, Constant: 34}.WithReference("count.b3"), // JSGEImm dst: r0 off: -1 imm: 34 <count.b3>
+		asm.Instruction{OpCode: 0x5, Offset: -1}.WithReference("count.b4"),                // Ja off: -1 <count.b4>
+
+		// probe.go:32: packets[key] = &Counter{Packets: 1, Bytes: size}
+		asm.Instruction{OpCode: 0x61, Dst: asm.R5, Src: asm.R10, Offset: -32}.WithSymbol("count.b6"), // LdXMemW dst: r5 src: rfp off: -32 imm: 0
+		{OpCode: 0x63, Dst: asm.R10, Src: asm.R5, Offset: -40},                                       // StXMemW dst: rfp src: r5 off: -40 imm: 0
+		{OpCode: 0x7a, Dst: asm.R10, Offset: -32},                                                    // StMemDW dst: rfp src: r0 off: -32 imm: 0
+		{OpCode: 0x7a, Dst: asm.R10, Offset: -24},                                                    // StMemDW dst: rfp src: r0 off: -24 imm: 0
+		{OpCode: 0x7a, Dst: asm.R10, Offset: -32, Constant: 1},                                       // StMemDW dst: rfp src: r0 off: -32 imm: 1
+		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R9, Offset: -24},                                       // StXMemDW dst: rfp src: r9 off: -24 imm: 0
 		{OpCode: 0xbf, Dst: asm.R2, Src: asm.R10},                                                    // MovReg dst: r2 src: rfp
-		{OpCode: 0x7, Dst: asm.R2, Constant: -24},                                                    // AddImm dst: r2 imm: -24
+		{OpCode: 0x7, Dst: asm.R2, Constant: -40},                                                    // AddImm dst: r2 imm: -40
 		{OpCode: 0xbf, Dst: asm.R3, Src: asm.R10},                                                    // MovReg dst: r3 src: rfp
-		{OpCode: 0x7, Dst: asm.R3, Constant: -16},                                                    // AddImm dst: r3 imm: -16
+		{OpCode: 0x7, Dst: asm.R3, Constant: -32},                                                    // AddImm dst: r3 imm: -32
 		asm.Instruction{OpCode: 0x18, Dst: asm.R1, Src: asm.PseudoMapFD}.WithReference("packets"),    // LoadMapPtr dst: r1 fd: 0 <packets>
 		{OpCode: 0xb7, Dst: asm.R4},                                                                  // MovImm dst: r4 imm: 0
 		{OpCode: 0x85, Constant: 2},                                                                  // Call FnMapUpdateElem
 
-		// probe.go:27: return bpf.XDPPass
+		// probe.go:33: return bpf.XDPPass
 		{OpCode: 0xb7, Constant: 2}, // MovImm dst: r0 imm: 2
 		{OpCode: 0x95},              // Exit
 
-		// probe.go:29: atomic.AddUint64(&c.Packets, 1)
-		asm.Instruction{OpCode: 0xb7, Dst: asm.R1, Constant: 1}.WithSymbol("count.b4"), // MovImm dst: r1 imm: 1
+		// probe.go:35: atomic.AddUint64(&c.Packets, 1)
+		asm.Instruction{OpCode: 0xb7, Dst: asm.R1, Constant: 1}.WithSymbol("count.b7"), // MovImm dst: r1 imm: 1
 		{OpCode: 0xdb, Dst: asm.R8, Src: asm.R1},                                       // StXAtomicAddDW dst: r8 src: r1 off: 0
 
-		// probe.go:30: atomic.AddUint64(&c.Bytes, size)
+		// probe.go:36: atomic.AddUint64(&c.Bytes, size)
 		{OpCode: 0xdb, Dst: asm.R8, Src: asm.R9, Offset: 8}, // StXAtomicAddDW dst: r8 src: r9 off: 8
 
-		// probe.go:31: return bpf.XDPPass
+		// probe.go:37: return bpf.XDPPass
 		{OpCode: 0xb7, Constant: 2}, // MovImm dst: r0 imm: 2
 		{OpCode: 0x95},              // Exit
 		asm.Instruction{OpCode: 0xb7}.WithSymbol("count.panic"), // MovImm dst: r0 imm: 0
 		{OpCode: 0x95}, // Exit
+
+		// pkt.go:56: func Htons(x uint16) uint16 { return bits.ReverseBytes16(x) }
+		asm.Instruction{OpCode: 0xbf, Dst: asm.R9, Src: asm.R1}.WithSymbol("pkt.Htons"),     // MovReg dst: r9 src: r1
+		asm.Instruction{OpCode: 0xdc, Dst: asm.R9, Constant: 16}.WithSymbol("pkt.Htons.b0"), // SwapBE dst: r9
+		{OpCode: 0xbf, Src: asm.R9}, // MovReg dst: r0 src: r9
+		{OpCode: 0x95},              // Exit
 	}
 }
