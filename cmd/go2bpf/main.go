@@ -21,10 +21,10 @@ import (
 	"flag"
 	"fmt"
 	"os"
+
 	"path/filepath"
 
 	"github.com/cilium/ebpf/btf"
-
 	"github.com/miekg/bpf/compiler"
 )
 

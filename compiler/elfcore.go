@@ -6,7 +6,6 @@ import (
 	"strconv"
 
 	"github.com/cilium/ebpf/btf"
-
 	"github.com/miekg/bpf/rt"
 )
 

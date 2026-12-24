@@ -1,8 +1,6 @@
 package rt
 
-import (
-	"github.com/cilium/ebpf"
-)
+import "github.com/cilium/ebpf"
 
 // StackMap is the userland view of a kernel-side bpf.StackMap.
 type StackMap struct {

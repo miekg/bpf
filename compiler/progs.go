@@ -6,9 +6,8 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
-	"golang.org/x/tools/go/ssa"
-
 	"github.com/miekg/bpf/rt"
+	"golang.org/x/tools/go/ssa"
 )
 
 // Helpers that belong to one kind of program.

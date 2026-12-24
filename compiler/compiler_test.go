@@ -35,8 +35,6 @@ import (
 	"github.com/cilium/ebpf/btf"
 	"github.com/cilium/ebpf/link"
 	"github.com/cilium/ebpf/rlimit"
-	"golang.org/x/tools/go/packages"
-
 	"github.com/miekg/bpf"
 	"github.com/miekg/bpf/internal/tests/arith"
 	"github.com/miekg/bpf/internal/tests/closures"
@@ -68,6 +66,7 @@ import (
 	"github.com/miekg/bpf/internal/tests/timers"
 	"github.com/miekg/bpf/internal/tests/utf"
 	"github.com/miekg/bpf/rt"
+	"golang.org/x/tools/go/packages"
 )
 
 // load compiles the package in dir and loads it into the kernel, which runs

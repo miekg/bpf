@@ -8,9 +8,8 @@ import (
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
 	"github.com/cilium/ebpf/btf"
-	"golang.org/x/tools/go/ssa"
-
 	"github.com/miekg/bpf/rt"
+	"golang.org/x/tools/go/ssa"
 )
 
 // time.AfterFunc is a timer of the kernel.

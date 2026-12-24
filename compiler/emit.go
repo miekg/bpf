@@ -16,9 +16,8 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
-	"golang.org/x/tools/go/ast/astutil"
-
 	"github.com/miekg/bpf/rt"
+	"golang.org/x/tools/go/ast/astutil"
 )
 
 const (

@@ -23,12 +23,11 @@ import (
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
 	"github.com/cilium/ebpf/btf"
+	"github.com/miekg/bpf"
+	"github.com/miekg/bpf/rt"
 	"golang.org/x/tools/go/packages"
 	"golang.org/x/tools/go/ssa"
 	"golang.org/x/tools/go/ssa/ssautil"
-
-	"github.com/miekg/bpf"
-	"github.com/miekg/bpf/rt"
 )
 
 // BPFPkg is the import path of the kernel-side API package.

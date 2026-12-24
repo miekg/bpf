@@ -5,9 +5,8 @@ import (
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/asm"
-	"golang.org/x/tools/go/ssa"
-
 	"github.com/miekg/bpf/rt"
+	"golang.org/x/tools/go/ssa"
 )
 
 // A range over a map,

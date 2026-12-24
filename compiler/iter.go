@@ -4,9 +4,8 @@ import (
 	"go/token"
 
 	"github.com/cilium/ebpf/asm"
-	"golang.org/x/tools/go/ssa"
-
 	"github.com/miekg/bpf/rt"
+	"golang.org/x/tools/go/ssa"
 )
 
 // The verifier follows an ordinary loop round by round, with the counter a
