@@ -8,7 +8,7 @@ import (
 	"unsafe"
 
 	"github.com/miekg/bpf"
-	"github.com/miekg/bpf/klib/pkt"
+	"github.com/miekg/bpf/pkt"
 )
 
 // talkers has what every source address has sent, IPv4 and IPv6 alike: a

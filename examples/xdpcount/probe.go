@@ -7,7 +7,7 @@ import (
 	"unsafe"
 
 	"github.com/miekg/bpf"
-	"github.com/miekg/bpf/klib/pkt"
+	"github.com/miekg/bpf/pkt"
 )
 
 var packets = make(map[Proto]*Counter, 256)

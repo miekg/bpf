@@ -68,7 +68,8 @@ for each. There is little optimisations. Most of the code is about producing som
 | `compiler/emit.go`       | `Generate`: writes `zbpf.go`.                                                                                                                                      |
 | `./`                     | What kernel-side code imports: context types, helper stubs, constants. The functions have ordinary Go bodies so the same code also runs natively in tests.         |
 | `rt/`                    | What the generated file imports at run time ("runtime"): typed map and channel wrappers, package-variable access, kernel struct relocation, line info.             |
-| `klib/`                  | Kernel-side code that programs get compiled in: `pkt` for packets, and `utf8` and `netip`, the standard packages written again.                                    |
+| `pkt/`                   | A library of kernel-side code that programs import: packet headers, checksums, replying.                                                                           |
+| `klib/`                  | `utf8` and `netip`: the standard packages written again in Go that compiles to BPF. Nobody imports them; see `std.go`.                                             |
 | `internal/tests/`        | One small package per feature, compiled and run by `compiler/compiler_test.go`.                                                                                    |
 
 ## Example
@@ -682,8 +683,8 @@ The callee has its own R6–R9 (the kernel saves them), so register homes surviv
 ### Libraries
 
 `Compile` loads the package, and then again with the packages it imports that are its libraries
-(`libraries`): the ones in the same module, and the ones below `github.com/miekg/bpf/klib/`, which is where
-this module keeps its own. SSA is built for all of them, and `c.ours(fn)` says whether a function is one to compile, of
+(`libraries`): the ones in the same module, and of this module `pkt`, which programs import, and what is
+under `klib/`, which they do not. SSA is built for all of them, and `c.ours(fn)` says whether a function is one to compile, of
 the package or of a library, where the test used to be `fn.Pkg == c.spkg`. Nothing else changes: functions
 are compiled when a call to them is found, so of a library only what is used ends up in a program. The name
 of a library function in the output has its package in front, `pkt.Sum`.

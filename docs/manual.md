@@ -1001,7 +1001,7 @@ the equivalents of `ntohs` and `ntohl`.
 
 ### Package pkt
 
-What most programs that look at packets start with is in package `github.com/miekg/bpf/klib/pkt`: the headers
+What most programs that look at packets start with is in package `github.com/miekg/bpf/pkt`: the headers
 `pkt.Ethernet`, `pkt.IPv4`, `pkt.IPv6` and `pkt.UDP` with their lengths and numbers, `pkt.Htons`, and
 
 | Function                                  | What it does                                                                                        |
@@ -1545,7 +1545,7 @@ parameter in tracepoint, `tp_btf`, `fentry`, `fexit` and `lsm` programs needs Li
 ### Libraries
 
 Kernel code can be in more than one package. A program can call the functions of the packages it imports
-that are in its own module, and of the ones below `github.com/miekg/bpf/klib/`, such as `klib/pkt`: they are compiled
+that are in its own module, and of `github.com/miekg/bpf/pkt`: they are compiled
 into the program like its own functions, and only the ones that are called.
 
 ```go

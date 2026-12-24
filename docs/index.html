@@ -554,29 +554,30 @@
         says what to write instead.
       </p>
 
-      <h2 id="klib">Addresses, and the packages under klib</h2>
+      <h2 id="klib">Addresses and packets</h2>
       <p>
-        Some packages are not instructions the compiler emits but Go it
-        compiles into your program. They live under
-        <a href="https://github.com/miekg/bpf/tree/main/klib"
-          ><code>klib/</code></a
-        >, and there are two ways they are used.
+        Two more things are not instructions the compiler emits but Go it
+        compiles into your program. Neither needs an import you would not
+        write anyway.
       </p>
       <ul>
         <li>
           <strong><code>net/netip</code> and <code>unicode/utf8</code>:
             import the standard package.</strong>
           Write <code>import "net/netip"</code>, as in any Go program. The
-          compiler takes the functions from <code>klib/netip</code> and
-          <code>klib/utf8</code>, which are the same thing written in Go that
-          compiles to BPF. Do not import those two yourself: your code would
-          no longer be the Go that runs in a test.
+          compiler takes the functions from
+          <a href="https://github.com/miekg/bpf/tree/main/klib"
+            ><code>klib/</code></a
+          >, where the two packages are written again in Go that compiles to
+          BPF. Nothing in your source says so, and as plain Go, in a test,
+          your code runs with the standard library's own.
         </li>
         <li>
-          <strong><code>klib/pkt</code>: import it by its own name.</strong>
-          <code>import "github.com/miekg/bpf/klib/pkt"</code> gives the
-          headers of Ethernet, IP and UDP, checksums, and turning a packet
-          round for a reply. It has no counterpart in the standard library.
+          <strong><code>pkt</code>: this module's package for packets.</strong>
+          <code>import "github.com/miekg/bpf/pkt"</code> gives the headers of
+          Ethernet, IP and UDP, checksums, and turning a packet round for a
+          reply. It is an ordinary Go package, compiled into the program like
+          your own functions.
         </li>
       </ul>
       <p>
@@ -596,7 +597,7 @@
             	"unsafe"
 
             	"github.com/miekg/bpf"
-            	"github.com/miekg/bpf/klib/pkt"
+            	"github.com/miekg/bpf/pkt"
             )
 
             // One map for IPv4 and IPv6: the key is a netip.Addr.

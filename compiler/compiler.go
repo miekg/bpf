@@ -318,7 +318,7 @@ var mainPkg *ssa.Package
 
 // libraries returns the import paths of the libraries that pkg and the
 // libraries among loaded import: packages of the same module that are not
-// part of the tool itself, and the packages under klib/ of this one. The functions of a
+// part of the tool itself, and of this module pkt and what is under klib/. The functions of a
 // library are compiled like those of the package: it is kernel-side code
 // that is shared.
 func libraries(pkg *packages.Package, loaded []*packages.Package) []string {
@@ -332,7 +332,7 @@ func libraries(pkg *packages.Package, loaded []*packages.Package) []string {
 				return false
 			}
 		}
-		return path != pkg.PkgPath && (strings.HasPrefix(path, BPFPkg+"/klib/") || module != "" && strings.HasPrefix(path, module))
+		return path != pkg.PkgPath && (path == BPFPkg+"/pkt" || strings.HasPrefix(path, BPFPkg+"/klib/") || module != "" && strings.HasPrefix(path, module))
 	}
 	found := map[string]bool{}
 	for _, p := range loaded {
