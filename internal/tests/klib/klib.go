@@ -1,7 +1,7 @@
-// Package lib exercises a library: kernel-side code in another package,
+// Package klib exercises a library: kernel-side code in another package,
 // here package pkt. The test runs Run both in the kernel and as plain Go
 // and compares the results and what is left of the packet.
-package lib
+package klib
 
 import (
 	"github.com/miekg/bpf"
