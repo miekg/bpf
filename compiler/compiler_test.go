@@ -1202,6 +1202,83 @@ func equal[K, V comparable](t *testing.T, name string, kernel *rt.Map[K, V], wan
 	}
 }
 
+// TestDirectives checks the table of directives against what is written
+// about them: every one is in the manual and, for a program, named in the
+// documentation of its context in package bpf.
+func TestDirectives(t *testing.T) {
+	manual, err := os.ReadFile("../docs/manual.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fset := token.NewFileSet()
+	pkgs, err := parser.ParseDir(fset, "..", nil, parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	docs := map[string]string{} // of the types of package bpf
+	for _, file := range pkgs["bpf"].Files {
+		for _, decl := range file.Decls {
+			gd, ok := decl.(*ast.GenDecl)
+			if !ok || gd.Tok != token.TYPE {
+				continue
+			}
+			for _, spec := range gd.Specs {
+				ts := spec.(*ast.TypeSpec)
+				docs[ts.Name.Name] += gd.Doc.Text() + ts.Doc.Text()
+			}
+		}
+	}
+	seen := map[string]bool{}
+	for _, d := range Directives {
+		if seen[d.Name] {
+			t.Errorf("//bpf:%s is in the table twice", d.Name)
+		}
+		seen[d.Name] = true
+		if !bytes.Contains(manual, []byte("`//bpf:"+d.Name)) && !bytes.Contains(manual, []byte("`"+d.Name+"`")) {
+			t.Errorf("//bpf:%s is not in the manual", d.Name)
+		}
+		if d.On != "program" {
+			continue
+		}
+		for _, ctx := range strings.Split(d.Context, ", ") {
+			ctx, _, _ = strings.Cut(strings.TrimPrefix(ctx, "or "), " ")
+			if ctx == "a" {
+				continue // a struct of your own
+			}
+			doc, ok := docs[ctx]
+			if !ok {
+				t.Errorf("//bpf:%s: package bpf has no type %s", d.Name, ctx)
+			} else if !strings.Contains(doc, "//bpf:"+d.Name) {
+				t.Errorf("the documentation of bpf.%s does not name //bpf:%s", ctx, d.Name)
+			}
+		}
+	}
+	var out bytes.Buffer
+	PrintDirectives(&out)
+	for name := range seen {
+		if !strings.Contains(out.String(), "//bpf:"+name) {
+			t.Errorf("//bpf:%s is not printed", name)
+		}
+	}
+
+	// Programs without a directive: the compiler says which to write.
+	_, err = Compile("../internal/tests/bad/untagged")
+	if err == nil {
+		t.Fatal("a package without directives compiles")
+	}
+	for _, want := range []string{
+		"count takes a *bpf.XDP: write //bpf:xdp above it",
+		"shape takes a *bpf.SKB: write //bpf:tc, //bpf:socket_filter or //bpf:cgroup_skb above it",
+	} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("missing %q in:\n%v", want, err)
+		}
+	}
+	if strings.Contains(err.Error(), "helper") {
+		t.Errorf("a plain function is taken for a program:\n%v", err)
+	}
+}
+
 // TestUnsupported checks that Go the kernel cannot run is rejected with a
 // message that names the construct and where it is.
 func TestUnsupported(t *testing.T) {
@@ -1212,6 +1289,10 @@ func TestUnsupported(t *testing.T) {
 	t.Logf("\n%v", err)
 	for _, want := range []string{
 		"bad.go:24:2: goroutines are not supported",
+		"directives.go:9:1: //bpf:xdp goes above a func(ctx *bpf.XDP) int, and dirContext takes a *bpf.SKB, which is the context of //bpf:tc, //bpf:socket_filter or //bpf:cgroup_skb",
+		"directives.go:14:1: //bpf:lru goes above a map, not above a function",
+		"directives.go:17:1: unknown directive //bpf:xpd (did you mean //bpf:xdp?); go2bpf -directives lists the ones there are",
+		"directives.go:22:5: //bpf:xdp goes above a program, not above a map (which takes //bpf:lru, //bpf:percpu, //bpf:array, //bpf:lpm or //bpf:bloom)",
 		"defer in a loop is not supported",
 		"package-level variable counter: a string cannot be stored",
 		"initial value of package-level variable start must be built from constants",

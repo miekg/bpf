@@ -36,6 +36,9 @@ func CopyFromUser[T any](dst *T, addr uint64) int { return 0 }
 // For the events that ask a question (SockOpsTimeoutInit, SockOpsRwndInit,
 // SockOpsNeedsECN, SockOpsBaseRTT) the answer goes in Args[0]; -1 there
 // means "no opinion". The program itself returns 1.
+//
+//	//bpf:sockops
+//	func life(ctx *bpf.SockOps) int
 type SockOps struct {
 	Op                      uint32
 	Args                    [4]uint32 // the arguments of the event, and the reply
@@ -156,6 +159,9 @@ const (
 // SkMsg is the context of a //bpf:sk_msg program (struct sk_msg_md), which
 // runs when a socket in a map of sockets sends data, before the data goes
 // to the network. Addresses and RemotePort are in network byte order.
+//
+//	//bpf:sk_msg conns               conns is the map of sockets
+//	func sent(ctx *bpf.SkMsg) int
 type SkMsg struct {
 	data, dataEnd uint64
 	Family        uint32
@@ -205,6 +211,9 @@ func MsgRedirect[K comparable](ctx *SkMsg, m map[K]*Sock, key K, flags uint64) i
 // The program can pick one itself with SkAssign, whatever address and port
 // that socket is bound to. Addresses and RemotePort are in network byte
 // order, LocalPort is not.
+//
+//	//bpf:sk_lookup
+//	func steer(ctx *bpf.SkLookup) int
 type SkLookup struct {
 	sk             uint64
 	Family         uint32

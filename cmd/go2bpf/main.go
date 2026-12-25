@@ -35,12 +35,18 @@ func main() {
 	pkg := flag.String("pkg", "main", "with -kernel: the package the declarations are for")
 	btfFile := flag.String("btf", "", "with -kernel and -elf: read type information from this file instead of the running kernel")
 	elfOut := flag.String("elf", "", "write an ELF object file, as clang makes from C, for libbpf, bpftool and other loaders, instead of the Go file")
+	dirs := flag.Bool("directives", false, "print the //bpf: directives there are, and what each goes above")
 	flag.Usage = func() {
 		fmt.Fprintln(os.Stderr, "usage: go2bpf [-o file] [-elf file] [-dump] [dir]")
 		fmt.Fprintln(os.Stderr, "       go2bpf -kernel [-o file] [-pkg name] [-btf file] struct[:field,field...] ...")
+		fmt.Fprintln(os.Stderr, "       go2bpf -directives")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
+	if *dirs {
+		compiler.PrintDirectives(os.Stdout)
+		return
+	}
 	if *kernel {
 		kernelStructs(*out, *pkg, *btfFile, flag.Args())
 		return

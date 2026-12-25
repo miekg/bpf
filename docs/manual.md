@@ -136,12 +136,16 @@ Regenerate after every change to the kernel side.
 ```
 go2bpf [-o file] [-elf file] [-dump] [dir]
 go2bpf -kernel [-o file] [-pkg name] [-btf file] struct[:field,field...] ...
+go2bpf -directives
 ```
 
 `-dump` prints the maps, variables, kernel field relocations and the assembly of every program instead of
 writing the file.
 
 `-kernel` writes Go declarations of kernel structs instead of compiling anything; see section 5.
+
+`-directives` prints every `//bpf:` directive there is: what it goes above, the context a program of that
+kind takes, and the name C has for it in `SEC()`.
 
 ### An object file instead
 
@@ -180,6 +184,18 @@ from the Go declarations alone.
 
 A program is a plain function with a `//bpf:` directive in its doc comment. It takes one parameter, the
 context, and returns an integer.
+
+The directives are the names libbpf has for the kinds of program, what C gives to `SEC()`: `//bpf:xdp` is
+`SEC("xdp")` and `//bpf:kprobe do_sys_openat2` is `SEC("kprobe/do_sys_openat2")`. There is no need to know
+them by heart. The context is a type of package `bpf`, and its documentation, which an editor shows, gives
+the directives that go with it; `go2bpf -directives` prints the whole list; and the compiler says which to
+write when one is missing, misspelt or above the wrong thing:
+
+```
+probe.go:14:1: //bpf:xdp goes above a func(ctx *bpf.XDP) int, and shape takes a *bpf.SKB, which is the
+               context of //bpf:tc, //bpf:socket_filter or //bpf:cgroup_skb
+probe.go:21:1: unknown directive //bpf:xpd (did you mean //bpf:xdp?)
+```
 
 | Directive                                         | Context                                                     | Generated attach method      |
 | ------------------------------------------------- | ----------------------------------------------------------- | ---------------------------- |
@@ -1930,6 +1946,8 @@ if !src.IsPrivate() {
   functions small, and pass `*netip.Addr` between your own.
 
 ### Directives
+
+`go2bpf -directives` prints this list with a line on each.
 
 On a function, as listed in section 2: `xdp`, `tc`, `socket_filter`, `cgroup_skb`, `cgroup_sock_addr`,
 `sockops`, `sk_msg`, `sk_lookup`, `iter`, `tracepoint`,

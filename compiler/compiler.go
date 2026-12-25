@@ -638,9 +638,14 @@ func Compile(dir string) (*Result, error) {
 			}
 			p.AttachType = at
 		default:
-			c.errorf(e.decl.Pos(), "unknown directive //bpf:%s (want xdp, tc, socket_filter, cgroup_skb, cgroup_sock_addr, sockops, sk_msg, sk_lookup, iter, tracepoint, raw_tracepoint, tp_btf, kprobe, kretprobe, uprobe, uretprobe, fentry, fexit, lsm or perf_event)", e.kind)
+			if d, ok := directive(e.kind); ok {
+				c.errorf(e.decl.Pos(), "//bpf:%s goes above a %s, not above a function", d.Name, d.On)
+				continue
+			}
+			c.errorf(e.decl.Pos(), "unknown directive //bpf:%s%s; go2bpf -directives lists the ones there are", e.kind, didYouMean(e.kind, "program", "function"))
 			continue
 		}
+		c.checkContext(e.decl, e.kind)
 		if e.decl.Recv != nil {
 			c.errorf(e.decl.Pos(), "a BPF program must be a plain function, not a method")
 			continue
@@ -671,7 +676,13 @@ func Compile(dir string) (*Result, error) {
 		}
 	}
 	if len(entries) == 0 {
-		c.errorf(token.NoPos, "%s: no function has a //bpf: directive (is the file tagged //go:build %s?)", pkg.PkgPath, Tag)
+		msg := fmt.Sprintf("%s: no function has a //bpf: directive", pkg.PkgPath)
+		if hints := c.untagged(pkg.Syntax); len(hints) > 0 {
+			msg += ": " + strings.Join(hints, "; ")
+		} else {
+			msg += fmt.Sprintf(" (is the file tagged //go:build %s? go2bpf -directives lists the directives)", Tag)
+		}
+		c.errorf(token.NoPos, "%s", msg)
 	}
 
 	if c.timers != nil {
@@ -756,7 +767,11 @@ func (c *compiler) collectVars(d *ast.GenDecl, res *Result) {
 					case "bloom":
 						bloom = true
 					default:
-						c.errorf(name.Pos(), "unknown map directive //bpf:%s (want lru, percpu, array, lpm or bloom)", dir)
+						if d, ok := directive(dir); ok {
+							c.errorf(name.Pos(), "//bpf:%s goes above a %s, not above a map (which takes %s)", d.Name, d.On, directivesOn("map"))
+						} else {
+							c.errorf(name.Pos(), "unknown map directive //bpf:%s%s (want %s)", dir, didYouMean(dir, "map"), directivesOn("map"))
+						}
 					}
 				}
 				inner, nested := t.Elem().Underlying().(*types.Map)
@@ -860,7 +875,7 @@ func (c *compiler) collectVars(d *ast.GenDecl, res *Result) {
 					case "stack":
 						m.Type = ebpf.Stack
 					default:
-						c.errorf(name.Pos(), "unknown channel directive //bpf:%s (want queue or stack)", dir)
+						c.errorf(name.Pos(), "unknown channel directive //bpf:%s%s (want %s)", dir, didYouMean(dir, "channel"), directivesOn("channel"))
 					}
 				}
 				if m.Type != ebpf.RingBuf {

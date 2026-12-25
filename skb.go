@@ -3,6 +3,11 @@ package bpf
 // SKB is the context of TC and cgroup socket-buffer programs (struct
 // __sk_buff). The exported fields can be read; TC programs may also set
 // Mark, Priority, TCIndex, TCClassid and CB.
+//
+//	//bpf:tc ingress                 or egress: the packets of an interface
+//	//bpf:cgroup_skb egress          or ingress: those of a cgroup
+//	//bpf:socket_filter              those a socket receives
+//	func shape(ctx *bpf.SKB) int
 type SKB struct {
 	Len            uint32
 	PktType        uint32
@@ -61,6 +66,9 @@ const (
 // when a process in the cgroup calls connect, bind or sendmsg (struct
 // bpf_sock_addr). Addresses and ports are in network byte order. The
 // program may rewrite UserIP4, UserIP6 and UserPort.
+//
+//	//bpf:cgroup_sock_addr connect4  or bind6, sendmsg4, getpeername6, ...
+//	func connect(ctx *bpf.SockAddr) int
 type SockAddr struct {
 	UserFamily uint32
 	UserIP4    uint32
@@ -75,6 +83,9 @@ type SockAddr struct {
 
 // PerfEvent is the context of a perf event program, which runs each time
 // the event fires: for a CPU clock event, that is a sampling profiler.
+//
+//	//bpf:perf_event
+//	func sample(ctx *bpf.PerfEvent) int
 type PerfEvent struct {
 	Regs         Regs // the interrupted registers
 	SamplePeriod uint64
