@@ -41,7 +41,7 @@ func NewSKB(pkt []byte) *SKB {
 }
 
 // Packet returns the packet bytes, like (*XDP).Packet.
-func (s *SKB) Packet() []byte { return s.pkt }
+func (s *SKB) Packet() Packet { return s.pkt }
 
 // Verdicts of a TC program.
 const (

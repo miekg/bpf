@@ -4,10 +4,9 @@ package main
 
 import (
 	"net/netip"
-	"unsafe"
+	"syscall"
 
 	"github.com/miekg/bpf"
-	"github.com/miekg/bpf/pkt"
 )
 
 var (
@@ -37,15 +36,11 @@ var stages = [2]func(*bpf.XDP) int{v4: ipv4, v6: ipv6}
 
 //bpf:xdp
 func entry(ctx *bpf.XDP) int {
-	p := ctx.Packet()
-	if len(p) < pkt.EthernetLen {
-		return bpf.XDPPass
-	}
 	var stage uint32
-	switch (*pkt.Ethernet)(unsafe.Pointer(&p[0])).Proto {
-	case pkt.Htons(pkt.EtherIPv4):
+	switch ctx.Packet().EtherType() {
+	case syscall.ETH_P_IP:
 		stage = v4
-	case pkt.Htons(pkt.EtherIPv6):
+	case syscall.ETH_P_IPV6:
 		stage = v6
 	default:
 		return bpf.XDPPass
@@ -58,21 +53,19 @@ func entry(ctx *bpf.XDP) int {
 
 //bpf:xdp
 func ipv4(ctx *bpf.XDP) int {
-	p := ctx.Packet()
-	if len(p) < pkt.EthernetLen+pkt.IPv4Len {
+	ip, ok := ctx.Packet().IPv4()
+	if !ok {
 		return bpf.XDPPass
 	}
-	ip := (*pkt.IPv4)(unsafe.Pointer(&p[pkt.EthernetLen]))
 	return verdict(netip.AddrFrom4(ip.Src))
 }
 
 //bpf:xdp
 func ipv6(ctx *bpf.XDP) int {
-	p := ctx.Packet()
-	if len(p) < pkt.EthernetLen+pkt.IPv6Len {
+	ip, ok := ctx.Packet().IPv6()
+	if !ok {
 		return bpf.XDPPass
 	}
-	ip := (*pkt.IPv6)(unsafe.Pointer(&p[pkt.EthernetLen]))
 	return verdict(netip.AddrFrom16(ip.Src))
 }
 

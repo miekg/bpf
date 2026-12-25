@@ -67,7 +67,7 @@ func (x *XDP) AdjustTail(delta int) int {
 // Packet returns the packet bytes. Indexing the slice compiles to a bounds
 // check against data_end; an out-of-range index ends the program with
 // result 0 (XDP_ABORTED), where plain Go would panic.
-func (x *XDP) Packet() []byte { return x.pkt }
+func (x *XDP) Packet() Packet { return x.pkt }
 
 // XDP verdicts.
 const (

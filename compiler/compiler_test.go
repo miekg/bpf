@@ -668,6 +668,12 @@ func TestLibrary(t *testing.T) {
 			if n >= 66 {
 				p[12], p[13], p[20] = 0x86, 0xdd, 17
 			}
+		case 3: // IP, of some kind
+			if p[0]&1 == 0 {
+				p[12], p[13] = 0x08, 0x00
+			} else {
+				p[12], p[13] = 0x86, 0xdd
+			}
 		}
 		got, out, err := coll.Programs["Run"].Test(p)
 		if err != nil {

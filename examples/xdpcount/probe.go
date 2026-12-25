@@ -4,10 +4,8 @@ package main
 
 import (
 	"sync/atomic"
-	"unsafe"
 
 	"github.com/miekg/bpf"
-	"github.com/miekg/bpf/pkt"
 )
 
 var packets = make(map[Proto]*Counter, 256)
@@ -16,15 +14,12 @@ var packets = make(map[Proto]*Counter, 256)
 func count(ctx *bpf.XDP) int {
 	p := ctx.Packet()
 	size := uint64(len(p))
-	if len(p) < pkt.EthernetLen {
-		return bpf.XDPPass
+	key := Proto{EtherType: p.EtherType()}
+	if key.EtherType == 0 {
+		return bpf.XDPPass // not even an Ethernet header
 	}
-
-	// The headers are structs of package pkt, laid over the packet.
-	eth := (*pkt.Ethernet)(unsafe.Pointer(&p[0]))
-	key := Proto{EtherType: pkt.Htons(eth.Proto)}
-	if key.EtherType == pkt.EtherIPv4 && len(p) >= pkt.EthernetLen+pkt.IPv4Len {
-		key.IPProto = (*pkt.IPv4)(unsafe.Pointer(&p[pkt.EthernetLen])).Proto
+	if ip, ok := p.IPv4(); ok {
+		key.IPProto = ip.Proto
 	}
 
 	c := packets[key]

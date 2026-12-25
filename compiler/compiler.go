@@ -335,12 +335,12 @@ func libraries(pkg *packages.Package, loaded []*packages.Package) []string {
 	}
 	found := map[string]bool{}
 	for _, p := range loaded {
-		if p != pkg && !isLib(p.PkgPath) {
+		if p != pkg && !isLib(p.PkgPath) && p.PkgPath != BPFPkg {
 			continue
 		}
 		for path := range p.Imports {
-			if isLib(path) {
-				found[path] = true
+			if isLib(path) || path == BPFPkg {
+				found[path] = true // of bpf itself: packet.go
 			}
 			// A package of the standard library that is written
 			// again here: see std.go.
@@ -368,6 +368,15 @@ func (c *compiler) ours(fn *ssa.Function) bool {
 		if m, ok := fn.Object().(*types.Func); ok && m.Pkg() != nil {
 			pkg = fn.Prog.Package(m.Pkg())
 		}
+	}
+	if pkg != nil && pkg.Pkg.Path() == BPFPkg {
+		// Package bpf itself: what it has in packet.go is a library,
+		// the rest is what the compiler knows by name.
+		pos := fn.Pos()
+		if obj := fn.Object(); obj != nil {
+			pos = obj.Pos()
+		}
+		return c.libs[pkg] && filepath.Base(c.fset.Position(pos).Filename) == "packet.go"
 	}
 	return pkg != nil && (pkg == c.spkg || c.libs[pkg])
 }

@@ -561,10 +561,10 @@
       <p>
         <code>net/netip</code> works in the kernel: import it as in any Go
         program. A <code>netip.Addr</code> is one type for IPv4 and IPv6, and it
-        can be the key of a map. For the packet itself there is this module's
-        <a href="https://github.com/miekg/bpf/tree/main/pkt"><code>pkt</code></a
-        >, <code>import "github.com/miekg/bpf/pkt"</code>, with the headers of
-        Ethernet, IP and UDP, checksums, and turning a packet round for a reply.
+        can be the key of a map. The packet that <code>ctx.Packet()</code> gives
+        has methods for what is in it: <code>p.Src()</code>,
+        <code>p.IPv4()</code>, <code>p.UDP()</code>, checksums, and turning a
+        packet round for a reply. There is nothing more to import.
       </p>
       <p>
         Who sends the most, IPv4 and IPv6 in one map, with a network the loader
@@ -580,10 +580,8 @@
 
             import (
             	"net/netip"
-            	"unsafe"
 
             	"github.com/miekg/bpf"
-            	"github.com/miekg/bpf/pkt"
             )
 
             // One map for IPv4 and IPv6: the key is a netip.Addr.
@@ -594,27 +592,12 @@
 
             //bpf:xdp
             func count(ctx *bpf.XDP) int {
-            	src := source(ctx.Packet())
+            	// Where the packet comes from, IPv4 or IPv6.
+            	src := ctx.Packet().Src()
             	if src.IsValid() && !ignore.Contains(src) {
             		talkers[src]++
             	}
             	return bpf.XDPPass
-            }
-
-            // source makes an address of the bytes in the packet.
-            func source(p []byte) netip.Addr {
-            	if len(p) < pkt.EthernetLen+pkt.IPv4Len {
-            		return netip.Addr{}
-            	}
-            	switch (*pkt.Ethernet)(unsafe.Pointer(&p[0])).Proto {
-            	case pkt.Htons(pkt.EtherIPv4):
-            		return netip.AddrFrom4([4]byte(p[26:30]))
-            	case pkt.Htons(pkt.EtherIPv6):
-            		if len(p) >= pkt.EthernetLen+pkt.IPv6Len {
-            			return netip.AddrFrom16([16]byte(p[22:38]))
-            		}
-            	}
-            	return netip.Addr{}
             }
           </script>
           <noscript

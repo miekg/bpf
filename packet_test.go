@@ -1,4 +1,4 @@
-package pkt
+package bpf
 
 import (
 	"bytes"
@@ -32,7 +32,7 @@ func TestSum(t *testing.T) {
 				b[i] = 0xff
 			}
 		}
-		if got, want := Fold(Sum(b)), sum(b); got != want {
+		if got, want := Fold(Packet(b).Sum()), sum(b); got != want {
 			t.Fatalf("%d bytes %x: %#x, want %#x", n, b, got, want)
 		}
 	}
@@ -57,14 +57,14 @@ func TestReplyUDP(t *testing.T) {
 		0x45, 0, 0, 33, 0, 0, 0, 0, 3, 17, 0, 0, 10, 0, 0, 1, 10, 0, 0, 2,
 		0x12, 0x34, 0, 53, 0, 13, 0, 0, 'h', 'e', 'l', 'l', 'o',
 	}
-	off, v6 := FindUDP(p, 5)
+	off, v6 := Packet(p).UDP(5)
 	if off != 34 || v6 {
 		t.Fatalf("UDP found at %d, IPv6 %v", off, v6)
 	}
-	if off, _ := FindUDP(p, 6); off != 0 {
+	if off, _ := Packet(p).UDP(6); off != 0 {
 		t.Fatalf("UDP with 6 bytes found at %d", off)
 	}
-	ReplyUDP(p, off, v6)
+	Packet(p).ReplyUDP(off, v6)
 	want := []byte{
 		1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 0x08, 0x00,
 		0x45, 0, 0, 33, 0, 0, 0, 0, 64, 17, 0, 0, 10, 0, 0, 2, 10, 0, 0, 1,
@@ -80,5 +80,38 @@ func TestReplyUDP(t *testing.T) {
 	pseudo := append(bytes.Clone(p[26:34]), append([]byte{0, 17, 0, 13}, p[34:]...)...)
 	if c := sum(pseudo); c != 0 {
 		t.Errorf("UDP checksum is off by %#x", c)
+	}
+}
+
+func TestHeaders(t *testing.T) {
+	// 192.0.2.1 to 198.51.100.2, UDP, in an Ethernet frame.
+	p := Packet(make([]byte, 64))
+	if p[:10].EtherType() != 0 || p.Src().IsValid() {
+		t.Error("a packet of zeros has a type or a source")
+	}
+	p[12], p[13], p[14], p[23] = 0x08, 0x00, 0x45, 17
+	copy(p[26:], []byte{192, 0, 2, 1, 198, 51, 100, 2})
+	ip, ok := p.IPv4()
+	if !ok || ip.Proto != 17 || ip.Src != [4]byte{192, 0, 2, 1} || p.EtherType() != 0x0800 {
+		t.Errorf("IPv4: %+v, %v", ip, ok)
+	}
+	if _, ok := p.IPv6(); ok {
+		t.Error("an IPv4 packet has an IPv6 header")
+	}
+	if src, dst := p.Src().String(), p.Dst().String(); src != "192.0.2.1" || dst != "198.51.100.2" {
+		t.Errorf("from %s to %s", src, dst)
+	}
+	if _, ok := p[:30].IPv4(); ok || p[:30].Src().IsValid() {
+		t.Error("a cut off packet has an IPv4 header")
+	}
+	clear(p)
+	p[12], p[13], p[20] = 0x86, 0xdd, 17
+	p[22], p[37], p[38], p[53] = 0x20, 1, 0x20, 2
+	ip6, ok := p.IPv6()
+	if !ok || ip6.Next != 17 || p.Src().String() != "2000::1" || p.Dst().String() != "2000::2" {
+		t.Errorf("IPv6: %+v, %v, from %s to %s", ip6, ok, p.Src(), p.Dst())
+	}
+	if off, v6 := p.UDP(2); off != 54 || !v6 {
+		t.Errorf("UDP at %d, IPv6 %v", off, v6)
 	}
 }

@@ -68,7 +68,7 @@ for each. There is little optimisations. Most of the code is about producing som
 | `compiler/emit.go`       | `Generate`: writes `zbpf.go`.                                                                                                                                      |
 | `./`                     | What kernel-side code imports: context types, helper stubs, constants. The functions have ordinary Go bodies so the same code also runs natively in tests.         |
 | `rt/`                    | What the generated file imports at run time ("runtime"): typed map and channel wrappers, package-variable access, kernel struct relocation, line info.             |
-| `pkt/`                   | A library of kernel-side code that programs import: packet headers, checksums, replying.                                                                           |
+| `packet.go`              | `bpf.Packet` and its methods: the one file of package `bpf` that is compiled, kernel-side code in Go.                                                              |
 | `klib/`                  | `utf8` and `netip`: the standard packages written again in Go that compiles to BPF. Nobody imports them; see `std.go`.                                             |
 | `internal/tests/`        | One small package per feature, compiled and run by `compiler/compiler_test.go`.                                                                                    |
 
@@ -683,11 +683,15 @@ The callee has its own R6–R9 (the kernel saves them), so register homes surviv
 ### Libraries
 
 `Compile` loads the package, and then again with the packages it imports that are its libraries
-(`libraries`): the ones in the same module, and of this module `pkt`, which programs import, and what is
-under `klib/`, which they do not. SSA is built for all of them, and `c.ours(fn)` says whether a function is one to compile, of
+(`libraries`): the ones in the same module, package `bpf` itself for its `packet.go`, and what is
+under `klib/`, which programs do not import. SSA is built for all of them, and `c.ours(fn)` says whether a function is one to compile, of
 the package or of a library, where the test used to be `fn.Pkg == c.spkg`. Nothing else changes: functions
 are compiled when a call to them is found, so of a library only what is used ends up in a program. The name
-of a library function in the output has its package in front, `pkt.Sum`.
+of a library function in the output has its package in front, `bpf.Packet.Sum`.
+
+Package `bpf` is the odd one: nearly all of it is what the compiler knows by name, with Go bodies that only
+run in tests. `packet.go` is the exception, the methods of `bpf.Packet` are compiled from their source, and
+`ours` tells the two apart by the file a function is in.
 
 Package-level variables are only looked for in the package itself, which is what keeps maps and variables
 out of libraries: `global` reports the others.

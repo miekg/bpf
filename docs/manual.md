@@ -963,7 +963,7 @@ func Count(ctx *bpf.XDP) int {
 
 ## 4. Packets
 
-`ctx.Packet()` returns the packet as a `[]byte`. Every access is bounds-checked against the end of the packet,
+`ctx.Packet()` returns the packet as a `bpf.Packet`, which is a `[]byte`. Every access is bounds-checked against the end of the packet,
 which is the check the verifier insists on; you do not write it yourself.
 
 ```go
@@ -999,31 +999,44 @@ The cast compiles to nothing; each field access is a bounds-checked packet acces
 they are on the wire, so multi-byte fields are big-endian: convert with `bits.ReverseBytes16`, `32` or `64`,
 the equivalents of `ntohs` and `ntohl`.
 
-### Package pkt
+### The headers
 
-What most programs that look at packets start with is in package `github.com/miekg/bpf/pkt`: the headers
-`pkt.Ethernet`, `pkt.IPv4`, `pkt.IPv6` and `pkt.UDP` with their lengths and numbers, `pkt.Htons`, and
+The packet that `ctx.Packet()` gives is a `bpf.Packet`: a `[]byte` with methods that find the headers of an
+Ethernet frame in it, so most programs need no offsets and no casts.
 
-| Function                                  | What it does                                                                                        |
-| ----------------------------------------- | --------------------------------------------------------------------------------------------------- |
-| `pkt.FindUDP(p, more) (off int, v6 bool)` | where the UDP header is in the frame `p`, if at least `more` bytes follow it; 0 if it is not UDP    |
-| `pkt.Sum(b) uint32`, `pkt.Fold(sum)`      | the checksum of IP, UDP and TCP: the sum of `b`, eight bytes at a time, and the checksum of a sum   |
-| `pkt.ReplyUDP(p, off, v6)`                | turns the datagram round in place: addresses, ports, lengths and checksums, for the packet as it is |
-| `pkt.Move(dst, src)`                      | `copy` eight bytes at a time, for runs of bytes too long for the verifier one by one                |
+| Method                              | What it gives                                                                                        |
+| ----------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| `p.EtherType() uint16`              | what the frame carries, `syscall.ETH_P_IP` for IPv4; 0 if `p` is shorter than an Ethernet header     |
+| `p.IPv4() (bpf.IPv4, bool)`         | a copy of the IPv4 header, and whether there is one                                                  |
+| `p.IPv6() (bpf.IPv6, bool)`         | the same for IPv6                                                                                    |
+| `p.Src()`, `p.Dst()` `netip.Addr`   | where the packet comes from and goes to, IPv4 or IPv6; the `Addr` that is none if it is not IP       |
+| `p.UDP(more) (off int, v6 bool)`    | where the UDP header is, if at least `more` bytes follow it; 0 if it is not UDP                      |
+| `p.ReplyUDP(off, v6)`               | turns the datagram round in place: addresses, ports, lengths and checksums, for the packet as it is  |
+| `p.Sum() uint32`, `bpf.Fold(sum)`   | the checksum of IP, UDP and TCP: the sum of `p`, eight bytes at a time, and the checksum of a sum    |
+| `bpf.Move(dst, src)`                | `copy` eight bytes at a time, for runs of bytes too long for the verifier one by one                 |
 
 ```go
 p := ctx.Packet()
-udp, v6 := pkt.FindUDP(p, 12)
+if ip, ok := p.IPv4(); ok && ip.Proto == syscall.IPPROTO_TCP {
+	seen[netip.AddrFrom4(ip.Src)]++
+}
+udp, v6 := p.UDP(12)
 if udp == 0 {
 	return bpf.XDPPass
 }
 // … change what follows the UDP header …
-pkt.ReplyUDP(p, udp, v6)
+p.ReplyUDP(udp, v6)
 return bpf.XDPTx
 ```
 
-It is a library like any other, see "Libraries" in section 6, and has nothing the compiler knows about:
-read it for how such things are written. `examples/xdpdns` is built on it.
+The numbers of the protocols are the constants of package `syscall`, as in any Go program; `bpf.Htons` is
+for comparing them with a field of a header, which is in network byte order. A `bpf.Packet` is passed to a
+function that takes a `[]byte` as it is, a cut of one is a `bpf.Packet` again, `p[14:].Sum()`, and other
+bytes become one by conversion: `bpf.Packet(buf[:]).Sum()`. To change a header in place, lay the struct
+over the packet as above: `(*bpf.IPv4)(unsafe.Pointer(&p[bpf.EthernetLen]))`.
+
+The methods are Go like a program's own, in `packet.go` of package `bpf`, with nothing the compiler knows
+about: read it for how such things are written.
 
 ### Loops over the packet
 
@@ -1545,7 +1558,7 @@ parameter in tracepoint, `tp_btf`, `fentry`, `fexit` and `lsm` programs needs Li
 ### Libraries
 
 Kernel code can be in more than one package. A program can call the functions of the packages it imports
-that are in its own module, and of `github.com/miekg/bpf/pkt`: they are compiled
+that are in its own module: they are compiled
 into the program like its own functions, and only the ones that are called.
 
 ```go
