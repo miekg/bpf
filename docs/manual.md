@@ -1036,7 +1036,7 @@ bytes become one by conversion: `bpf.Packet(buf[:]).Sum()`. To change a header i
 over the packet as above: `(*bpf.IPv4)(unsafe.Pointer(&p[bpf.EthernetLen]))`.
 
 The methods are Go like a program's own, in `packet.go` of package `bpf`, with nothing the compiler knows
-about: read it for how such things are written.
+about: read it for how such things are written. `examples/xdpdns` is built on them.
 
 ### Loops over the packet
 

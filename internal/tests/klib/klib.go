@@ -38,6 +38,12 @@ func Run(ctx *bpf.XDP) uint32 {
 				r ^= uint32(a[0]) << 12
 			}
 		}
+		// As plain bytes, one of two: a copy, where plain(p) is p itself.
+		q := []byte(p[2:])
+		if p[0]&1 != 0 {
+			q = p[4:]
+		}
+		r ^= uint32(q[0]) << 20
 		return (r ^ plain(p)<<4) &^ 2
 	}
 	// An echo: the payload goes out and back in through a buffer, and

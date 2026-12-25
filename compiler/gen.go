@@ -481,6 +481,9 @@ func (g *fgen) loc(v ssa.Value) loc {
 		return l
 	}
 	var l loc
+	if x, ok := g.sameSlice(v); ok {
+		return g.loc(x)
+	}
 	if ex, ok := v.(*ssa.Extract); ok {
 		// A tuple component is addressed inside its tuple.
 		base := g.loc(ex.Tuple)
@@ -495,6 +498,26 @@ func (g *fgen) loc(v ssa.Value) loc {
 	}
 	g.locs[v] = l
 	return l
+}
+
+// sameSlice reports whether v is a slice under another type, bpf.Packet as
+// []byte, and gives the slice it is. Such a value is not a copy: it is the
+// other one, where that one is. Only what a phi reads is a copy, as the
+// moves of phis are of values that each have a place of their own.
+func (g *fgen) sameSlice(v ssa.Value) (ssa.Value, bool) {
+	ct, ok := v.(*ssa.ChangeType)
+	if !ok || g.kindOf(ct.Type()) != kSlice || g.kindOf(ct.X.Type()) != kSlice {
+		return nil, false
+	}
+	if _, isConst := ct.X.(*ssa.Const); isConst {
+		return nil, false
+	}
+	for _, r := range *ct.Referrers() {
+		if _, isPhi := r.(*ssa.Phi); isPhi {
+			return nil, false
+		}
+	}
+	return ct.X, true
 }
 
 func (g *fgen) region(a *ssa.Alloc) loc {
@@ -1890,6 +1913,11 @@ func (g *fgen) useSites(v ssa.Value, out *[]ssa.Instruction) {
 		case *ssa.FieldAddr, *ssa.SliceToArrayPointer:
 			g.useSites(r.(ssa.Value), out)
 			continue
+		case *ssa.ChangeType:
+			if _, same := g.sameSlice(r); same {
+				g.useSites(r, out) // its uses are uses of this one
+				continue
+			}
 		case *ssa.IndexAddr:
 			g.useSites(r, out)
 			continue
@@ -2010,6 +2038,9 @@ func (g *fgen) planReuse() {
 				continue
 			}
 			if _, ok := ptrCast(v); ok {
+				continue
+			}
+			if _, same := g.sameSlice(v); same {
 				continue
 			}
 			var sites []ssa.Instruction
@@ -2194,6 +2225,9 @@ func (g *fgen) instr(ins ssa.Instruction) {
 				g.errorf("%s", notKnown)
 			}
 			return
+		}
+		if _, same := g.sameSlice(v); same {
+			return // nothing to do: see loc
 		}
 		g.assign(v, v.X)
 	case *ssa.Field:
