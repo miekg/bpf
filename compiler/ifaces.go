@@ -188,13 +188,20 @@ func (g *fgen) typeAssert(v *ssa.TypeAssert) {
 	dst := g.loc(v)
 	if isIface(t) {
 		// To another interface: any of the types that fit it.
+		impls := g.c.implementers(t)
+		if len(impls) == 0 && v.CommaOk {
+			// Nothing fits: the answer is always no, and code for
+			// yes would be code that is never reached.
+			g.zero(loc{off: dst.off, size: 24})
+			return
+		}
 		yes, done := g.e.newLabel(g.name), g.e.newLabel(g.name)
 		g.ifaceWords(v.X)
-		for _, impl := range g.c.implementers(t) {
+		for _, impl := range impls {
 			g.emit(asm.JEq.Imm(asm.R1, int32(g.c.typeTag(impl)), yes))
 		}
 		if !v.CommaOk {
-			g.emit(asm.Ja.Label(g.panicLabel()))
+			g.panicNow()
 		} else {
 			g.zero(loc{off: dst.off, size: 24})
 			g.emit(asm.Ja.Label(done))
@@ -225,6 +232,16 @@ func (g *fgen) typeAssert(v *ssa.TypeAssert) {
 	g.emit(asm.StoreMem(asm.R10, dst.off, asm.R2, asm.DWord))
 	g.emit(storeImm(dst.off+8, 1))
 	g.e.label(done)
+}
+
+// panicNow jumps to the panic. It does so with a jump on a condition that is
+// always true: what follows may be something no other jump leads to, an
+// interface that no type is ever put into has no call to come back from, and
+// the kernel refuses a program with instructions that cannot be reached by
+// the look of its jumps.
+func (g *fgen) panicNow() {
+	g.emit(asm.Mov.Imm(asm.R0, 0))
+	g.emit(asm.JEq.Imm(asm.R0, 0, g.panicLabel()))
 }
 
 // ifaceCompare compiles == and != on interface values.
@@ -302,7 +319,7 @@ func (g *fgen) invoke(v *ssa.Call) {
 		g.e.label(next)
 	}
 	// Nil, which is a panic in Go too.
-	g.emit(asm.Ja.Label(g.panicLabel()))
+	g.panicNow()
 	g.e.label(done)
 }
 

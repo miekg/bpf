@@ -43,6 +43,7 @@ import (
 	"github.com/miekg/bpf/internal/tests/conv"
 	"github.com/miekg/bpf/internal/tests/deferred"
 	"github.com/miekg/bpf/internal/tests/each"
+	"github.com/miekg/bpf/internal/tests/edges"
 	"github.com/miekg/bpf/internal/tests/funcs"
 	"github.com/miekg/bpf/internal/tests/global"
 	"github.com/miekg/bpf/internal/tests/ifaces"
@@ -811,6 +812,44 @@ func TestNetip(t *testing.T) {
 	copy(p[4:20], probe.AsSlice())
 	if got, _, err := coll.Programs["Run"].Test(p); err != nil || got != 5<<24|0x100+42 {
 		t.Errorf("an address put in from Go: the kernel returned %#x, %v", got, err)
+	}
+}
+
+// TestEdges runs a program of corner cases, an interface that nothing is
+// ever put into and a call with more than five words among them, in the
+// kernel and as plain Go on random packets. Where Go panics the kernel must
+// have returned 0.
+func TestEdges(t *testing.T) {
+	_, coll := load(t, "../internal/tests/edges")
+	native := func(pkt []byte) (res uint32) {
+		defer func() {
+			if recover() != nil {
+				res = 0
+			}
+		}()
+		return edges.Run(bpf.NewXDP(pkt))
+	}
+	rng := rand.New(rand.NewSource(47))
+	panicked := 0
+	seen := map[byte]int{}
+	for range 4000 {
+		p := make([]byte, 24+rng.Intn(16))
+		rng.Read(p)
+		got, _, err := coll.Programs["Run"].Test(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := native(bytes.Clone(p))
+		if got != want {
+			t.Fatalf("packet %x (case %d): kernel returned %#x, Go %#x", p, p[0]%8, got, want)
+		}
+		if want == 0 {
+			panicked++
+		}
+		seen[p[0]%8]++
+	}
+	if len(seen) != 8 || panicked < 300 || panicked > 2500 {
+		t.Errorf("%d cases seen, %d runs panicked", len(seen), panicked)
 	}
 }
 

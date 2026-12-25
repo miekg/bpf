@@ -94,7 +94,11 @@ func fromKernel[T any](b []byte, v *T, offs []uintptr) {
 		copy(bytesOf(v), b)
 		return
 	}
-	b = bytes.Clone(b[:unsafe.Sizeof(*v)])
+	// A copy as large as a T: b may be shorter, a record of a ring buffer
+	// is as long as whoever wrote it made it, and what is missing is zero.
+	full := make([]byte, unsafe.Sizeof(*v))
+	copy(full, b)
+	b = full
 	type words struct{ hi, lo, tag uint64 }
 	ws := make([]words, len(offs))
 	for i, off := range offs {

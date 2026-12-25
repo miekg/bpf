@@ -638,8 +638,8 @@ func (g *fgen) addrOf(p ssa.Value) addr {
 		return a
 	case *ssa.SliceToArrayPointer:
 		// [4]byte(p[4:8]): the start of the slice, seen as an array.
-		// That the slice is long enough is checked where the array is
-		// read, for all of it.
+		// That the slice is long enough is checked where the
+		// conversion is, see instr.
 		t, ok := p.X.Type().Underlying().(*types.Slice)
 		if !ok || g.kindOf(t) != kSlice {
 			g.errorf("%s", why(p.X.Type()))
@@ -2128,7 +2128,17 @@ func (g *fgen) instr(ins ssa.Instruction) {
 		} else {
 			g.zero(g.region(v))
 		}
-	case *ssa.FieldAddr, *ssa.IndexAddr, *ssa.SliceToArrayPointer:
+	case *ssa.SliceToArrayPointer:
+		// The address is computed where it is used, but that the slice
+		// is as long as the array is checked here, as Go does: a write
+		// to the first element of an array the slice has no room for
+		// is a panic, not a write.
+		n := v.Type().Underlying().(*types.Pointer).Elem().Underlying().(*types.Array).Len()
+		if n > 0 && g.kindOf(v.X.Type()) == kSlice {
+			g.lenInto(v.X)
+			g.emit(asm.JLT.Imm(asm.R0, int32(n), g.panicLabel()))
+		}
+	case *ssa.FieldAddr, *ssa.IndexAddr:
 		// computed where used
 	case *ssa.UnOp:
 		if v.Op == token.MUL && funcCell(v.X) {

@@ -667,10 +667,7 @@ func (g *fgen) call(v *ssa.Call) {
 		return
 	}
 	if callee == nil {
-		// Calling nil. What follows is never reached, but the verifier
-		// wants to see a way to it.
-		g.emit(asm.Mov.Imm(asm.R0, 0))
-		g.emit(asm.JEq.Imm(asm.R0, 0, g.panicLabel()))
+		g.panicNow() // calling nil
 		return
 	}
 	origin := callee

@@ -176,6 +176,12 @@ func TestAddrs(t *testing.T) {
 	if got := back.Dst.String(); got != "2001:db8::1" {
 		t.Errorf("an address from the kernel prints as %q", got)
 	}
+	// A record that is shorter than the value: the rest is zero.
+	var short key
+	fromKernel(b[:30], &short, addrsOf[key]())
+	if short != (key{Src: k.Src}) {
+		t.Errorf("from a short record: %+v", short)
+	}
 	// A value without addresses is its own memory.
 	n := uint32(7)
 	if buf, _ := in(&n); &buf[0] != (*byte)(unsafe.Pointer(&n)) || &out(&n)[0] != &buf[0] {
