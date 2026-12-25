@@ -135,52 +135,52 @@ var enterFuncs = []rt.Func{
 // enterLines maps the instructions of enterInsns to source lines. The kernel
 // quotes them in verifier errors.
 var enterLines = []rt.Line{
-	{Insn: 0, File: "count.go", Line: 35, Text: "func enter(ctx *bpf.Tracing) int {"},
-	{Insn: 1, File: "count.go", Line: 36, Text: "t := bpf.CurrentTask[task]()"},
-	{Insn: 3, File: "count.go", Line: 37, Text: "pid := uint32(t.Tgid)"},
-	{Insn: 8, File: "count.go", Line: 38, Text: "if pid == ignore {"},
-	{Insn: 11, File: "count.go", Line: 39, Text: "return 0"},
-	{Insn: 13, File: "count.go", Line: 41, Text: "atomic.AddUint64(&total, 1)"},
-	{Insn: 16, File: "count.go", Line: 43, Text: "if s := calls[pid]; s != nil {"},
-	{Insn: 23, File: "count.go", Line: 44, Text: "s.Calls++"},
-	{Insn: 26, File: "count.go", Line: 45, Text: "return 0"},
-	{Insn: 28, File: "count.go", Line: 47, Text: "calls[pid] = &Stat{Calls: 1, Comm: t.Comm}"},
-	{Insn: 58, File: "count.go", Line: 48, Text: "return 0"},
+	{Insn: 0, File: "count.go", Line: 42, Text: "func enter(ctx *bpf.Tracing) int {"},
+	{Insn: 1, File: "count.go", Line: 43, Text: "t := bpf.CurrentTask[task]()"},
+	{Insn: 3, File: "count.go", Line: 44, Text: "pid := uint32(t.Tgid)"},
+	{Insn: 8, File: "count.go", Line: 45, Text: "if pid == ignore {"},
+	{Insn: 11, File: "count.go", Line: 46, Text: "return 0"},
+	{Insn: 13, File: "count.go", Line: 48, Text: "atomic.AddUint64(&total, 1)"},
+	{Insn: 16, File: "count.go", Line: 50, Text: "if s := calls[pid]; s != nil {"},
+	{Insn: 23, File: "count.go", Line: 51, Text: "s.Calls++"},
+	{Insn: 26, File: "count.go", Line: 52, Text: "return 0"},
+	{Insn: 28, File: "count.go", Line: 54, Text: "calls[pid] = &Stat{Calls: 1, Comm: t.Comm}"},
+	{Insn: 58, File: "count.go", Line: 55, Text: "return 0"},
 }
 
 // enterInsns is func enter compiled to eBPF.
 func enterInsns() asm.Instructions {
 	return asm.Instructions{
 
-		// count.go:35: func enter(ctx *bpf.Tracing) int {
+		// count.go:42: func enter(ctx *bpf.Tracing) int {
 		asm.Instruction{OpCode: 0x7b, Dst: asm.R10, Src: asm.R1, Offset: -8}.WithSymbol("enter"), // StXMemDW dst: rfp src: r1 off: -8 imm: 0
 
-		// count.go:36: t := bpf.CurrentTask[task]()
+		// count.go:43: t := bpf.CurrentTask[task]()
 		asm.Instruction{OpCode: 0x85, Constant: 158}.WithSymbol("enter.b0"), // Call FnGetCurrentTaskBtf
 		{OpCode: 0xbf, Dst: asm.R9},                                         // MovReg dst: r9 src: r0
 
-		// count.go:37: pid := uint32(t.Tgid)
+		// count.go:44: pid := uint32(t.Tgid)
 		{OpCode: 0x61, Dst: asm.R8, Src: asm.R9},              // LdXMemW dst: r8 src: r9 off: 0 imm: 0
 		{OpCode: 0x67, Dst: asm.R8, Constant: 32},             // LShImm dst: r8 imm: 32
 		{OpCode: 0xc7, Dst: asm.R8, Constant: 32},             // ArShImm dst: r8 imm: 32
 		{OpCode: 0xbc, Dst: asm.R1, Src: asm.R8},              // MovReg32 dst: r1 src: r8
 		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R1, Offset: -8}, // StXMemDW dst: rfp src: r1 off: -8 imm: 0
 
-		// count.go:38: if pid == ignore {
+		// count.go:45: if pid == ignore {
 		asm.Instruction{OpCode: 0x18, Src: asm.PseudoMapValue}.WithReference("pkgdata"), // LoadMapValue dst: r0, fd: 0 off: 0 <pkgdata>
 		{OpCode: 0x61, Dst: asm.R8}, // LdXMemW dst: r8 src: r0 off: 0 imm: 0
 		asm.Instruction{OpCode: 0x5d, Dst: asm.R1, Src: asm.R8, Offset: -1}.WithReference("enter.b2"), // JNEReg dst: r1 off: -1 src: r8 <enter.b2>
 
-		// count.go:39: return 0
+		// count.go:46: return 0
 		asm.Instruction{OpCode: 0xb7}.WithSymbol("enter.b1"), // MovImm dst: r0 imm: 0
 		{OpCode: 0x95}, // Exit
 
-		// count.go:41: atomic.AddUint64(&total, 1)
+		// count.go:48: atomic.AddUint64(&total, 1)
 		asm.Instruction{OpCode: 0xb7, Dst: asm.R1, Constant: 1}.WithSymbol("enter.b2"),                         // MovImm dst: r1 imm: 1
 		asm.Instruction{OpCode: 0x18, Src: asm.PseudoMapValue, Constant: 34359738368}.WithReference("pkgdata"), // LoadMapValue dst: r0, fd: 0 off: 8 <pkgdata>
 		{OpCode: 0xdb, Src: asm.R1}, // StXAtomicAddDW dst: r0 src: r1 off: 0
 
-		// count.go:43: if s := calls[pid]; s != nil {
+		// count.go:50: if s := calls[pid]; s != nil {
 		{OpCode: 0xbf, Dst: asm.R2, Src: asm.R10}, // MovReg dst: r2 src: rfp
 		{OpCode: 0x7, Dst: asm.R2, Constant: -8},  // AddImm dst: r2 imm: -8
 		{OpCode: 0xb7},                            // MovImm dst: r0 imm: 0
@@ -189,16 +189,16 @@ func enterInsns() asm.Instructions {
 		asm.Instruction{OpCode: 0xbf, Dst: asm.R8}.WithSymbol("enter.L1"),                // MovReg dst: r8 src: r0
 		asm.Instruction{OpCode: 0x15, Dst: asm.R8, Offset: -1}.WithReference("enter.b4"), // JEqImm dst: r8 off: -1 imm: 0 <enter.b4>
 
-		// count.go:44: s.Calls++
+		// count.go:51: s.Calls++
 		asm.Instruction{OpCode: 0x79, Dst: asm.R7, Src: asm.R8}.WithSymbol("enter.b3"), // LdXMemDW dst: r7 src: r8 off: 0 imm: 0
 		{OpCode: 0x7, Dst: asm.R7, Constant: 1},                                        // AddImm dst: r7 imm: 1
 		{OpCode: 0x7b, Dst: asm.R8, Src: asm.R7},                                       // StXMemDW dst: r8 src: r7 off: 0 imm: 0
 
-		// count.go:45: return 0
+		// count.go:52: return 0
 		{OpCode: 0xb7}, // MovImm dst: r0 imm: 0
 		{OpCode: 0x95}, // Exit
 
-		// count.go:47: calls[pid] = &Stat{Calls: 1, Comm: t.Comm}
+		// count.go:54: calls[pid] = &Stat{Calls: 1, Comm: t.Comm}
 		asm.Instruction{OpCode: 0x62, Dst: asm.R10, Offset: -32}.WithSymbol("enter.b4"),         // StMemW dst: rfp src: r0 off: -32 imm: 0
 		{OpCode: 0x62, Dst: asm.R10, Offset: -28},                                               // StMemW dst: rfp src: r0 off: -28 imm: 0
 		{OpCode: 0x62, Dst: asm.R10, Offset: -24},                                               // StMemW dst: rfp src: r0 off: -24 imm: 0
@@ -230,7 +230,7 @@ func enterInsns() asm.Instructions {
 		{OpCode: 0xb7, Dst: asm.R4},                                                             // MovImm dst: r4 imm: 0
 		{OpCode: 0x85, Constant: 2},                                                             // Call FnMapUpdateElem
 
-		// count.go:48: return 0
+		// count.go:55: return 0
 		{OpCode: 0xb7}, // MovImm dst: r0 imm: 0
 		{OpCode: 0x95}, // Exit
 	}

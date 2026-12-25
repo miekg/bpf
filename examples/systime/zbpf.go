@@ -141,19 +141,19 @@ var enterFuncs = []rt.Func{
 // enterLines maps the instructions of enterInsns to source lines. The kernel
 // quotes them in verifier errors.
 var enterLines = []rt.Line{
-	{Insn: 0, File: "probe.go", Line: 31, Text: "func enter(ctx *bpf.Tracing) int {"},
-	{Insn: 1, File: "probe.go", Line: 32, Text: "entered[bpf.CurrentTask[task]()] = bpf.KtimeGetNs()"},
-	{Insn: 17, File: "probe.go", Line: 33, Text: "return 0"},
+	{Insn: 0, File: "probe.go", Line: 39, Text: "func enter(ctx *bpf.Tracing) int {"},
+	{Insn: 1, File: "probe.go", Line: 40, Text: "entered[bpf.CurrentTask[task]()] = bpf.KtimeGetNs()"},
+	{Insn: 17, File: "probe.go", Line: 41, Text: "return 0"},
 }
 
 // enterInsns is func enter compiled to eBPF.
 func enterInsns() asm.Instructions {
 	return asm.Instructions{
 
-		// probe.go:31: func enter(ctx *bpf.Tracing) int {
+		// probe.go:39: func enter(ctx *bpf.Tracing) int {
 		asm.Instruction{OpCode: 0x7b, Dst: asm.R10, Src: asm.R1, Offset: -8}.WithSymbol("enter"), // StXMemDW dst: rfp src: r1 off: -8 imm: 0
 
-		// probe.go:32: entered[bpf.CurrentTask[task]()] = bpf.KtimeGetNs()
+		// probe.go:40: entered[bpf.CurrentTask[task]()] = bpf.KtimeGetNs()
 		asm.Instruction{OpCode: 0x85, Constant: 158}.WithSymbol("enter.b0"),                       // Call FnGetCurrentTaskBtf
 		{OpCode: 0x7b, Dst: asm.R10, Offset: -8},                                                  // StXMemDW dst: rfp src: r0 off: -8 imm: 0
 		{OpCode: 0x85, Constant: 5},                                                               // Call FnKtimeGetNs
@@ -171,7 +171,7 @@ func enterInsns() asm.Instructions {
 		{OpCode: 0x79, Dst: asm.R5, Src: asm.R1},                                                  // LdXMemDW dst: r5 src: r1 off: 0 imm: 0
 		{OpCode: 0x7b, Src: asm.R5},                                                               // StXMemDW dst: r0 src: r5 off: 0 imm: 0
 
-		// probe.go:33: return 0
+		// probe.go:41: return 0
 		asm.Instruction{OpCode: 0xb7}.WithSymbol("enter.L1"), // MovImm dst: r0 imm: 0
 		{OpCode: 0x95}, // Exit
 	}
@@ -185,34 +185,34 @@ var exitFuncs = []rt.Func{
 // exitLines maps the instructions of exitInsns to source lines. The kernel
 // quotes them in verifier errors.
 var exitLines = []rt.Line{
-	{Insn: 0, File: "probe.go", Line: 37, Text: "func exit(ctx *bpf.Tracing) int {"},
-	{Insn: 1, File: "probe.go", Line: 38, Text: "t := bpf.CurrentTask[task]()"},
-	{Insn: 3, File: "probe.go", Line: 39, Text: "start := entered[t]"},
-	{Insn: 11, File: "probe.go", Line: 40, Text: "if start == 0 {"},
-	{Insn: 12, File: "probe.go", Line: 41, Text: "return 0 // the call started before the program was attached"},
-	{Insn: 14, File: "probe.go", Line: 43, Text: "entered[t] = 0"},
-	{Insn: 27, File: "probe.go", Line: 45, Text: "u := usage[t.Leader]"},
-	{Insn: 35, File: "probe.go", Line: 46, Text: "if u == nil {"},
-	{Insn: 38, File: "probe.go", Line: 47, Text: "usage[t.Leader] = &Usage{}"},
-	{Insn: 56, File: "probe.go", Line: 48, Text: "if u = usage[t.Leader]; u == nil {"},
-	{Insn: 66, File: "probe.go", Line: 53, Text: "atomic.AddUint64(&u.Calls, 1)"},
-	{Insn: 68, File: "probe.go", Line: 54, Text: "atomic.AddUint64(&u.Ns, bpf.KtimeGetNs()-start)"},
-	{Insn: 72, File: "probe.go", Line: 55, Text: "return 0"},
-	{Insn: 74, File: "probe.go", Line: 49, Text: "return 0"},
+	{Insn: 0, File: "probe.go", Line: 45, Text: "func exit(ctx *bpf.Tracing) int {"},
+	{Insn: 1, File: "probe.go", Line: 46, Text: "t := bpf.CurrentTask[task]()"},
+	{Insn: 3, File: "probe.go", Line: 47, Text: "start := entered[t]"},
+	{Insn: 11, File: "probe.go", Line: 48, Text: "if start == 0 {"},
+	{Insn: 12, File: "probe.go", Line: 49, Text: "return 0 // the call started before the program was attached"},
+	{Insn: 14, File: "probe.go", Line: 51, Text: "entered[t] = 0"},
+	{Insn: 27, File: "probe.go", Line: 53, Text: "u := usage[t.Leader]"},
+	{Insn: 35, File: "probe.go", Line: 54, Text: "if u == nil {"},
+	{Insn: 38, File: "probe.go", Line: 55, Text: "usage[t.Leader] = &Usage{}"},
+	{Insn: 56, File: "probe.go", Line: 56, Text: "if u = usage[t.Leader]; u == nil {"},
+	{Insn: 66, File: "probe.go", Line: 61, Text: "atomic.AddUint64(&u.Calls, 1)"},
+	{Insn: 68, File: "probe.go", Line: 62, Text: "atomic.AddUint64(&u.Ns, bpf.KtimeGetNs()-start)"},
+	{Insn: 72, File: "probe.go", Line: 63, Text: "return 0"},
+	{Insn: 74, File: "probe.go", Line: 57, Text: "return 0"},
 }
 
 // exitInsns is func exit compiled to eBPF.
 func exitInsns() asm.Instructions {
 	return asm.Instructions{
 
-		// probe.go:37: func exit(ctx *bpf.Tracing) int {
+		// probe.go:45: func exit(ctx *bpf.Tracing) int {
 		asm.Instruction{OpCode: 0x7b, Dst: asm.R10, Src: asm.R1, Offset: -8}.WithSymbol("exit"), // StXMemDW dst: rfp src: r1 off: -8 imm: 0
 
-		// probe.go:38: t := bpf.CurrentTask[task]()
+		// probe.go:46: t := bpf.CurrentTask[task]()
 		asm.Instruction{OpCode: 0x85, Constant: 158}.WithSymbol("exit.b0"), // Call FnGetCurrentTaskBtf
 		{OpCode: 0x7b, Dst: asm.R10, Offset: -16},                          // StXMemDW dst: rfp src: r0 off: -16 imm: 0
 
-		// probe.go:39: start := entered[t]
+		// probe.go:47: start := entered[t]
 		{OpCode: 0xbf, Dst: asm.R2}, // MovReg dst: r2 src: r0
 		asm.Instruction{OpCode: 0x18, Dst: asm.R1, Src: asm.PseudoMapFD}.WithReference("entered"), // LoadMapPtr dst: r1 fd: 0 <entered>
 		{OpCode: 0xb7, Dst: asm.R3},                                        // MovImm dst: r3 imm: 0
@@ -222,14 +222,14 @@ func exitInsns() asm.Instructions {
 		asm.Instruction{OpCode: 0x15, Offset: -1}.WithReference("exit.L1"), // JEqImm dst: r0 off: -1 imm: 0 <exit.L1>
 		{OpCode: 0x79, Dst: asm.R9},                                        // LdXMemDW dst: r9 src: r0 off: 0 imm: 0
 
-		// probe.go:40: if start == 0 {
+		// probe.go:48: if start == 0 {
 		asm.Instruction{OpCode: 0x55, Dst: asm.R9, Offset: -1}.WithSymbol("exit.L1").WithReference("exit.b2"), // JNEImm dst: r9 off: -1 imm: 0 <exit.b2>
 
-		// probe.go:41: return 0 // the call started before the program was attached
+		// probe.go:49: return 0 // the call started before the program was attached
 		asm.Instruction{OpCode: 0xb7}.WithSymbol("exit.b1"), // MovImm dst: r0 imm: 0
 		{OpCode: 0x95}, // Exit
 
-		// probe.go:43: entered[t] = 0
+		// probe.go:51: entered[t] = 0
 		asm.Instruction{OpCode: 0x79, Dst: asm.R2, Src: asm.R10, Offset: -16}.WithSymbol("exit.b2"), // LdXMemDW dst: r2 src: rfp off: -16 imm: 0
 		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R2, Offset: -8},                                       // StXMemDW dst: rfp src: r2 off: -8 imm: 0
 		{OpCode: 0x7a, Dst: asm.R10, Offset: -32},                                                   // StMemDW dst: rfp src: r0 off: -32 imm: 0
@@ -244,7 +244,7 @@ func exitInsns() asm.Instructions {
 		{OpCode: 0x79, Dst: asm.R5, Src: asm.R1},                                                    // LdXMemDW dst: r5 src: r1 off: 0 imm: 0
 		{OpCode: 0x7b, Src: asm.R5},                                                                 // StXMemDW dst: r0 src: r5 off: 0 imm: 0
 
-		// probe.go:45: u := usage[t.Leader]
+		// probe.go:53: u := usage[t.Leader]
 		asm.Instruction{OpCode: 0x79, Src: asm.R10, Offset: -16}.WithSymbol("exit.L2"), // LdXMemDW dst: r0 src: rfp off: -16 imm: 0
 		{OpCode: 0x79, Dst: asm.R2},                                                             // LdXMemDW dst: r2 src: r0 off: 0 imm: 0
 		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R2, Offset: -8},                                   // StXMemDW dst: rfp src: r2 off: -8 imm: 0
@@ -254,12 +254,12 @@ func exitInsns() asm.Instructions {
 		{OpCode: 0x85, Constant: 156},                                                           // Call FnTaskStorageGet
 		{OpCode: 0xbf, Dst: asm.R8},                                                             // MovReg dst: r8 src: r0
 
-		// probe.go:46: if u == nil {
+		// probe.go:54: if u == nil {
 		asm.Instruction{OpCode: 0x15, Dst: asm.R8, Offset: -1}.WithReference("exit.b3"), // JEqImm dst: r8 off: -1 imm: 0 <exit.b3>
 		{OpCode: 0xbf, Dst: asm.R7, Src: asm.R8},                                        // MovReg dst: r7 src: r8
 		asm.Instruction{OpCode: 0x5, Offset: -1}.WithReference("exit.b4"),               // Ja off: -1 <exit.b4>
 
-		// probe.go:47: usage[t.Leader] = &Usage{}
+		// probe.go:55: usage[t.Leader] = &Usage{}
 		asm.Instruction{OpCode: 0x79, Src: asm.R10, Offset: -16}.WithSymbol("exit.b3"), // LdXMemDW dst: r0 src: rfp off: -16 imm: 0
 		{OpCode: 0x79, Dst: asm.R2},                                                             // LdXMemDW dst: r2 src: r0 off: 0 imm: 0
 		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R2, Offset: -8},                                   // StXMemDW dst: rfp src: r2 off: -8 imm: 0
@@ -279,7 +279,7 @@ func exitInsns() asm.Instructions {
 		{OpCode: 0x79, Dst: asm.R5, Src: asm.R1, Offset: 8},                                     // LdXMemDW dst: r5 src: r1 off: 8 imm: 0
 		{OpCode: 0x7b, Src: asm.R5, Offset: 8},                                                  // StXMemDW dst: r0 src: r5 off: 8 imm: 0
 
-		// probe.go:48: if u = usage[t.Leader]; u == nil {
+		// probe.go:56: if u = usage[t.Leader]; u == nil {
 		asm.Instruction{OpCode: 0x79, Src: asm.R10, Offset: -16}.WithSymbol("exit.L3"), // LdXMemDW dst: r0 src: rfp off: -16 imm: 0
 		{OpCode: 0x79, Dst: asm.R2},                                                             // LdXMemDW dst: r2 src: r0 off: 0 imm: 0
 		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R2, Offset: -8},                                   // StXMemDW dst: rfp src: r2 off: -8 imm: 0
@@ -291,21 +291,21 @@ func exitInsns() asm.Instructions {
 		asm.Instruction{OpCode: 0x15, Dst: asm.R8, Offset: -1}.WithReference("exit.b5"),         // JEqImm dst: r8 off: -1 imm: 0 <exit.b5>
 		{OpCode: 0xbf, Dst: asm.R7, Src: asm.R8},                                                // MovReg dst: r7 src: r8
 
-		// probe.go:53: atomic.AddUint64(&u.Calls, 1)
+		// probe.go:61: atomic.AddUint64(&u.Calls, 1)
 		asm.Instruction{OpCode: 0xb7, Dst: asm.R1, Constant: 1}.WithSymbol("exit.b4"), // MovImm dst: r1 imm: 1
 		{OpCode: 0xdb, Dst: asm.R7, Src: asm.R1},                                      // StXAtomicAddDW dst: r7 src: r1 off: 0
 
-		// probe.go:54: atomic.AddUint64(&u.Ns, bpf.KtimeGetNs()-start)
+		// probe.go:62: atomic.AddUint64(&u.Ns, bpf.KtimeGetNs()-start)
 		{OpCode: 0x85, Constant: 5},                         // Call FnKtimeGetNs
 		{OpCode: 0xbf, Dst: asm.R8},                         // MovReg dst: r8 src: r0
 		{OpCode: 0x1f, Dst: asm.R8, Src: asm.R9},            // SubReg dst: r8 src: r9
 		{OpCode: 0xdb, Dst: asm.R7, Src: asm.R8, Offset: 8}, // StXAtomicAddDW dst: r7 src: r8 off: 8
 
-		// probe.go:55: return 0
+		// probe.go:63: return 0
 		{OpCode: 0xb7}, // MovImm dst: r0 imm: 0
 		{OpCode: 0x95}, // Exit
 
-		// probe.go:49: return 0
+		// probe.go:57: return 0
 		asm.Instruction{OpCode: 0xb7}.WithSymbol("exit.b5"), // MovImm dst: r0 imm: 0
 		{OpCode: 0x95}, // Exit
 	}

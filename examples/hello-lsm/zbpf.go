@@ -113,58 +113,58 @@ var file_permissionFuncs = []rt.Func{
 // file_permissionLines maps the instructions of file_permissionInsns to source lines. The kernel
 // quotes them in verifier errors.
 var file_permissionLines = []rt.Line{
-	{Insn: 0, File: "probe.go", Line: 30, Text: "func file_permission(ctx *bpf.LSM) int {"},
-	{Insn: 1, File: "probe.go", Line: 31, Text: "var comm [16]byte"},
-	{Insn: 5, File: "probe.go", Line: 32, Text: "bpf.GetCurrentComm(&comm)"},
-	{Insn: 10, File: "probe.go", Line: 34, Text: "uid := uint32(bpf.GetCurrentUidGid())"},
-	{Insn: 12, File: "probe.go", Line: 35, Text: "if uid != 1000 {"},
-	{Insn: 13, File: "probe.go", Line: 36, Text: "return 0"},
-	{Insn: 15, File: "probe.go", Line: 39, Text: "f := bpf.Arg[file](ctx, 0)"},
-	{Insn: 16, File: "probe.go", Line: 40, Text: "name := f.Path.Dentry.Name.Name"},
-	{Insn: 18, File: "probe.go", Line: 41, Text: "bpf.Printf(\"File %s mask %x\", name, uint32(ctx.Args[1]))"},
-	{Insn: 24, File: "probe.go", Line: 42, Text: "bpf.Printf(\"     opened by: %s\", &comm)"},
-	{Insn: 30, File: "probe.go", Line: 43, Text: "return 0"},
+	{Insn: 0, File: "probe.go", Line: 41, Text: "func file_permission(ctx *bpf.LSM) int {"},
+	{Insn: 1, File: "probe.go", Line: 42, Text: "var comm [16]byte"},
+	{Insn: 5, File: "probe.go", Line: 43, Text: "bpf.GetCurrentComm(&comm)"},
+	{Insn: 10, File: "probe.go", Line: 45, Text: "uid := uint32(bpf.GetCurrentUidGid())"},
+	{Insn: 12, File: "probe.go", Line: 46, Text: "if uid != 1000 {"},
+	{Insn: 13, File: "probe.go", Line: 47, Text: "return 0"},
+	{Insn: 15, File: "probe.go", Line: 50, Text: "f := bpf.Arg[file](ctx, 0)"},
+	{Insn: 16, File: "probe.go", Line: 51, Text: "name := f.Path.Dentry.Name.Name"},
+	{Insn: 18, File: "probe.go", Line: 52, Text: "bpf.Printf(\"File %s mask %x\", name, uint32(ctx.Args[1]))"},
+	{Insn: 24, File: "probe.go", Line: 53, Text: "bpf.Printf(\"     opened by: %s\", &comm)"},
+	{Insn: 30, File: "probe.go", Line: 54, Text: "return 0"},
 }
 
 // file_permissionInsns is func file_permission compiled to eBPF.
 func file_permissionInsns() asm.Instructions {
 	return asm.Instructions{
 
-		// probe.go:30: func file_permission(ctx *bpf.LSM) int {
+		// probe.go:41: func file_permission(ctx *bpf.LSM) int {
 		asm.Instruction{OpCode: 0xbf, Dst: asm.R9, Src: asm.R1}.WithSymbol("file_permission"), // MovReg dst: r9 src: r1
 
-		// probe.go:31: var comm [16]byte
+		// probe.go:42: var comm [16]byte
 		asm.Instruction{OpCode: 0x62, Dst: asm.R10, Offset: -16}.WithSymbol("file_permission.b0"), // StMemW dst: rfp src: r0 off: -16 imm: 0
 		{OpCode: 0x62, Dst: asm.R10, Offset: -12},                                                 // StMemW dst: rfp src: r0 off: -12 imm: 0
 		{OpCode: 0x62, Dst: asm.R10, Offset: -8},                                                  // StMemW dst: rfp src: r0 off: -8 imm: 0
 		{OpCode: 0x62, Dst: asm.R10, Offset: -4},                                                  // StMemW dst: rfp src: r0 off: -4 imm: 0
 
-		// probe.go:32: bpf.GetCurrentComm(&comm)
+		// probe.go:43: bpf.GetCurrentComm(&comm)
 		{OpCode: 0xbf, Dst: asm.R1, Src: asm.R10}, // MovReg dst: r1 src: rfp
 		{OpCode: 0x7, Dst: asm.R1, Constant: -16}, // AddImm dst: r1 imm: -16
 		{OpCode: 0xb7, Dst: asm.R2, Constant: 16}, // MovImm dst: r2 imm: 16
 		{OpCode: 0x85, Constant: 16},              // Call FnGetCurrentComm
 		{OpCode: 0x7b, Dst: asm.R10, Offset: -24}, // StXMemDW dst: rfp src: r0 off: -24 imm: 0
 
-		// probe.go:34: uid := uint32(bpf.GetCurrentUidGid())
+		// probe.go:45: uid := uint32(bpf.GetCurrentUidGid())
 		{OpCode: 0x85, Constant: 15}, // Call FnGetCurrentUidGid
 		{OpCode: 0xbc, Dst: asm.R8},  // MovReg32 dst: r8 src: r0
 
-		// probe.go:35: if uid != 1000 {
+		// probe.go:46: if uid != 1000 {
 		asm.Instruction{OpCode: 0x15, Dst: asm.R8, Offset: -1, Constant: 1000}.WithReference("file_permission.b2"), // JEqImm dst: r8 off: -1 imm: 1000 <file_permission.b2>
 
-		// probe.go:36: return 0
+		// probe.go:47: return 0
 		asm.Instruction{OpCode: 0xb7}.WithSymbol("file_permission.b1"), // MovImm dst: r0 imm: 0
 		{OpCode: 0x95}, // Exit
 
-		// probe.go:39: f := bpf.Arg[file](ctx, 0)
+		// probe.go:50: f := bpf.Arg[file](ctx, 0)
 		asm.Instruction{OpCode: 0x79, Dst: asm.R3, Src: asm.R9}.WithSymbol("file_permission.b2"), // LdXMemDW dst: r3 src: r9 off: 0 imm: 0
 
-		// probe.go:40: name := f.Path.Dentry.Name.Name
+		// probe.go:51: name := f.Path.Dentry.Name.Name
 		{OpCode: 0x79, Dst: asm.R3, Src: asm.R3}, // LdXMemDW dst: r3 src: r3 off: 0 imm: 0
 		{OpCode: 0x79, Dst: asm.R3, Src: asm.R3}, // LdXMemDW dst: r3 src: r3 off: 0 imm: 0
 
-		// probe.go:41: bpf.Printf("File %s mask %x", name, uint32(ctx.Args[1]))
+		// probe.go:52: bpf.Printf("File %s mask %x", name, uint32(ctx.Args[1]))
 		{OpCode: 0x79, Dst: asm.R9, Src: asm.R9, Offset: 8},                                          // LdXMemDW dst: r9 src: r9 off: 8 imm: 0
 		{OpCode: 0xbc, Dst: asm.R9, Src: asm.R9},                                                     // MovReg32 dst: r9 src: r9
 		{OpCode: 0xbf, Dst: asm.R4, Src: asm.R9},                                                     // MovReg dst: r4 src: r9
@@ -172,7 +172,7 @@ func file_permissionInsns() asm.Instructions {
 		{OpCode: 0xb7, Dst: asm.R2, Constant: 18},                                                    // MovImm dst: r2 imm: 18
 		{OpCode: 0x85, Constant: 6},                                                                  // Call FnTracePrintk
 
-		// probe.go:42: bpf.Printf("     opened by: %s", &comm)
+		// probe.go:53: bpf.Printf("     opened by: %s", &comm)
 		{OpCode: 0xbf, Dst: asm.R3, Src: asm.R10},              // MovReg dst: r3 src: rfp
 		{OpCode: 0x7, Dst: asm.R3, Constant: -16},              // AddImm dst: r3 imm: -16
 		{OpCode: 0x7b, Dst: asm.R10, Src: asm.R3, Offset: -24}, // StXMemDW dst: rfp src: r3 off: -24 imm: 0
@@ -180,7 +180,7 @@ func file_permissionInsns() asm.Instructions {
 		{OpCode: 0xb7, Dst: asm.R2, Constant: 19}, // MovImm dst: r2 imm: 19
 		{OpCode: 0x85, Constant: 6},               // Call FnTracePrintk
 
-		// probe.go:43: return 0
+		// probe.go:54: return 0
 		{OpCode: 0xb7}, // MovImm dst: r0 imm: 0
 		{OpCode: 0x95}, // Exit
 	}
