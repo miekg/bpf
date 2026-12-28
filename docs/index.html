@@ -146,7 +146,7 @@
       <p>
         The Go version is longer, but what you get for it is that
         <code>Hello</code> is a plain Go function. The <code>Load()</code> and
-        <code>Attach()</code> function and method are generate via
+        <code>Attach()</code> function and method are generated via
         <code>go2bpf</code> and used in <code>main</code>.
       </p>
 
@@ -283,7 +283,10 @@
           <tr>
             <th scope="row">The machine needs</th>
             <td>Python, BCC, LLVM, and usually the kernel headers.</td>
-            <td>The binary that <code>go build</code> made.</td>
+            <td>
+              The binary that <code>go build</code> made. This must be a static
+              binary, for obvious reasons.
+            </td>
           </tr>
           <tr>
             <th scope="row">A mistake in the kernel code shows up</th>
