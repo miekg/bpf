@@ -704,6 +704,15 @@ library; `shim` finds, for a function or method of the standard package (which h
 the same name there; and `static`, which is `StaticCallee` with that applied, is what everything that asks
 where a call goes uses. From there on it is a call of a library function.
 
+Only what cannot be compiled as it stands is written again. `utf8.DecodeRune` reads tables in package-level
+variables, so `klib/utf8` has one that does not; `utf8.RuneLen` and `utf8.EncodeRune` are plain Go, and those
+are compiled from the standard library's own source: `stdSource` lists them, `libraries` loads
+`unicode/utf8` itself with its source too, and `ours` takes of it the listed functions and the unexported
+ones they call. The constants need nothing at all, they are numbers by the time the compiler sees them,
+and `klib/utf8` uses the standard ones itself. The list is there so that a function in neither place is
+said to be not available, not found not to compile somewhere under `GOROOT`; what is in it compiles from the
+source of the Go that is installed, so a Go release can in principle change that.
+
 The types on the two sides must be laid out alike, because a `netip.Addr` goes from the program to
 `klib/netip`'s functions as the 24 bytes it is. The standard library's ends in a `unique.Handle`, a pointer;
 `klib/netip` has a `uint64` there, 0, 1 or 2. `isNetip` makes the compiler treat the three types as plain

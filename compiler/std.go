@@ -1,7 +1,9 @@
 package compiler
 
 import (
+	"go/token"
 	"go/types"
+	"slices"
 
 	"golang.org/x/tools/go/ssa"
 )
@@ -25,6 +27,30 @@ var stdShims = map[string]string{
 	"net/netip":    BPFPkg + "/klib/netip",
 }
 
+// stdSource is the functions of those packages that are not written again:
+// they are compiled from the standard library's own source, like functions
+// of a library, with the unexported functions they call. That is for
+// functions that are plain Go as they stand, utf8.RuneLen, where a second
+// copy would be just that. The package here has the ones that are not:
+// utf8.DecodeRune reads tables in package-level variables.
+//
+// They are listed, so that a function that is in neither place is said to
+// be not available, not found not to compile somewhere in the standard
+// library. net/netip has none: nearly all of it is about the pointer in an
+// Addr.
+var stdSource = map[string][]string{
+	"unicode/utf8": {"RuneLen", "ValidRune", "RuneStart", "EncodeRune"},
+}
+
+// fromSource reports whether fn is one of those.
+func fromSource(fn *ssa.Function) bool {
+	names, ok := stdSource[fn.Pkg.Pkg.Path()]
+	if !ok || len(fn.Blocks) == 0 {
+		return false
+	}
+	return fn.Signature.Recv() == nil && (slices.Contains(names, fn.Name()) || !token.IsExported(fn.Name()))
+}
+
 // isNetip reports whether t is one of the types of net/netip: values
 // without a pointer in a kernel program, whatever their fields say. The
 // word that is a pointer in Go is a number there (klib/netip).
@@ -43,11 +69,14 @@ func isNetip(t types.Type) bool {
 // shim gives the function that is compiled in place of fn, a function of a
 // package that is written again here, or fn itself.
 func (c *compiler) shim(fn *ssa.Function) *ssa.Function {
-	if fn == nil || len(fn.Blocks) > 0 || fn.Pkg == nil {
+	if fn == nil || fn.Pkg == nil {
 		return fn
 	}
 	path, ok := stdShims[fn.Pkg.Pkg.Path()]
 	if !ok {
+		return fn
+	}
+	if fromSource(fn) {
 		return fn
 	}
 	if s, ok := c.shims[fn]; ok {

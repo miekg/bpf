@@ -346,6 +346,9 @@ func libraries(pkg *packages.Package, loaded []*packages.Package) []string {
 			// again here: see std.go.
 			if shim, ok := stdShims[path]; ok {
 				found[shim] = true
+				if len(stdSource[path]) > 0 {
+					found[path] = true // and its own source
+				}
 			}
 		}
 	}
@@ -377,6 +380,11 @@ func (c *compiler) ours(fn *ssa.Function) bool {
 			pos = obj.Pos()
 		}
 		return c.libs[pkg] && filepath.Base(c.fset.Position(pos).Filename) == "packet.go"
+	}
+	if pkg != nil && len(stdSource[pkg.Pkg.Path()]) > 0 {
+		// Of the standard library: only what is compiled from its
+		// source.
+		return c.libs[pkg] && fromSource(fn)
 	}
 	return pkg != nil && (pkg == c.spkg || c.libs[pkg])
 }

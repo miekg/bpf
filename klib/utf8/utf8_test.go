@@ -10,24 +10,6 @@ import (
 // mostly but not quite UTF-8.
 func TestAgainstStd(t *testing.T) {
 	rng := rand.New(rand.NewSource(1))
-	runes := []rune{0, 'a', 0x7f, 0x80, 0x7ff, 0x800, 0xd7ff, 0xd800, 0xdfff, 0xe000, 0xfffd, 0xffff, 0x10000, 0x10ffff, 0x110000, -1}
-	for _, r := range runes {
-		if got, want := RuneLen(r), std.RuneLen(r); got != want {
-			t.Errorf("RuneLen(%#x) = %d, want %d", r, got, want)
-		}
-		if got, want := ValidRune(r), std.ValidRune(r); got != want {
-			t.Errorf("ValidRune(%#x) = %v, want %v", r, got, want)
-		}
-		var a, b [4]byte
-		if n, m := EncodeRune(a[:], r), std.EncodeRune(b[:], r); n != m || a != b {
-			t.Errorf("EncodeRune(%#x) = %x %d, want %x %d", r, a, n, b, m)
-		}
-	}
-	for b := range 256 {
-		if RuneStart(byte(b)) != std.RuneStart(byte(b)) {
-			t.Errorf("RuneStart(%#x)", b)
-		}
-	}
 	for range 200000 {
 		var p []byte
 		for len(p) < rng.Intn(12) {

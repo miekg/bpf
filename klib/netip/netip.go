@@ -10,7 +10,7 @@
 // value that can be a key in a map; package rt turns the one into the other
 // on the way to and from the kernel. There are no zones.
 //
-// It is not for importing. Import net/netip.
+// It is not for importing. Just import net/netip.
 package netip
 
 import (

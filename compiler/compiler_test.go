@@ -3288,6 +3288,17 @@ func TestStdlibDocumented(t *testing.T) {
 		t.Errorf("only %d functions of the standard library found in the compiler", n)
 	}
 
+	// The functions that are compiled from the standard library's own
+	// source.
+	for path, names := range stdSource {
+		pkg := path[strings.LastIndex(path, "/")+1:]
+		for _, name := range names {
+			if !strings.Contains(lists["manual"], "`"+pkg+"."+name+"`") || !strings.Contains(lists["website"], ">"+pkg+"."+name+"<") {
+				t.Errorf("%s.%s is compiled from its source, but the lists of the standard library do not mention it", pkg, name)
+			}
+		}
+	}
+
 	// And the packages that are written again under klib/: what is
 	// exported there is what works.
 	for _, pkg := range []string{"utf8", "netip"} {
@@ -3314,7 +3325,7 @@ func TestStdlibDocumented(t *testing.T) {
 				}
 			}
 		}
-		if m < 10 {
+		if m < 7 {
 			t.Errorf("only %d functions found in klib/%s", m, pkg)
 		}
 	}
