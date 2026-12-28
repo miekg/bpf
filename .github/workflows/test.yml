@@ -50,4 +50,4 @@ jobs:
       - name: Test on Linux ${{ matrix.kernel }}
         env:
           CGO_ENABLED: 0
-        run: vimto -sudo -memory size=2G -kernel ghcr.io/cilium/ci-kernels:${{ matrix.kernel }} -- go test -count 1 -timeout 30m -v ./compiler ./rt
+        run: vimto -sudo -memory size=4G -kernel ghcr.io/cilium/ci-kernels:${{ matrix.kernel }} -- go test -count 1 -timeout 30m -v ./compiler ./rt

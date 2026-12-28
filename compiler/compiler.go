@@ -759,6 +759,17 @@ func Compile(dir string) (*Result, error) {
 	if len(c.errs) > 0 {
 		return nil, errors.Join(c.errs...)
 	}
+	// The result keeps the package, for its types and the positions in
+	// it. The libraries came with their source, the standard library's
+	// among them, which is a great deal of syntax and what the type
+	// checker knows of it: nothing needs that once the code is made, and
+	// whoever keeps the result should not keep that.
+	for i, p := range pkgs {
+		if i != main {
+			p.Syntax, p.TypesInfo = nil, nil
+		}
+	}
+	mainPkg, pkgLabels = nil, nil // and with them the whole program in SSA
 	return res, nil
 }
 
