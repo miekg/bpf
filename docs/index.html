@@ -13,6 +13,7 @@
   <body>
     <nav class="top" aria-label="Elsewhere">
       <span class="name">Go BPF</span>
+      <a id="tag" href="https://github.com/miekg/bpf/tags" hidden></a>
       <a href="https://github.com/miekg/bpf">GitHub</a>
       <a href="https://miek.nl">miek.nl</a>
     </nav>
@@ -743,6 +744,53 @@ sudo ./hello</pre>
         <a href="https://miek.nl/tags/bpf/">miek.nl</a>.
       </p>
     </footer>
+    <script>
+      // The latest tag of the repository, in the bar at the top. GitHub is
+      // asked for the tags when the page loads; the highest version among
+      // them is shown, and kept for the rest of the visit. If GitHub does
+      // not answer, the link stays hidden.
+      (() => {
+        const link = document.getElementById("tag");
+        const show = (tag) => {
+          link.textContent = tag;
+          link.href = "https://github.com/miekg/bpf/releases/tag/" + tag;
+          link.hidden = false;
+        };
+        const version = (tag) => {
+          const m = /^v(\d+)\.(\d+)\.(\d+)$/.exec(tag);
+          return m && m.slice(1).map(Number);
+        };
+        const newer = (a, b) => {
+          for (let i = 0; i < 3; i++) {
+            if (a[i] !== b[i]) return a[i] > b[i];
+          }
+          return false;
+        };
+        let kept = null;
+        try {
+          kept = sessionStorage.getItem("tag");
+        } catch {}
+        if (kept && version(kept)) {
+          show(kept);
+          return;
+        }
+        fetch("https://api.github.com/repos/miekg/bpf/tags?per_page=100")
+          .then((r) => (r.ok ? r.json() : []))
+          .then((tags) => {
+            let best = null;
+            for (const t of tags) {
+              const v = version(t.name);
+              if (v && (!best || newer(v, version(best)))) best = t.name;
+            }
+            if (!best) return;
+            show(best);
+            try {
+              sessionStorage.setItem("tag", best);
+            } catch {}
+          })
+          .catch(() => {});
+      })();
+    </script>
     <script>
       // The code on this page is plain text, in the <script type="text/plain"
       // class="code"> elements: edit it there as you would in a file. This

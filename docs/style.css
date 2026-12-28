@@ -80,6 +80,9 @@ nav.top a {
   text-decoration: none;
   border-bottom: 1px solid var(--rule);
 }
+nav.top a[hidden] {
+  display: none;
+}
 nav.top a:hover,
 nav.top a:focus-visible {
   color: var(--go);
