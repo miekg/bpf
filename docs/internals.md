@@ -44,6 +44,7 @@ for each. There is little optimisations. Most of the code is about producing som
 | `compiler/strconv.go`    | Package `strconv`, and `errors.New`.                                                                                                                               |
 | `compiler/ifaces.go`     | Interfaces as a tag and a value, method calls and type switches as comparisons of the tag; the numbers of errors.                                                  |
 | `compiler/std.go`        | Packages of the standard library that are compiled from `klib/` instead.                                                                                           |
+| `compiler/strrange.go`   | A range over a string: the call of `klib/lang` every round, and its iterator.                                                                                      |
 | `compiler/recover.go`    | `recover`: the panic state of a function, and the way back from a panic.                                                                                           |
 | `compiler/timer.go`      | `time.AfterFunc`: the kernel's timers, in a map the compiler makes.                                                                                                |
 | `compiler/bits.go`       | `math/bits`: counting bits, rotating, adding with a carry.                                                                                                         |
@@ -69,7 +70,7 @@ for each. There is little optimisations. Most of the code is about producing som
 | `./`                     | What kernel-side code imports: context types, helper stubs, constants. The functions have ordinary Go bodies so the same code also runs natively in tests.         |
 | `rt/`                    | What the generated file imports at run time ("runtime"): typed map and channel wrappers, package-variable access, kernel struct relocation, line info.             |
 | `packet.go`              | `bpf.Packet` and its methods: the one file of package `bpf` that is compiled, kernel-side code in Go.                                                              |
-| `klib/`                  | `utf8` and `netip`: the standard packages written again in Go that compiles to BPF. Nobody imports them; see `std.go`.                                             |
+| `klib/`                  | `utf8` and `netip`: standard packages written again in Go that compiles to BPF; `lang`: what the compiler calls itself. Nobody imports them.                                             |
 | `internal/tests/`        | One small package per feature, compiled and run by `compiler/compiler_test.go`.                                                                                    |
 
 ## Example
@@ -695,6 +696,24 @@ run in tests. `packet.go` is the exception, the methods of `bpf.Packet` are comp
 
 Package-level variables are only looked for in the package itself, which is what keeps maps and variables
 out of libraries: `global` reports the others.
+
+### A range over a string
+
+`for i, r := range s` is a `Range` and a `Next` in SSA, and every `Next` decodes a rune. The decoding is Go:
+`StringNext` in `klib/lang`, a package the compiler loads itself when one of the packages it compiles has
+such a loop (`rangesString`, in `libraries`), and calls once a round (`strrange.go`). Its two results are
+written straight into the tuple of the `Next`. What the loop keeps is where it is in the string, one word
+in the frame; the string itself stays where it was, because `useSites` counts every `Next` as a use of it.
+
+Where the program may call kernel functions the loop has the kernel's iterator too, of as many rounds as
+the string has bytes, the most there can be. It is only asked whether there is another round. That is what
+makes the verifier check the loop like a range over numbers, until what it knows stops changing; but it only
+lets go of numbers it never had to know exactly, and here it would know all three: the position is 0, then
+1, then 2, and the size and the rune are a different pair on every path through `StringNext`, each of which
+it would follow to the end of the round on its own. So the compiler makes it forget them (`forgetSlot`): an
+atomic add of 0 to a word in the frame changes nothing, and after it the verifier takes that word for any
+number. Without the iterator the loop is left plain, and the numbers known: the verifier goes through it
+round by round, which works for strings that are short.
 
 ### Packages of the standard library that are written again
 

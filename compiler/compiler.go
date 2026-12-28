@@ -349,6 +349,9 @@ func libraries(pkg *packages.Package, loaded []*packages.Package) []string {
 		if p != pkg && !isLib(p.PkgPath) && p.PkgPath != BPFPkg && !std {
 			continue
 		}
+		if rangesString(p) {
+			found[langPkg] = true // what such a loop calls: strrange.go
+		}
 		for path := range p.Imports {
 			if isLib(path) || path == BPFPkg {
 				found[path] = true // of bpf itself: packet.go

@@ -60,6 +60,7 @@ type rangeLoop struct {
 	bound ssa.Value
 	first int64           // the first number the iterator gives
 	enter *ssa.BasicBlock // the block before the loop
+	str   bool            // a range over a string: see strrange.go
 
 	blocks map[*ssa.BasicBlock]bool // the loop
 	exits  map[*ssa.BasicBlock]bool // blocks outside it that it jumps to

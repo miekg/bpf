@@ -131,18 +131,20 @@ const (
 )
 
 type fgen struct {
-	pk      string // the variant of the function that is compiled: see slices.go, funcvals.go
-	c       *compiler
-	e       *emitter
-	f       *ssa.Function
-	name    string
-	entry   bool
-	frame   int
-	locs    map[ssa.Value]loc
-	regions map[*ssa.Alloc]loc
-	phiTmp  map[*ssa.Phi]loc
-	homes   map[ssa.Value]asm.Register // values kept in R6-R9
-	elide   map[ssa.Value]bool         // struct loads folded into their only use
+	pk string // the variant of the function that is compiled: see slices.go, funcvals.go
+
+	strRanges map[*ssa.Range]*strRange // the ranges over strings: see strrange.go
+	c         *compiler
+	e         *emitter
+	f         *ssa.Function
+	name      string
+	entry     bool
+	frame     int
+	locs      map[ssa.Value]loc
+	regions   map[*ssa.Alloc]loc
+	phiTmp    map[*ssa.Phi]loc
+	homes     map[ssa.Value]asm.Register // values kept in R6-R9
+	elide     map[ssa.Value]bool         // struct loads folded into their only use
 
 	// A call to bpf.Printf builds a []any of its arguments. That slice is
 	// never materialised: skip marks the instructions that build it, fwd
@@ -1616,7 +1618,9 @@ func (c *compiler) mayPanic(fn *ssa.Function) bool {
 			case *ssa.Panic, *ssa.Slice:
 				p = true
 			case *ssa.Next:
-				p = p || !ins.IsString // a loop over a map: its body is not looked at here
+				// A loop over a map: its body is not looked at here.
+				// One over a string calls StringNext, which indexes.
+				p = true
 			case *ssa.If:
 				// A range loop with more rounds than the kernel allows.
 				if r := rangeLoopAt(b); r != nil {
@@ -1808,6 +1812,7 @@ func (g *fgen) prepare() {
 	g.findDefers()
 	g.findLocks()
 	g.findLoops()
+	g.findStrRanges()
 	g.findEach()
 	g.findTails()
 	g.longEnough()
@@ -1917,6 +1922,12 @@ func (g *fgen) useSites(v ssa.Value, out *[]ssa.Instruction) {
 			if _, same := g.sameSlice(r); same {
 				g.useSites(r, out) // its uses are uses of this one
 				continue
+			}
+		case *ssa.Range:
+			// A range over a string reads it every round: where the
+			// next rune is taken, the string is used.
+			for _, next := range *r.Referrers() {
+				*out = append(*out, next)
 			}
 		case *ssa.IndexAddr:
 			g.useSites(r, out)
@@ -2292,7 +2303,7 @@ func (g *fgen) instr(ins ssa.Instruction) {
 			return
 		}
 		for _, r := range g.loops {
-			if r.test == v.Block() {
+			if r.test == v.Block() && !r.str {
 				g.loopNext(r)
 				return
 			}
@@ -2349,9 +2360,13 @@ func (g *fgen) instr(ins ssa.Instruction) {
 		g.errorf("make needs a constant length for a slice in BPF, or use a fixed-size array")
 	case *ssa.Range:
 		if isString(v.X.Type()) {
-			g.errorf("ranging over a string is not supported in BPF, as that decodes UTF-8; index its bytes")
+			g.strRange(v)
 		}
 	case *ssa.Next:
+		if v.IsString {
+			g.strNext(v)
+			return
+		}
 		for _, l := range g.each {
 			if l.next == v {
 				g.eachCall(l)
