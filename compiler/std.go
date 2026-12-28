@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/cilium/ebpf/asm"
 	"golang.org/x/tools/go/ssa"
 )
 
@@ -61,6 +62,17 @@ var stdSource = map[string][]string{
 // source as well, and all of it can be compiled: nobody calls it but the
 // functions that are listed.
 var stdInternal = []string{"crypto/internal/"}
+
+// crypto/internal/constanttime.boolToUint8 is the one function there that
+// cannot be compiled from its source: the Go compiler puts an instruction
+// in its place, and all its body does is panic. A bool is a 0 or a 1 in a
+// register already, so here it is the value itself.
+func init() {
+	intrinsics["crypto/internal/constanttime.boolToUint8"] = func(g *fgen, v *ssa.Call, args []ssa.Value) {
+		g.reg(args[0], asm.R0)
+		g.set(v, asm.R0)
+	}
+}
 
 func isStdInternal(path string) bool {
 	for _, prefix := range stdInternal {
