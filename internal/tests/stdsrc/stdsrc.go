@@ -41,6 +41,10 @@ func Run(ctx *bpf.XDP) int {
 	copy(mem[:], p[8:24])
 	b := mem[:]
 	acc := uint64(0)
+	// There are 512 bytes of stack for all the calls of a program together.
+	// adler32.Checksum, bytes.IndexFunc and subtle.ConstantTimeCompare call
+	// on into the library and need half of that or more, so Run calls them
+	// itself: a case function in between is one frame more.
 	switch p[0] % Cases {
 	case 0:
 		acc = case0(b, x, y, r)
@@ -51,11 +55,11 @@ func Run(ctx *bpf.XDP) int {
 	case 3:
 		acc = case3(b, x, y, r)
 	case 4:
-		acc = case4(b, x, y, r)
+		acc = uint64(adler32.Checksum(b)) ^ case4(b, x, y, r)
 	case 5:
 		acc = case5(b, x, y, r)
 	case 6:
-		acc = case6(b, x, y, r)
+		acc = uint64(bytes.IndexFunc(b, func(c rune) bool { return c == r&0x7f })) ^ case6(b, x, y, r)
 	case 7:
 		acc = case7(b, x, y, r)
 	case 8:
@@ -67,7 +71,7 @@ func Run(ctx *bpf.XDP) int {
 	case 11:
 		acc = case11(b, x, y, r, p)
 	case 12:
-		acc = case12(b, x, y, r)
+		acc = uint64(subtle.ConstantTimeCompare(b[:2], b[8:10])) ^ case12(b, x, y, r)
 	}
 	return int(uint32(acc^acc>>32)) | 2
 }
@@ -121,7 +125,6 @@ func case3(b []byte, x, y uint64, r rune) (acc uint64) {
 func case4(b []byte, x, y uint64, r rune) (acc uint64) {
 	s := "hello, w\u00f6rld"
 	_, _, _, _, _ = b, x, y, r, s
-	acc = uint64(adler32.Checksum(b))
 	if unicode.IsControl(r & 0xff) {
 		acc ^= 1 << 40
 	}
@@ -146,8 +149,7 @@ func case5(b []byte, x, y uint64, r rune) (acc uint64) {
 func case6(b []byte, x, y uint64, r rune) (acc uint64) {
 	s := "hello, w\u00f6rld"
 	_, _, _, _, _ = b, x, y, r, s
-	acc = uint64(bytes.IndexFunc(b, func(c rune) bool { return c == r&0x7f }))
-	acc ^= uint64(slices.IndexFunc(b, func(c byte) bool { return c > byte(x) })) << 8
+	acc = uint64(slices.IndexFunc(b, func(c byte) bool { return c > byte(x) })) << 8
 	if slices.ContainsFunc(b, func(c byte) bool { return c&15 == byte(y)&15 }) {
 		acc ^= 1 << 40
 	}
@@ -222,8 +224,7 @@ func case11(b []byte, x, y uint64, r rune, p bpf.Packet) (acc uint64) {
 func case12(b []byte, x, y uint64, r rune) (acc uint64) {
 	s := "hello, w\u00f6rld"
 	_, _, _, _, _ = b, x, y, r, s
-	acc = uint64(subtle.ConstantTimeCompare(b[:2], b[8:10]))
-	acc ^= uint64(subtle.ConstantTimeByteEq(b[0], b[1])) << 1
+	acc = uint64(subtle.ConstantTimeByteEq(b[0], b[1])) << 1
 	acc ^= uint64(subtle.ConstantTimeEq(int32(x), int32(y))) << 2
 	acc ^= uint64(subtle.ConstantTimeSelect(int(x&1), int(y), 7)) << 8
 	acc ^= uint64(subtle.ConstantTimeLessOrEq(int(x), int(y))) << 3
