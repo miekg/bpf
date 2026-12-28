@@ -399,7 +399,32 @@
               <code>binary.NativeEndian.Uint64</code>,
               <code>binary.NativeEndian.PutUint16</code>,
               <code>binary.NativeEndian.PutUint32</code>,
-              <code>binary.NativeEndian.PutUint64</code>
+              <code>binary.NativeEndian.PutUint64</code>;
+              <code>binary.PutUvarint</code>, <code>binary.PutVarint</code>
+            </td>
+          </tr>
+          <tr>
+            <th scope="row">
+              <code>encoding/hex</code>, <code>encoding/ascii85</code>
+            </th>
+            <td>
+              <code>hex.Encode</code>, <code>hex.EncodedLen</code>,
+              <code>hex.DecodedLen</code>; <code>ascii85.Encode</code>,
+              <code>ascii85.MaxEncodedLen</code>
+            </td>
+          </tr>
+          <tr>
+            <th scope="row">
+              <code>hash/adler32</code>, <code>crypto/subtle</code>
+            </th>
+            <td>
+              <code>adler32.Checksum</code>;
+              <code>subtle.ConstantTimeCompare</code>,
+              <code>subtle.ConstantTimeByteEq</code>,
+              <code>subtle.ConstantTimeEq</code>,
+              <code>subtle.ConstantTimeSelect</code>,
+              <code>subtle.ConstantTimeLessOrEq</code>,
+              <code>subtle.ConstantTimeCopy</code>
             </td>
           </tr>
           <tr>
@@ -447,7 +472,8 @@
               <code>bytes.TrimSpace</code>, <code>bytes.LastIndex</code>,
               <code>bytes.IndexAny</code>, <code>bytes.ContainsAny</code>,
               <code>bytes.Count</code>, <code>bytes.Trim</code>,
-              <code>bytes.TrimLeft</code>, <code>bytes.TrimRight</code>
+              <code>bytes.TrimLeft</code>, <code>bytes.TrimRight</code>,
+              <code>bytes.IndexFunc</code>
             </td>
           </tr>
           <tr>
@@ -457,7 +483,20 @@
               <code>slices.Equal</code>, <code>slices.Reverse</code>,
               <code>slices.Min</code>, <code>slices.Max</code>,
               <code>slices.Sort</code>, <code>slices.BinarySearch</code>, on
-              slices of integers
+              slices of integers; with a function of your own
+              <code>slices.IndexFunc</code>, <code>slices.ContainsFunc</code>,
+              <code>slices.EqualFunc</code>, <code>slices.MinFunc</code>,
+              <code>slices.MaxFunc</code>, <code>slices.BinarySearchFunc</code>,
+              <code>slices.CompareFunc</code>, <code>slices.IsSortedFunc</code>;
+              <code>slices.Compare</code>, <code>slices.IsSorted</code>,
+              <code>slices.Compact</code>
+            </td>
+          </tr>
+          <tr>
+            <th scope="row"><code>sort</code></th>
+            <td>
+              <code>sort.Search</code>, <code>sort.SearchInts</code>,
+              <code>sort.Ints</code>
             </td>
           </tr>
           <tr>
@@ -497,7 +536,9 @@
             <td>
               <code>time.Duration.Nanoseconds</code>,
               <code>time.Duration.Microseconds</code>,
-              <code>time.Duration.Milliseconds</code>;
+              <code>time.Duration.Milliseconds</code>,
+              <code>time.Duration.Truncate</code>,
+              <code>time.Duration.Round</code>, <code>time.Duration.Abs</code>;
               <code>time.AfterFunc</code>, a timer of the kernel, with
               <code>time.Timer</code>'s <code>Stop</code> and <code>Reset</code>
             </td>
@@ -511,7 +552,19 @@
               <code>utf8.DecodeRuneInString</code>,
               <code>utf8.EncodeRune</code>, <code>utf8.RuneCount</code>,
               <code>utf8.RuneCountInString</code>, <code>utf8.Valid</code>,
-              <code>utf8.ValidString</code>
+              <code>utf8.ValidString</code>, <code>utf8.DecodeLastRune</code>,
+              <code>utf8.DecodeLastRuneInString</code>,
+              <code>utf8.FullRuneInString</code>
+            </td>
+          </tr>
+          <tr>
+            <th scope="row">
+              <code>unicode/utf16</code>, <code>unicode</code>
+            </th>
+            <td>
+              <code>utf16.IsSurrogate</code>, <code>utf16.DecodeRune</code>,
+              <code>utf16.EncodeRune</code>, <code>utf16.RuneLen</code>;
+              <code>unicode.IsControl</code>
             </td>
           </tr>
           <tr>

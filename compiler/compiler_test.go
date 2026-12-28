@@ -64,6 +64,7 @@ import (
 	"github.com/miekg/bpf/internal/tests/slices"
 	"github.com/miekg/bpf/internal/tests/socks"
 	"github.com/miekg/bpf/internal/tests/sprintf"
+	"github.com/miekg/bpf/internal/tests/stdsrc"
 	"github.com/miekg/bpf/internal/tests/strs"
 	"github.com/miekg/bpf/internal/tests/timers"
 	"github.com/miekg/bpf/internal/tests/utf"
@@ -821,6 +822,45 @@ func TestNetip(t *testing.T) {
 	}
 }
 
+// TestStdSource runs the functions that are compiled from the standard
+// library's own source in the kernel and as plain Go, on random packets.
+func TestStdSource(t *testing.T) {
+	_, coll := load(t, "../internal/tests/stdsrc")
+	native := func(pkt []byte) (res uint32) {
+		defer func() {
+			if recover() != nil {
+				res = 0
+			}
+		}()
+		return uint32(stdsrc.Run(bpf.NewXDP(pkt)))
+	}
+	const chars = "abcdef0123456789 hello, w\xc3\xb6rld\x00\x7f"
+	rng := rand.New(rand.NewSource(53))
+	seen := map[byte]int{}
+	for i := range 6000 {
+		p := make([]byte, 40+rng.Intn(8))
+		rng.Read(p)
+		if i%3 == 0 { // text, mostly
+			for j := 8; j < 24; j++ {
+				p[j] = chars[rng.Intn(len(chars))]
+			}
+		}
+		got, _, err := coll.Programs["Run"].Test(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := native(bytes.Clone(p)); got != want {
+			t.Fatalf("packet %x (case %d): kernel returned %#x, Go %#x", p, p[0]%stdsrc.Cases, got, want)
+		}
+		if got != 0 {
+			seen[p[0]%stdsrc.Cases]++
+		}
+	}
+	if len(seen) != stdsrc.Cases {
+		t.Errorf("only %d of %d cases ran without a panic: %v", len(seen), stdsrc.Cases, seen)
+	}
+}
+
 // TestEdges runs a program of corner cases, an interface that nothing is
 // ever put into and a call with more than five words among them, in the
 // kernel and as plain Go on random packets. Where Go panics the kernel must
@@ -1316,8 +1356,11 @@ func TestUnsupported(t *testing.T) {
 		"ifaces.go:45:2: package-level variable ifMoved: an error variable is set to errors.New where it is declared, and nowhere else",
 		"ifaces.go:31:37: an error is what errors.New gives in BPF: a type of your own cannot be one",
 		"lib.go:8:27: lib.seen: maps and channels are declared in the package of the program, not in a library",
-		"std.go:15:27: net/netip.ParseAddr is not available in BPF",
-		"std.go:16:48: (net/netip.Addr).Zone is not available in BPF",
+		"std.go:18:27: net/netip.ParseAddr is not available in BPF",
+		"std.go:19:48: (net/netip.Addr).Zone is not available in BPF",
+		"std.go:33:20: encoding/hex.Decode is not available in BPF",
+		"std.go:34:17: slices.SortFunc is not available in BPF",
+		"std.go:35:55: (time.Duration).Seconds is not available in BPF",
 		"time.AfterFunc does not work in a TracePoint program",
 		"time.AfterFunc takes a function of this package, or a function literal that uses no variables",
 		"Stop and Reset work on a timer in the function that got it from time.AfterFunc",
@@ -3294,7 +3337,7 @@ func TestStdlibDocumented(t *testing.T) {
 		pkg := path[strings.LastIndex(path, "/")+1:]
 		for _, name := range names {
 			if !strings.Contains(lists["manual"], "`"+pkg+"."+name+"`") || !strings.Contains(lists["website"], ">"+pkg+"."+name+"<") {
-				t.Errorf("%s.%s is compiled from its source, but the lists of the standard library do not mention it", pkg, name)
+				t.Errorf("%s.%s is compiled from its source, but the lists of the standard library do not both mention it", pkg, name)
 			}
 		}
 	}

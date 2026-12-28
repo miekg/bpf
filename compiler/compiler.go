@@ -321,6 +321,11 @@ func (c *compiler) errorf(pos token.Pos, format string, args ...any) {
 // the name of theirs in front (see funcName).
 var mainPkg *ssa.Package
 
+// pkgLabels is the name each library goes by in the names of its functions:
+// the name of the package, or more of its path where two have the same one,
+// as crypto/subtle and crypto/internal/fips140/subtle do.
+var pkgLabels map[*ssa.Package]string
+
 // libraries returns the import paths of the libraries that pkg and the
 // libraries among loaded import: packages of the same module that are not
 // part of the tool itself, and of this module pkt and what is under klib/. The functions of a
@@ -341,7 +346,8 @@ func libraries(pkg *packages.Package, loaded []*packages.Package) []string {
 	}
 	found := map[string]bool{}
 	for _, p := range loaded {
-		if p != pkg && !isLib(p.PkgPath) && p.PkgPath != BPFPkg {
+		std := stdLoaded(p.PkgPath)
+		if p != pkg && !isLib(p.PkgPath) && p.PkgPath != BPFPkg && !std {
 			continue
 		}
 		for path := range p.Imports {
@@ -349,12 +355,13 @@ func libraries(pkg *packages.Package, loaded []*packages.Package) []string {
 				found[path] = true // of bpf itself: packet.go
 			}
 			// A package of the standard library that is written
-			// again here: see std.go.
+			// again here, or that has functions that are compiled
+			// from its own source: see std.go.
 			if shim, ok := stdShims[path]; ok {
 				found[shim] = true
-				if len(stdSource[path]) > 0 {
-					found[path] = true // and its own source
-				}
+			}
+			if len(stdSource[path]) > 0 || std && isStdInternal(path) {
+				found[path] = true
 			}
 		}
 	}
@@ -387,7 +394,7 @@ func (c *compiler) ours(fn *ssa.Function) bool {
 		}
 		return c.libs[pkg] && filepath.Base(c.fset.Position(pos).Filename) == "packet.go"
 	}
-	if pkg != nil && len(stdSource[pkg.Pkg.Path()]) > 0 {
+	if pkg != nil && stdLoaded(pkg.Pkg.Path()) {
 		// Of the standard library: only what is compiled from its
 		// source.
 		return c.libs[pkg] && fromSource(fn)
@@ -445,6 +452,23 @@ func Compile(dir string) (*Result, error) {
 	prog, spkgs := ssautil.Packages(pkgs, ssa.InstantiateGenerics)
 	prog.Build()
 	mainPkg = spkgs[main]
+	pkgLabels = map[*ssa.Package]string{}
+	taken := map[string]bool{}
+	byPath := slices.Clone(spkgs)
+	slices.SortStableFunc(byPath, func(a, b *ssa.Package) int { return len(a.Pkg.Path()) - len(b.Pkg.Path()) })
+	for _, sp := range byPath {
+		label := sp.Pkg.Name()
+		for parts := strings.Split(sp.Pkg.Path(), "/"); taken[label]; {
+			if len(parts) > 1 {
+				parts = parts[:len(parts)-1]
+				label = parts[len(parts)-1] + "_" + label
+			} else {
+				label += "_"
+			}
+		}
+		taken[label] = true
+		pkgLabels[sp] = label
+	}
 
 	c := &compiler{
 		fset:  pkg.Fset,

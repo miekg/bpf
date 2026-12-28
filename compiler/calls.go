@@ -570,6 +570,9 @@ func libName(f *ssa.Function) string {
 		f = o
 	}
 	if f.Pkg != nil && mainPkg != nil && f.Pkg != mainPkg && f.Parent() == nil {
+		if label, ok := pkgLabels[f.Pkg]; ok {
+			return label + "."
+		}
 		return f.Pkg.Pkg.Name() + "."
 	}
 	return ""
