@@ -27,13 +27,12 @@
       <p class="lead">
         An eBPF tool written with BCC is a Python <i>script</i> that has a C
         program embedded in it. You need to learn both Python <i>and</i> C
-        <i>and</i> BPF.
+        <i>and</i> eBPF.
         <a href="https://github.com/miekg/bpf">go2bpf</a> compiles Go straight
-        to eBPF, so the kernel side, the loader and the types they share are one
-        language. Below are the same programs written both ways to show the
-        difference. Now you only need to know Go and BPF - and you already
-        <b>know</b>
-        Go.
+        to eBPF. Everything is Go, also the loader and the code that "goes into
+        the kernel". Below are the same programs written both ways to show the
+        difference. <br />Now you only need to know Go and eBPF - and you
+        already <b>know</b> Go.
       </p>
 
       Further documentation and
@@ -145,12 +144,10 @@
         </figure>
       </div>
       <p>
-        The Go version is longer: BCC loads and attaches in two calls, and in
-        the Go loader you have to spell that out. But what you get for it is
-        that
-        <code>Hello</code> is a Go function, and that <code>Load</code> and
-        <code>Attach</code> are generated from it, with its name and its attach
-        point.
+        The Go version is longer, but what you get for it is that
+        <code>Hello</code> is a plain Go function. The <code>Load()</code> and
+        <code>Attach()</code> function and method are generate via
+        <code>go2bpf</code> and used in <code>main</code>.
       </p>
 
       <h2>Counting with a map</h2>
@@ -266,8 +263,8 @@
             </td>
             <td>
               Go. The kernel side is a subset of the language, marked with a
-              build tag and <code>//bpf:</code> comments, which are named as
-              in C's <code>SEC()</code>; <code>go2bpf -directives</code> lists
+              build tag and <code>//bpf:</code> comments, which are named as in
+              C's <code>SEC()</code>; <code>go2bpf -directives</code> lists
               them.
             </td>
           </tr>
@@ -286,10 +283,7 @@
           <tr>
             <th scope="row">The machine needs</th>
             <td>Python, BCC, LLVM, and usually the kernel headers.</td>
-            <td>
-              The one binary that <code>go build</code> made. For reading kernel
-              structs, a kernel that exposes its types (BTF).
-            </td>
+            <td>The binary that <code>go build</code> made.</td>
           </tr>
           <tr>
             <th scope="row">A mistake in the kernel code shows up</th>
@@ -298,8 +292,8 @@
               string.
             </td>
             <td>
-              In your editor, since it is Go, and from <code>go2bpf</code> for
-              Go that BPF cannot do, with the file and line.
+              In your editor, since it is Go. And when generating with
+              <code>go2bpf</code> for Go code that cannot be converted to eBPF.
             </td>
           </tr>
           <tr>
@@ -310,16 +304,15 @@
             </td>
             <td>
               One Go type, used on both sides. Maps, channels and package-level
-              variables keep their types in the loader.
+              variables share their types.
             </td>
           </tr>
           <tr>
             <th scope="row">Testing the kernel side</th>
             <td>Load it, as root, and watch.</td>
             <td>
-              That too. It is also plain Go: the same file builds with the Go
-              compiler, so <code>go test</code> can run it on made-up packets
-              without privileges.
+              Same. It is also plain Go; testing with <code>go test</code>
+              can work on made-up packets without privileges.
             </td>
           </tr>
           <tr>
@@ -329,11 +322,11 @@
               Less. No goroutines, no heap, strings that can be compared but not
               built. Loops, structs, arrays, slices, maps, channels, interfaces
               over your own types, functions as arguments,
-              <code>defer</code> and function calls work.
+              <code>defer</code> and function calls <em>all</em> work.
             </td>
           </tr>
           <tr>
-            <th scope="row">How grown-up it is</th>
+            <th scope="row">How mature is it</th>
             <td>In use since 2015, with a hundred tools written in it.</td>
             <td>An experiment, <em>but</em> working and already useful.</td>
           </tr>
@@ -352,10 +345,11 @@
 
       <h2 id="std">What works from the standard library</h2>
       <p>
-        The kernel side can import any package for its constants and types:
+        Constants and types work from any package;
         <code>math.MaxUint32</code>, <code>syscall.AF_INET</code> and
-        <code>time.Second</code> are numbers by the time the compiler sees them.
-        Of the functions, these exist. Calling anything else is a compile error.
+        <code>time.Second</code> are just numbers to the compiler. Functions are
+        different: only the ones in this table can be called, and calling any
+        other is a compile error.
       </p>
       <table class="std">
         <tbody>
@@ -566,12 +560,9 @@
         can be the key of a map. The packet that <code>ctx.Packet()</code> gives
         has methods for what is in it: <code>p.Src()</code>,
         <code>p.IPv4()</code>, <code>p.UDP()</code>, checksums, and turning a
-        packet round for a reply. There is nothing more to import.
+        packet round for a reply.
       </p>
-      <p>
-        Who sends the most, IPv4 and IPv6 in one map, with a network the loader
-        says to leave out:
-      </p>
+      <p>Who sends the most, IPv4 and IPv6 in one map:</p>
       <div class="pair">
         <figure class="pane">
           <figcaption><strong>probe.go</strong> the kernel side</figcaption>
@@ -589,7 +580,7 @@
             // One map for IPv4 and IPv6: the key is a netip.Addr.
             var talkers = make(map[netip.Addr]uint64, 16384)
 
-            // A network that is not counted. The loader sets it.
+            // A network that is ignored, set by the loader.
             var ignore netip.Prefix
 
             //bpf:xdp
@@ -632,7 +623,7 @@
             	}
             	defer objs.Close()
 
-            	// Text becomes an address here, where there is a parser.
+            	// Text becomes an address here.
             	objs.Ignore.Store(netip.MustParsePrefix("10.0.0.0/8"))
 
             	// ... attach, wait ...
@@ -696,7 +687,7 @@ sudo ./hello</pre>
     <footer>
       <p>
         <a href="https://github.com/miekg/bpf">github.com/miekg/bpf</a>, by Miek
-        Gieben, who writes about BPF at
+        Gieben, who writes about eBPF at
         <a href="https://miek.nl/tags/bpf/">miek.nl</a>.
       </p>
     </footer>

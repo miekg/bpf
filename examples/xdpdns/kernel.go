@@ -5,9 +5,12 @@ package main
 import (
 	"encoding/binary"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
+	dnsv2 "codeberg.org/miekg/dns"
+	"codeberg.org/miekg/dns/dnsutil"
 	"github.com/miekg/dns"
 )
 
@@ -31,12 +34,13 @@ const missing = "xdpdns-does-not-exist"
 
 // wire returns a name as it is in a packet.
 func wire(name string) []byte {
-	buf := make([]byte, 256)
-	n, err := dns.PackDomainName(dns.CanonicalName(name), buf, 0, nil, false)
-	if err != nil {
+	m := new(dnsv2.Msg)
+	m.Question = []dnsv2.RR{&dnsv2.A{Hdr: dnsv2.Header{Name: dnsutil.Fqdn(name), Class: dnsv2.ClassINET}}}
+	if err := m.Pack(); err != nil {
 		panic(fmt.Sprintf("%s: %v", name, err))
 	}
-	return buf[:n]
+	// 12-byte header, then the name, then 2 bytes type + 2 bytes class
+	return slices.Clone(m.Data[12 : len(m.Data)-4]), nil
 }
 
 func question(name string, qtype uint16) (q Question) {
