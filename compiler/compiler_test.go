@@ -65,6 +65,7 @@ import (
 	"github.com/miekg/bpf/internal/tests/socks"
 	"github.com/miekg/bpf/internal/tests/sprintf"
 	"github.com/miekg/bpf/internal/tests/stdsrc"
+	"github.com/miekg/bpf/internal/tests/strrange"
 	"github.com/miekg/bpf/internal/tests/strs"
 	"github.com/miekg/bpf/internal/tests/timers"
 	"github.com/miekg/bpf/internal/tests/utf"
@@ -822,6 +823,69 @@ func TestNetip(t *testing.T) {
 	}
 }
 
+// TestStringRange runs loops over the runes of strings in the kernel and
+// as plain Go: strings that are constants, text in the packet and text in
+// memory, with bytes that are not UTF-8 among them.
+func TestStringRange(t *testing.T) {
+	_, coll := load(t, "../internal/tests/strrange")
+	native := func(pkt []byte) (res uint32) {
+		defer func() {
+			if recover() != nil {
+				res = 0
+			}
+		}()
+		return uint32(strrange.Run(bpf.NewXDP(pkt)))
+	}
+	const chars = "aeiou0123456789  hello\xc3\xb6\xe4\xb8\x96\xf0\x9f\x98\x80\xff\xc3"
+	rng := rand.New(rand.NewSource(59))
+	seen := map[byte]int{}
+	for i := range 6000 {
+		p := make([]byte, 40+rng.Intn(8))
+		rng.Read(p)
+		if i%4 != 0 { // text, mostly, with runes cut off at the ends
+			at := rng.Intn(len(chars))
+			for j := 8; j < 34; j++ {
+				if rng.Intn(5) == 0 {
+					at = rng.Intn(len(chars))
+				}
+				p[j] = chars[at%len(chars)]
+				at++
+			}
+		}
+		got, _, err := coll.Programs["Run"].Test(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := native(bytes.Clone(p)); got != want {
+			t.Fatalf("packet %x (case %d): kernel returned %#x, Go %#x", p, p[0]%strrange.Cases, got, want)
+		}
+		if got != 0 {
+			seen[p[0]%strrange.Cases]++
+		}
+	}
+	if len(seen) != strrange.Cases {
+		t.Errorf("only %d of %d cases ran without a panic: %v", len(seen), strrange.Cases, seen)
+	}
+
+	// And in a program that has no iterator for its loops.
+	for range 500 {
+		p := make([]byte, 30)
+		rng.Read(p)
+		at := rng.Intn(len(chars))
+		for j := 14; j < 30; j++ {
+			p[j] = chars[(at+j)%len(chars)]
+		}
+		got, _, err := coll.Programs["Plain"].Test(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The kernel takes the Ethernet header off what a socket filter sees.
+		if want := uint32(strrange.Plain(bpf.NewSKB(bytes.Clone(p[14:])))); got != want {
+			t.Fatalf("packet %x: the plain loop returned %#x in the kernel, %#x in Go", p, got, want)
+		}
+	}
+}
+
 // TestStdSource runs the functions that are compiled from the standard
 // library's own source in the kernel and as plain Go, on random packets.
 func TestStdSource(t *testing.T) {
@@ -1390,7 +1454,6 @@ func TestUnsupported(t *testing.T) {
 		"a slice of an array of this function cannot be made or assigned in a range over a map",
 		"strings can only be compared with == and !=",
 		"a string cannot be converted to a slice",
-		"ranging over a string is not supported",
 		"strings cannot be joined",
 		"bad.go:97:4: a string cannot be stored",
 		"only a slice of bytes can be converted to a string",

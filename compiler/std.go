@@ -46,6 +46,7 @@ var stdSource = map[string][]string{
 	"hash/adler32":     {"Checksum"},
 	"slices":           {"BinarySearchFunc", "Compact", "Compare", "CompareFunc", "ContainsFunc", "EqualFunc", "IndexFunc", "IsSorted", "IsSortedFunc", "MaxFunc", "MinFunc"},
 	"sort":             {"Ints", "Search", "SearchInts"},
+	"strings":          {"ContainsFunc", "IndexFunc", "TrimLeftFunc"},
 	"time":             {"Duration.Abs", "Duration.Round", "Duration.Truncate"},
 	"unicode":          {"IsControl"},
 	"unicode/utf16":    {"DecodeRune", "EncodeRune", "IsSurrogate", "RuneLen"},
