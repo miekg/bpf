@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -77,6 +78,18 @@ import (
 // every time is a run of the go command to list its packages, which is most
 // of what these tests wait for.
 var compiled sync.Map // directory to func() (*Result, error)
+
+// TestMain tells the garbage collector how much memory there is. A compile
+// makes a great deal of garbage, the packages of a program are parsed,
+// checked and turned into SSA every time, and what compileOnce keeps stays.
+// Left alone the heap may grow to twice what is alive, which is more than
+// the virtual machines of the kernel tests have: the tests were killed
+// there, without a word, when the memory ran out. With a limit the
+// collector runs more often as the heap gets near it, and not before.
+func TestMain(m *testing.M) {
+	debug.SetMemoryLimit(768 << 20)
+	os.Exit(m.Run())
+}
 
 // compileOnce is Compile, which is done once for a directory.
 func compileOnce(dir string) (*Result, error) {
