@@ -27,15 +27,6 @@ func TestAgainstStd(t *testing.T) {
 			p[rng.Intn(len(p))] ^= byte(1 << rng.Intn(8))
 		}
 		s := string(p)
-		r1, n1 := DecodeRune(p)
-		r2, n2 := std.DecodeRune(p)
-		r3, n3 := DecodeRuneInString(s)
-		if r1 != r2 || n1 != n2 || r3 != r2 || n3 != n2 {
-			t.Fatalf("DecodeRune(%x) = %#x %d and %#x %d, want %#x %d", p, r1, n1, r3, n3, r2, n2)
-		}
-		if got, want := FullRune(p), std.FullRune(p); got != want {
-			t.Fatalf("FullRune(%x) = %v, want %v", p, got, want)
-		}
 		if got, want := RuneCount(p), std.RuneCount(p); got != want || RuneCountInString(s) != want {
 			t.Fatalf("RuneCount(%x) = %d, want %d", p, got, want)
 		}

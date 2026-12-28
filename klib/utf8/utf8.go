@@ -1,24 +1,15 @@
-// Package utf8 is what a BPF program gets for unicode/utf8: the compiler
-// compiles a call of a function of that package as a call of the function
-// of the same name here. The standard library's own is written around
-// tables in package-level variables, which a library cannot have; this is
-// the same thing spelled out, in the Go that compiles to BPF.
+// Package utf8 is what a BPF program gets for the functions of unicode/utf8
+// that the compiler cannot compile from the standard library's own source:
+// counting runes and checking that bytes are UTF-8, which are loops there
+// that the kernel's verifier does not follow. Here they go one byte at a
+// time. A call of one of them is compiled as a call of the function of the
+// same name here.
 //
-// The functions of unicode/utf8 that are plain Go as they stand, RuneLen,
-// EncodeRune, are not here: those are compiled from the standard library's
-// own source (stdSource in the compiler).
+// The rest of unicode/utf8, RuneLen, EncodeRune, DecodeRune, FullRune, is
+// compiled from its own source, tables and all (stdSource in the compiler).
 //
 // It is not for importing. Just import unicode/utf8.
 package utf8
-
-// The constants are the standard library's own: a constant is a number by
-// the time the compiler sees it, wherever it is from.
-import std "unicode/utf8"
-
-const (
-	surrogateMin = 0xD800
-	surrogateMax = 0xDFFF
-)
 
 // need gives how many bytes a rune that starts with b has, and the range
 // its second byte must be in; 0 for a byte no rune starts with.
@@ -44,74 +35,6 @@ func need(b byte) (n int, lo, hi byte) {
 		return 4, 0x80, 0x8F
 	}
 	return 0, 0, 0
-}
-
-func cont(b byte) bool { return b&0xC0 == 0x80 }
-
-// DecodeRune gives the first rune in p and the number of bytes it takes:
-// std.RuneError and 0 for nothing, std.RuneError and 1 for bytes that are not one.
-func DecodeRune(p []byte) (rune, int) {
-	if len(p) == 0 {
-		return std.RuneError, 0
-	}
-	b := p[0]
-	n, lo, hi := need(b)
-	switch {
-	case n == 1:
-		return rune(b), 1
-	case n == 0 || len(p) < n || p[1] < lo || p[1] > hi:
-		return std.RuneError, 1
-	case n == 2:
-		return rune(b&0x1F)<<6 | rune(p[1]&0x3F), 2
-	case !cont(p[2]):
-		return std.RuneError, 1
-	case n == 3:
-		return rune(b&0x0F)<<12 | rune(p[1]&0x3F)<<6 | rune(p[2]&0x3F), 3
-	case !cont(p[3]):
-		return std.RuneError, 1
-	}
-	return rune(b&0x07)<<18 | rune(p[1]&0x3F)<<12 | rune(p[2]&0x3F)<<6 | rune(p[3]&0x3F), 4
-}
-
-func DecodeRuneInString(s string) (rune, int) {
-	if len(s) == 0 {
-		return std.RuneError, 0
-	}
-	b := s[0]
-	n, lo, hi := need(b)
-	switch {
-	case n == 1:
-		return rune(b), 1
-	case n == 0 || len(s) < n || s[1] < lo || s[1] > hi:
-		return std.RuneError, 1
-	case n == 2:
-		return rune(b&0x1F)<<6 | rune(s[1]&0x3F), 2
-	case !cont(s[2]):
-		return std.RuneError, 1
-	case n == 3:
-		return rune(b&0x0F)<<12 | rune(s[1]&0x3F)<<6 | rune(s[2]&0x3F), 3
-	case !cont(s[3]):
-		return std.RuneError, 1
-	}
-	return rune(b&0x07)<<18 | rune(s[1]&0x3F)<<12 | rune(s[2]&0x3F)<<6 | rune(s[3]&0x3F), 4
-}
-
-// FullRune reports whether p starts with all the bytes of a rune. Bytes
-// that are no rune are a full one, std.RuneError of one byte.
-func FullRune(p []byte) bool {
-	if len(p) == 0 {
-		return false
-	}
-	n, lo, hi := need(p[0])
-	switch {
-	case n == 0 || len(p) >= n:
-		return true
-	case len(p) > 1 && (p[1] < lo || p[1] > hi):
-		return true
-	case len(p) > 2 && !cont(p[2]):
-		return true
-	}
-	return false
 }
 
 // scan goes through bytes one at a time, which is what a loop the kernel

@@ -704,8 +704,10 @@ library; `shim` finds, for a function or method of the standard package (which h
 the same name there; and `static`, which is `StaticCallee` with that applied, is what everything that asks
 where a call goes uses. From there on it is a call of a library function.
 
-Only what cannot be compiled as it stands is written again. `utf8.DecodeRune` reads tables in package-level
-variables, so `klib/utf8` has one that does not; `utf8.RuneLen` and `utf8.EncodeRune` are plain Go, and those
+Only what cannot be compiled as it stands is written again. `utf8.RuneCount` and `utf8.Valid` are loops
+the verifier does not follow, and use what the compiler does not have (a slice with three indices, `range`
+over a string), so `klib/utf8` has ones that go a byte at a time; `utf8.RuneLen`, `utf8.EncodeRune` and
+`utf8.DecodeRune`, with its tables in package-level variables, are plain Go, and those
 are compiled from the standard library's own source: `stdSource` lists them, `libraries` loads
 `unicode/utf8` itself with its source too, and `ours` takes of it the listed functions and the unexported
 ones they call. The constants need nothing at all, they are numbers by the time the compiler sees them,
@@ -819,6 +821,11 @@ Other package-level variables live in one array map with a single entry, the _da
 assigns each variable an offset in it on first use and writes its initial value into `Result.DataInit`. Kernel
 code reaches a variable with one `LoadMapValue` instruction; userland maps the same memory and reads it
 through `rt.Var`.
+
+The variables of a library are in the same map, under the name of their package (`part.weights`), with
+`Global.Lib` set: the generated code and the object file leave those out. Their initial values are read from
+the library's own source (`libraryVars`), with its type information. This is what lets `utf8.DecodeRune` be
+compiled from the standard library as it is: its tables, `first` and `acceptRanges`, are such variables.
 
 Format strings of `bpf.Printf` are stored in the data map as well.
 

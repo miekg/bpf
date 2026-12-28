@@ -115,6 +115,11 @@ type Global struct {
 	Offset int64
 	Size   int64
 	Pos    token.Pos
+
+	// Lib is set for a variable of a library, to the name of its package:
+	// it has its place in the data map like the others, but it is the
+	// library's own, and userland is given no way to it.
+	Lib string
 }
 
 // Program is one compiled entry point.
@@ -287,6 +292,7 @@ type compiler struct {
 	sources     map[string][]string        // source files, by line
 	kernel      map[*types.TypeName]string // //bpf:kernel structs
 	inits       map[*types.Var]ast.Expr    // initialisers of package-level variables
+	initInfo    map[*types.Var]*types.Info // and, for those of libraries, the types of what is in them
 	globals     map[*types.Var]*Global
 	globalsL    []*Global
 	data        []byte
@@ -464,6 +470,9 @@ func Compile(dir string) (*Result, error) {
 	}
 	for i, sp := range spkgs {
 		c.libs[sp] = i != main
+		if i != main {
+			c.libraryVars(pkgs[i])
+		}
 	}
 	res := &Result{PkgName: pkg.Name, PkgPath: pkg.PkgPath, License: "GPL", pkg: pkg}
 
@@ -739,6 +748,34 @@ func directives(doc *ast.CommentGroup) []string {
 		}
 	}
 	return out
+}
+
+// libraryVars records how the package-level variables of a library start
+// out. The variables themselves are laid out when they are used (global).
+func (c *compiler) libraryVars(p *packages.Package) {
+	if c.initInfo == nil {
+		c.initInfo = map[*types.Var]*types.Info{}
+	}
+	for _, file := range p.Syntax {
+		for _, decl := range file.Decls {
+			d, ok := decl.(*ast.GenDecl)
+			if !ok || d.Tok != token.VAR {
+				continue
+			}
+			for _, spec := range d.Specs {
+				vs := spec.(*ast.ValueSpec)
+				if len(vs.Values) != len(vs.Names) {
+					continue
+				}
+				for i, name := range vs.Names {
+					if obj, _ := p.TypesInfo.Defs[name].(*types.Var); obj != nil {
+						c.inits[obj] = vs.Values[i]
+						c.initInfo[obj] = p.TypesInfo
+					}
+				}
+			}
+		}
+	}
 }
 
 // collectVars records package-level map and channel variables.
@@ -1077,7 +1114,7 @@ func (c *compiler) kernelStruct(t types.Type) (string, bool) {
 // the data map on first use.
 func (c *compiler) global(g *fgen, gl *ssa.Global) *Global {
 	obj, _ := gl.Object().(*types.Var)
-	if obj == nil || gl.Pkg != c.spkg {
+	if obj == nil || gl.Pkg != c.spkg && !c.libs[gl.Pkg] {
 		g.errorf("package-level variable %s of another package is not available in BPF", gl.Name())
 		return nil
 	}
@@ -1085,6 +1122,18 @@ func (c *compiler) global(g *fgen, gl *ssa.Global) *Global {
 		return gv
 	}
 	t := obj.Type()
+	name, lib := obj.Name(), ""
+	if gl.Pkg != c.spkg {
+		// Of a library: a variable like the program's own, under the
+		// name of its package.
+		lib = gl.Pkg.Pkg.Name()
+		name = lib + "." + name
+		switch t.Underlying().(type) {
+		case *types.Map, *types.Chan:
+			g.errorf("package-level variable %s: maps and channels are declared in the package of the program, not in a library", name)
+			return nil
+		}
+	}
 	if isError(t) {
 		g.errorf("package-level variable %s: an error variable is set to errors.New where it is declared, and nowhere else, in BPF", obj.Name())
 		return nil
@@ -1097,10 +1146,14 @@ func (c *compiler) global(g *fgen, gl *ssa.Global) *Global {
 	for int64(len(c.data))%align != 0 {
 		c.data = append(c.data, 0)
 	}
-	gv := &Global{Name: obj.Name(), Type: t, Offset: int64(len(c.data)), Size: size, Pos: obj.Pos()}
+	gv := &Global{Name: name, Type: t, Offset: int64(len(c.data)), Size: size, Pos: obj.Pos(), Lib: lib}
 	c.data = append(c.data, make([]byte, size)...)
 	if init := c.inits[obj]; init != nil {
-		c.initValue(obj.Name(), init, t, c.data[gv.Offset:gv.Offset+size])
+		info := c.initInfo[obj]
+		if info == nil {
+			info = c.pkg.TypesInfo
+		}
+		c.initValue(name, init, t, c.data[gv.Offset:gv.Offset+size], info)
 	}
 	c.globals[obj] = gv
 	c.globalsL = append(c.globalsL, gv)
@@ -1111,9 +1164,9 @@ func (c *compiler) global(g *fgen, gl *ssa.Global) *Global {
 // its place in the data map. The initialiser must be built from constants:
 // a constant expression, or an array or struct literal of such values,
 // nested as deep as needed. That covers lookup tables and configuration.
-func (c *compiler) initValue(name string, e ast.Expr, t types.Type, dst []byte) {
+func (c *compiler) initValue(name string, e ast.Expr, t types.Type, dst []byte, info *types.Info) {
 	e = ast.Unparen(e)
-	if tv, ok := c.pkg.TypesInfo.Types[e]; ok && tv.Value != nil {
+	if tv, ok := info.Types[e]; ok && tv.Value != nil {
 		var n uint64
 		switch tv.Value.Kind() {
 		case constant.Bool:
@@ -1146,7 +1199,7 @@ func (c *compiler) initValue(name string, e ast.Expr, t types.Type, dst []byte) 
 		next := int64(0)
 		for _, el := range lit.Elts {
 			if kv, ok := el.(*ast.KeyValueExpr); ok {
-				tv := c.pkg.TypesInfo.Types[kv.Key]
+				tv := info.Types[kv.Key]
 				i, isInt := int64(0), false
 				if tv.Value != nil {
 					i, isInt = constant.Int64Val(constant.ToInt(tv.Value))
@@ -1160,7 +1213,7 @@ func (c *compiler) initValue(name string, e ast.Expr, t types.Type, dst []byte) 
 			if next < 0 || next >= u.Len() {
 				return // the type checker has reported it
 			}
-			c.initValue(name, el, u.Elem(), dst[next*es:(next+1)*es])
+			c.initValue(name, el, u.Elem(), dst[next*es:(next+1)*es], info)
 			next++
 		}
 	case *types.Struct:
@@ -1184,7 +1237,7 @@ func (c *compiler) initValue(name string, e ast.Expr, t types.Type, dst []byte) 
 				return
 			}
 			ft := fields[i].Type()
-			c.initValue(name, el, ft, dst[offsets[i]:offsets[i]+c.sizes.Sizeof(ft)])
+			c.initValue(name, el, ft, dst[offsets[i]:offsets[i]+c.sizes.Sizeof(ft)], info)
 		}
 	default:
 		c.errorf(e.Pos(), "the initial value of package-level variable %s must be built from constants in BPF", name)

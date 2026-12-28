@@ -2893,6 +2893,10 @@ func (g *fgen) mapOf(v ssa.Value) *Map {
 					return m
 				}
 			}
+			if gl.Pkg != g.c.spkg {
+				g.errorf("%s.%s: maps and channels are declared in the package of the program, not in a library", gl.Pkg.Pkg.Name(), gl.Name())
+				return nil
+			}
 		}
 	}
 	if m, ok := g.innerOf(v); ok {

@@ -1315,7 +1315,7 @@ func TestUnsupported(t *testing.T) {
 		"ifaces.go:41:2: package-level variable ifKept: an interface value can be a local variable, a parameter or a result",
 		"ifaces.go:45:2: package-level variable ifMoved: an error variable is set to errors.New where it is declared, and nowhere else",
 		"ifaces.go:31:37: an error is what errors.New gives in BPF: a type of your own cannot be one",
-		"lib.go:8:23: package-level variable count of another package is not available in BPF",
+		"lib.go:8:27: lib.seen: maps and channels are declared in the package of the program, not in a library",
 		"std.go:15:27: net/netip.ParseAddr is not available in BPF",
 		"std.go:16:48: (net/netip.Addr).Zone is not available in BPF",
 		"time.AfterFunc does not work in a TracePoint program",
@@ -3325,7 +3325,7 @@ func TestStdlibDocumented(t *testing.T) {
 				}
 			}
 		}
-		if m < 7 {
+		if m < 4 {
 			t.Errorf("only %d functions found in klib/%s", m, pkg)
 		}
 	}

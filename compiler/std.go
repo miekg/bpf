@@ -39,7 +39,7 @@ var stdShims = map[string]string{
 // library. net/netip has none: nearly all of it is about the pointer in an
 // Addr.
 var stdSource = map[string][]string{
-	"unicode/utf8": {"RuneLen", "ValidRune", "RuneStart", "EncodeRune"},
+	"unicode/utf8": {"RuneLen", "ValidRune", "RuneStart", "EncodeRune", "DecodeRune", "DecodeRuneInString", "FullRune"},
 }
 
 // fromSource reports whether fn is one of those.

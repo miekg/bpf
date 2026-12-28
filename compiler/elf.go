@@ -216,7 +216,7 @@ func (w *elfWriter) data() error {
 	ds := &btf.Datasec{Name: ".data", Size: uint32(len(r.DataInit))}
 	for _, g := range r.Globals {
 		t, ok := btfOf(r.pkg.TypesSizes, g.Type)
-		if !ok || g.Size == 0 {
+		if !ok || g.Size == 0 || g.Lib != "" {
 			continue // still there, only not described
 		}
 		w.symbol(&elfSym{name: g.Name, info: stbGlobal | sttObject, sec: w.dataSec, value: uint64(g.Offset), size: uint64(g.Size)})
