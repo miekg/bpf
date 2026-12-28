@@ -1,48 +1,15 @@
-// Package utf8 is what a BPF program gets for unicode/utf8: the compiler
-// compiles a call of a function of that package as a call of the function
-// of the same name here. The standard library's own is written around
-// tables in package-level variables, which a library cannot have; this is
-// the same thing spelled out, in the Go that compiles to BPF.
+// Package utf8 is what a BPF program gets for the functions of unicode/utf8
+// that the compiler cannot compile from the standard library's own source:
+// counting runes and checking that bytes are UTF-8, which are loops there
+// that the kernel's verifier does not follow. Here they go one byte at a
+// time. A call of one of them is compiled as a call of the function of the
+// same name here.
 //
-// It is not for importing. Import unicode/utf8.
+// The rest of unicode/utf8, RuneLen, EncodeRune, DecodeRune, FullRune, is
+// compiled from its own source, tables and all (stdSource in the compiler).
+//
+// It is not for importing. Just import unicode/utf8.
 package utf8
-
-const (
-	RuneError = '\uFFFD'
-	MaxRune   = '\U0010FFFF'
-	UTFMax    = 4
-	RuneSelf  = 0x80
-
-	surrogateMin = 0xD800
-	surrogateMax = 0xDFFF
-)
-
-// RuneLen is the number of bytes r takes, or -1 if it is not a rune that
-// can be written.
-func RuneLen(r rune) int {
-	switch {
-	case r < 0:
-		return -1
-	case r < 0x80:
-		return 1
-	case r < 0x800:
-		return 2
-	case surrogateMin <= r && r <= surrogateMax:
-		return -1
-	case r < 0x10000:
-		return 3
-	case r <= MaxRune:
-		return 4
-	}
-	return -1
-}
-
-func ValidRune(r rune) bool {
-	return 0 <= r && r < surrogateMin || surrogateMax < r && r <= MaxRune
-}
-
-// RuneStart reports whether b could be the first byte of a rune.
-func RuneStart(b byte) bool { return b&0xC0 != 0x80 }
 
 // need gives how many bytes a rune that starts with b has, and the range
 // its second byte must be in; 0 for a byte no rune starts with.
@@ -68,103 +35,6 @@ func need(b byte) (n int, lo, hi byte) {
 		return 4, 0x80, 0x8F
 	}
 	return 0, 0, 0
-}
-
-func cont(b byte) bool { return b&0xC0 == 0x80 }
-
-// DecodeRune gives the first rune in p and the number of bytes it takes:
-// RuneError and 0 for nothing, RuneError and 1 for bytes that are not one.
-func DecodeRune(p []byte) (rune, int) {
-	if len(p) == 0 {
-		return RuneError, 0
-	}
-	b := p[0]
-	n, lo, hi := need(b)
-	switch {
-	case n == 1:
-		return rune(b), 1
-	case n == 0 || len(p) < n || p[1] < lo || p[1] > hi:
-		return RuneError, 1
-	case n == 2:
-		return rune(b&0x1F)<<6 | rune(p[1]&0x3F), 2
-	case !cont(p[2]):
-		return RuneError, 1
-	case n == 3:
-		return rune(b&0x0F)<<12 | rune(p[1]&0x3F)<<6 | rune(p[2]&0x3F), 3
-	case !cont(p[3]):
-		return RuneError, 1
-	}
-	return rune(b&0x07)<<18 | rune(p[1]&0x3F)<<12 | rune(p[2]&0x3F)<<6 | rune(p[3]&0x3F), 4
-}
-
-func DecodeRuneInString(s string) (rune, int) {
-	if len(s) == 0 {
-		return RuneError, 0
-	}
-	b := s[0]
-	n, lo, hi := need(b)
-	switch {
-	case n == 1:
-		return rune(b), 1
-	case n == 0 || len(s) < n || s[1] < lo || s[1] > hi:
-		return RuneError, 1
-	case n == 2:
-		return rune(b&0x1F)<<6 | rune(s[1]&0x3F), 2
-	case !cont(s[2]):
-		return RuneError, 1
-	case n == 3:
-		return rune(b&0x0F)<<12 | rune(s[1]&0x3F)<<6 | rune(s[2]&0x3F), 3
-	case !cont(s[3]):
-		return RuneError, 1
-	}
-	return rune(b&0x07)<<18 | rune(s[1]&0x3F)<<12 | rune(s[2]&0x3F)<<6 | rune(s[3]&0x3F), 4
-}
-
-// FullRune reports whether p starts with all the bytes of a rune. Bytes
-// that are no rune are a full one, RuneError of one byte.
-func FullRune(p []byte) bool {
-	if len(p) == 0 {
-		return false
-	}
-	n, lo, hi := need(p[0])
-	switch {
-	case n == 0 || len(p) >= n:
-		return true
-	case len(p) > 1 && (p[1] < lo || p[1] > hi):
-		return true
-	case len(p) > 2 && !cont(p[2]):
-		return true
-	}
-	return false
-}
-
-// EncodeRune writes r to p, which must have the room, and gives the number
-// of bytes written. What is not a rune is written as RuneError.
-func EncodeRune(p []byte, r rune) int {
-	switch n := RuneLen(r); n {
-	case 1:
-		p[0] = byte(r)
-		return 1
-	case 2:
-		_ = p[1]
-		p[0] = 0xC0 | byte(r>>6)
-		p[1] = 0x80 | byte(r)&0x3F
-		return 2
-	case 4:
-		_ = p[3]
-		p[0] = 0xF0 | byte(r>>18)
-		p[1] = 0x80 | byte(r>>12)&0x3F
-		p[2] = 0x80 | byte(r>>6)&0x3F
-		p[3] = 0x80 | byte(r)&0x3F
-		return 4
-	case -1:
-		r = RuneError
-	}
-	_ = p[2]
-	p[0] = 0xE0 | byte(r>>12)
-	p[1] = 0x80 | byte(r>>6)&0x3F
-	p[2] = 0x80 | byte(r)&0x3F
-	return 3
 }
 
 // scan goes through bytes one at a time, which is what a loop the kernel

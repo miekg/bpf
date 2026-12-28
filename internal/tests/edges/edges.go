@@ -75,6 +75,8 @@ func Run(ctx *bpf.XDP) uint32 {
 		case errors.Is(err, nil):
 			sum += uint32(b)
 		}
+		// And its variables: tables, and a counter it keeps.
+		sum ^= part.Weigh(p[3])
 	case 6:
 		w, x, y, z := uint32(p[2]), uint32(p[3]), uint32(p[4]), uint32(p[5])
 		sum += six(1, 2, func(v uint32) uint32 {

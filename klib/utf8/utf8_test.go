@@ -10,24 +10,6 @@ import (
 // mostly but not quite UTF-8.
 func TestAgainstStd(t *testing.T) {
 	rng := rand.New(rand.NewSource(1))
-	runes := []rune{0, 'a', 0x7f, 0x80, 0x7ff, 0x800, 0xd7ff, 0xd800, 0xdfff, 0xe000, 0xfffd, 0xffff, 0x10000, 0x10ffff, 0x110000, -1}
-	for _, r := range runes {
-		if got, want := RuneLen(r), std.RuneLen(r); got != want {
-			t.Errorf("RuneLen(%#x) = %d, want %d", r, got, want)
-		}
-		if got, want := ValidRune(r), std.ValidRune(r); got != want {
-			t.Errorf("ValidRune(%#x) = %v, want %v", r, got, want)
-		}
-		var a, b [4]byte
-		if n, m := EncodeRune(a[:], r), std.EncodeRune(b[:], r); n != m || a != b {
-			t.Errorf("EncodeRune(%#x) = %x %d, want %x %d", r, a, n, b, m)
-		}
-	}
-	for b := range 256 {
-		if RuneStart(byte(b)) != std.RuneStart(byte(b)) {
-			t.Errorf("RuneStart(%#x)", b)
-		}
-	}
 	for range 200000 {
 		var p []byte
 		for len(p) < rng.Intn(12) {
@@ -45,15 +27,6 @@ func TestAgainstStd(t *testing.T) {
 			p[rng.Intn(len(p))] ^= byte(1 << rng.Intn(8))
 		}
 		s := string(p)
-		r1, n1 := DecodeRune(p)
-		r2, n2 := std.DecodeRune(p)
-		r3, n3 := DecodeRuneInString(s)
-		if r1 != r2 || n1 != n2 || r3 != r2 || n3 != n2 {
-			t.Fatalf("DecodeRune(%x) = %#x %d and %#x %d, want %#x %d", p, r1, n1, r3, n3, r2, n2)
-		}
-		if got, want := FullRune(p), std.FullRune(p); got != want {
-			t.Fatalf("FullRune(%x) = %v, want %v", p, got, want)
-		}
 		if got, want := RuneCount(p), std.RuneCount(p); got != want || RuneCountInString(s) != want {
 			t.Fatalf("RuneCount(%x) = %d, want %d", p, got, want)
 		}

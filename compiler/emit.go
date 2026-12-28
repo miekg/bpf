@@ -193,6 +193,9 @@ func (r *Result) Generate() ([]byte, error) {
 	}
 	var vfs []varField
 	for _, gv := range r.Globals {
+		if gv.Lib != "" {
+			continue // a library's own
+		}
 		vf := varField{g: gv, name: field(gv.Name), t: r.userType(gv.Type, gv.Name, &errs)}
 		p("\t// %s is the kernel-side variable %s. Both sides share its memory.\n\t%s *rt.Var[%s]\n\n", vf.name, gv.Name, vf.name, vf.t)
 		vfs = append(vfs, vf)

@@ -1591,8 +1591,10 @@ func count(ctx *bpf.XDP) uint32 {
 	if headers.Port(ctx.Packet(), 34) == 53 { … }
 ```
 
-A library has functions, types and constants. What it cannot have is what belongs to a program: package-level
-variables, maps and channels, and `//bpf:` directives. Maps are named, not passed, so the code that uses a
+A library has functions, types, constants and package-level variables: a lookup table, or a counter it keeps.
+Its variables are laid out with the program's own and start out as they are declared, from constants, but
+they are the library's: userland gets no field for them. What a library cannot have is what belongs to a
+program: maps and channels, and `//bpf:` directives. Maps are named, not passed, so the code that uses a
 map stays in the program, and hands a library what it found there. Generic functions work, and so do
 methods. Packages from elsewhere, the standard library among them, are not compiled: of those only what
 "The standard library" lists exists.
