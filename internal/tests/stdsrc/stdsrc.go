@@ -6,7 +6,6 @@ package stdsrc
 
 import (
 	"bytes"
-	"crypto/subtle"
 	"encoding/ascii85"
 	"encoding/binary"
 	"encoding/hex"
@@ -28,7 +27,7 @@ var (
 )
 
 // Cases is how many things Run does: which one is in the first byte.
-const Cases = 13
+const Cases = 12
 
 //bpf:xdp
 func Run(ctx *bpf.XDP) int {
@@ -42,9 +41,9 @@ func Run(ctx *bpf.XDP) int {
 	b := mem[:]
 	acc := uint64(0)
 	// There are 512 bytes of stack for all the calls of a program together.
-	// adler32.Checksum, bytes.IndexFunc and subtle.ConstantTimeCompare call
-	// on into the library and need half of that or more, so Run calls them
-	// itself: a case function in between is one frame more.
+	// adler32.Checksum and bytes.IndexFunc call on into the library and
+	// need half of that or more, so Run calls them itself: a case function
+	// in between is one frame more.
 	switch p[0] % Cases {
 	case 0:
 		acc = case0(b, x, y, r)
@@ -70,8 +69,6 @@ func Run(ctx *bpf.XDP) int {
 		acc = case10(b, x, y, r, p)
 	case 11:
 		acc = case11(b, x, y, r, p)
-	case 12:
-		acc = uint64(subtle.ConstantTimeCompare(b[:2], b[8:10])) ^ case12(b, x, y, r)
 	}
 	return int(uint32(acc^acc>>32)) | 2
 }
@@ -217,19 +214,5 @@ func case11(b []byte, x, y uint64, r rune, p bpf.Packet) (acc uint64) {
 	d := time.Duration(x<<20 | y<<12 | uint64(p[5]))
 	acc = uint64(d.Truncate(time.Millisecond)) ^ uint64(d.Round(time.Millisecond))<<1
 	acc ^= uint64(time.Duration(int64(x)-100).Abs()) << 40
-	return acc
-}
-
-// crypto/subtle
-func case12(b []byte, x, y uint64, r rune) (acc uint64) {
-	s := "hello, w\u00f6rld"
-	_, _, _, _, _ = b, x, y, r, s
-	acc = uint64(subtle.ConstantTimeByteEq(b[0], b[1])) << 1
-	acc ^= uint64(subtle.ConstantTimeEq(int32(x), int32(y))) << 2
-	acc ^= uint64(subtle.ConstantTimeSelect(int(x&1), int(y), 7)) << 8
-	acc ^= uint64(subtle.ConstantTimeLessOrEq(int(x), int(y))) << 3
-	var d [8]byte
-	subtle.ConstantTimeCopy(int(y&1), d[:], b[:8])
-	acc ^= uint64(d[3]) << 24
 	return acc
 }

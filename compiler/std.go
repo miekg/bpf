@@ -4,9 +4,7 @@ import (
 	"go/token"
 	"go/types"
 	"slices"
-	"strings"
 
-	"github.com/cilium/ebpf/asm"
 	"golang.org/x/tools/go/ssa"
 )
 
@@ -42,7 +40,6 @@ var stdShims = map[string]string{
 // Addr.
 var stdSource = map[string][]string{
 	"bytes":            {"IndexFunc"},
-	"crypto/subtle":    {"ConstantTimeByteEq", "ConstantTimeCompare", "ConstantTimeCopy", "ConstantTimeEq", "ConstantTimeLessOrEq", "ConstantTimeSelect"},
 	"encoding/ascii85": {"Encode", "MaxEncodedLen"},
 	"encoding/binary":  {"PutUvarint", "PutVarint"},
 	"encoding/hex":     {"Encode", "EncodedLen", "DecodedLen"},
@@ -55,37 +52,9 @@ var stdSource = map[string][]string{
 	"unicode/utf8":     {"RuneLen", "ValidRune", "RuneStart", "EncodeRune", "DecodeRune", "DecodeRuneInString", "DecodeLastRune", "DecodeLastRuneInString", "FullRune", "FullRuneInString"},
 }
 
-// stdInternal is where the standard library keeps what its packages share:
-// crypto/subtle is a few lines that call crypto/internal/..., and which
-// package there is not the same in every release of Go. A package under
-// one of these that a package of stdSource imports is loaded with its
-// source as well, and all of it can be compiled: nobody calls it but the
-// functions that are listed.
-var stdInternal = []string{"crypto/internal/"}
-
-// crypto/internal/constanttime.boolToUint8 is the one function there that
-// cannot be compiled from its source: the Go compiler puts an instruction
-// in its place, and all its body does is panic. A bool is a 0 or a 1 in a
-// register already, so here it is the value itself.
-func init() {
-	intrinsics["crypto/internal/constanttime.boolToUint8"] = func(g *fgen, v *ssa.Call, args []ssa.Value) {
-		g.reg(args[0], asm.R0)
-		g.set(v, asm.R0)
-	}
-}
-
-func isStdInternal(path string) bool {
-	for _, prefix := range stdInternal {
-		if strings.HasPrefix(path, prefix) {
-			return true
-		}
-	}
-	return false
-}
-
 // stdLoaded reports whether the package of this path is loaded with its
 // source, for the functions of it that are compiled from there.
-func stdLoaded(path string) bool { return len(stdSource[path]) > 0 || isStdInternal(path) }
+func stdLoaded(path string) bool { return len(stdSource[path]) > 0 }
 
 // fromSource reports whether fn is a function that is compiled from the
 // standard library's source: one that is listed, by its name or as
@@ -97,11 +66,7 @@ func fromSource(fn *ssa.Function) bool {
 	if parent := fn.Parent(); parent != nil {
 		return fromSource(parent) // a function literal in one
 	}
-	path := fn.Pkg.Pkg.Path()
-	if isStdInternal(path) {
-		return true
-	}
-	names, ok := stdSource[path]
+	names, ok := stdSource[fn.Pkg.Pkg.Path()]
 	if !ok {
 		return false
 	}

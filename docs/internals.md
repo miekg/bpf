@@ -717,10 +717,8 @@ The same goes for packages that have nothing under `klib/`: `sort.Search`, `hex.
 `adler32.Checksum`, `utf16.EncodeRune`, the `slices` functions that take a function, `time.Duration.Round`
 (a method is listed as `Duration.Round`). A function that the compiler makes instructions of itself, an
 intrinsic, comes first, so `slices.Index` stays what it was while `slices.IndexFunc` is compiled from
-`slices`. `crypto/subtle` is a few lines that call a package under `crypto/internal/`, and which one differs
-between releases of Go, so what a listed package imports from there (`stdInternal`) is loaded and compiled
-whole. Two packages can now have one name, both are `subtle`, and the names of functions in the output get
-more of the path where they do (`pkgLabels`).
+`slices`. Two libraries can have one name, and the names of functions in the output get more of the path
+where they do (`pkgLabels`).
 
 The list is there so that a function in neither place is said to be not available, not found not to
 compile somewhere under `GOROOT`. Every one in it is run in the kernel against plain Go by `TestStdSource`;

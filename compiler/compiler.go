@@ -322,8 +322,7 @@ func (c *compiler) errorf(pos token.Pos, format string, args ...any) {
 var mainPkg *ssa.Package
 
 // pkgLabels is the name each library goes by in the names of its functions:
-// the name of the package, or more of its path where two have the same one,
-// as crypto/subtle and crypto/internal/fips140/subtle do.
+// the name of the package, or more of its path where two have the same one.
 var pkgLabels map[*ssa.Package]string
 
 // libraries returns the import paths of the libraries that pkg and the
@@ -360,7 +359,7 @@ func libraries(pkg *packages.Package, loaded []*packages.Package) []string {
 			if shim, ok := stdShims[path]; ok {
 				found[shim] = true
 			}
-			if len(stdSource[path]) > 0 || std && isStdInternal(path) {
+			if len(stdSource[path]) > 0 {
 				found[path] = true
 			}
 		}

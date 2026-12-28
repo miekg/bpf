@@ -3287,7 +3287,7 @@ func TestStdlibDocumented(t *testing.T) {
 	width := strings.NewReplacer("Uintptr", "", "Uint", "", "Int", "")
 	n := 0
 	for key := range intrinsics {
-		if strings.Contains(key, BPFPkg) || isStdInternal(key) { // the latter is nothing a program can call
+		if strings.Contains(key, BPFPkg) {
 			continue
 		}
 		n++
