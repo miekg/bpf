@@ -39,16 +39,53 @@ var stdShims = map[string]string{
 // library. net/netip has none: nearly all of it is about the pointer in an
 // Addr.
 var stdSource = map[string][]string{
-	"unicode/utf8": {"RuneLen", "ValidRune", "RuneStart", "EncodeRune", "DecodeRune", "DecodeRuneInString", "FullRune"},
+	"bytes":            {"IndexFunc"},
+	"encoding/ascii85": {"Encode", "MaxEncodedLen"},
+	"encoding/binary":  {"PutUvarint", "PutVarint"},
+	"encoding/hex":     {"Encode", "EncodedLen", "DecodedLen"},
+	"hash/adler32":     {"Checksum"},
+	"slices":           {"BinarySearchFunc", "Compact", "Compare", "CompareFunc", "ContainsFunc", "EqualFunc", "IndexFunc", "IsSorted", "IsSortedFunc", "MaxFunc", "MinFunc"},
+	"sort":             {"Ints", "Search", "SearchInts"},
+	"time":             {"Duration.Abs", "Duration.Round", "Duration.Truncate"},
+	"unicode":          {"IsControl"},
+	"unicode/utf16":    {"DecodeRune", "EncodeRune", "IsSurrogate", "RuneLen"},
+	"unicode/utf8":     {"RuneLen", "ValidRune", "RuneStart", "EncodeRune", "DecodeRune", "DecodeRuneInString", "DecodeLastRune", "DecodeLastRuneInString", "FullRune", "FullRuneInString"},
 }
 
-// fromSource reports whether fn is one of those.
+// stdLoaded reports whether the package of this path is loaded with its
+// source, for the functions of it that are compiled from there.
+func stdLoaded(path string) bool { return len(stdSource[path]) > 0 }
+
+// fromSource reports whether fn is a function that is compiled from the
+// standard library's source: one that is listed, by its name or as
+// Type.Method, or an unexported one, which only the listed ones can reach.
 func fromSource(fn *ssa.Function) bool {
-	names, ok := stdSource[fn.Pkg.Pkg.Path()]
-	if !ok || len(fn.Blocks) == 0 {
+	if fn == nil || fn.Pkg == nil || len(fn.Blocks) == 0 {
 		return false
 	}
-	return fn.Signature.Recv() == nil && (slices.Contains(names, fn.Name()) || !token.IsExported(fn.Name()))
+	if parent := fn.Parent(); parent != nil {
+		return fromSource(parent) // a function literal in one
+	}
+	names, ok := stdSource[fn.Pkg.Pkg.Path()]
+	if !ok {
+		return false
+	}
+	name := fn.Name()
+	if !token.IsExported(name) {
+		return true
+	}
+	if recv := fn.Signature.Recv(); recv != nil {
+		t := recv.Type()
+		if p, ok := t.(*types.Pointer); ok {
+			t = p.Elem()
+		}
+		named, ok := types.Unalias(t).(*types.Named)
+		if !ok {
+			return false
+		}
+		name = named.Obj().Name() + "." + name
+	}
+	return slices.Contains(names, name)
 }
 
 // isNetip reports whether t is one of the types of net/netip: values

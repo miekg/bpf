@@ -709,11 +709,21 @@ the verifier does not follow, and use what the compiler does not have (a slice w
 over a string), so `klib/utf8` has ones that go a byte at a time; `utf8.RuneLen`, `utf8.EncodeRune` and
 `utf8.DecodeRune`, with its tables in package-level variables, are plain Go, and those
 are compiled from the standard library's own source: `stdSource` lists them, `libraries` loads
-`unicode/utf8` itself with its source too, and `ours` takes of it the listed functions and the unexported
-ones they call. The constants need nothing at all, they are numbers by the time the compiler sees them,
-and `klib/utf8` uses the standard ones itself. The list is there so that a function in neither place is
-said to be not available, not found not to compile somewhere under `GOROOT`; what is in it compiles from the
-source of the Go that is installed, so a Go release can in principle change that.
+the package itself with its source too, and `ours` takes of it the listed functions (`fromSource`), the
+unexported ones they call and the function literals in them. The constants need nothing at all, they are
+numbers by the time the compiler sees them.
+
+The same goes for packages that have nothing under `klib/`: `sort.Search`, `hex.Encode`,
+`adler32.Checksum`, `utf16.EncodeRune`, the `slices` functions that take a function, `time.Duration.Round`
+(a method is listed as `Duration.Round`). A function that the compiler makes instructions of itself, an
+intrinsic, comes first, so `slices.Index` stays what it was while `slices.IndexFunc` is compiled from
+`slices`. Two libraries can have one name, and the names of functions in the output get more of the path
+where they do (`pkgLabels`).
+
+The list is there so that a function in neither place is said to be not available, not found not to
+compile somewhere under `GOROOT`. Every one in it is run in the kernel against plain Go by `TestStdSource`;
+what is in it compiles from the source of the Go that is installed, so a Go release can in principle
+change that, and that test is what says so.
 
 The types on the two sides must be laid out alike, because a `netip.Addr` goes from the program to
 `klib/netip`'s functions as the 24 bytes it is. The standard library's ends in a `unique.Handle`, a pointer;
