@@ -20,9 +20,9 @@ Contents:
 
 ## 1. Getting started
 
-### The shape of a package
+### An eBPF program
 
-A go2bpf package has kernel code and userland code side by side, separated by the `bpf` build tag:
+A go2bpf program has kernel code and userland code side by side, separated by the `bpf` build tag:
 
 | File       | Build tag         | Contents                                             |
 | ---------- | ----------------- | ---------------------------------------------------- |
@@ -31,10 +31,11 @@ A go2bpf package has kernel code and userland code side by side, separated by th
 | `main.go`  | `//go:build !bpf` | your userland code                                   |
 | `zbpf.go`  | `//go:build !bpf` | generated: loads and attaches the kernel side        |
 
-The file names are free; the tags matter. Types that travel between kernel and userland (map keys and values,
-channel elements) must be declared in a file without a tag, so that both sides see the same declaration.
+Aport from `zbpf.go` the names can be freely choosen, only the build-tags matter. Types that travel between
+kernel and userland (map keys and values, channel elements) must be declared in a file without a tag, so that
+both sides see the same declaration.
 
-### A complete example
+### Complete example
 
 `types.go`:
 
@@ -105,16 +106,16 @@ func main() {
 }
 ```
 
-Build and run:
+Generate, build and run:
 
 ```
 go generate ./...     # runs go2bpf, writes zbpf.go
 go build && sudo ./yourprogram
 ```
 
-### What gets generated
+### What is generated
 
-`zbpf.go` contains the compiled programs as cilium/ebpf assembly, with each Go source line as a comment above
+`zbpf.go` contains the compiled programs as _cilium/ebpf_ assembly, with each Go source line as a comment above
 its instructions, and:
 
 - `Load() (*Objects, error)` loads everything into the kernel.
@@ -129,9 +130,9 @@ its instructions, and:
   parameters depend on the program type; see section 2. Close the returned link to detach.
 - `Objects.Close()` detaches what `Attach` attached and unloads everything.
 
-Regenerate after every change to the kernel side.
+If the kernel changes, `zbpf.go` should be regenerated.
 
-### The command
+### go2bpf command
 
 ```
 go2bpf [-o file] [-elf file] [-dump] [dir]
@@ -147,11 +148,12 @@ writing the file.
 `-directives` prints every `//bpf:` directive there is: what it goes above, the context a program of that
 kind takes, and the name C has for it in `SEC()`.
 
-### An object file instead
+### ELF object file
 
-`go2bpf -elf probe.o` writes the kernel side as an ELF object file, the kind clang makes from C, instead of
-the Go file. That is for when the userland side is not Go, or not yours: libbpf and its skeletons, `bpftool`,
-`ip link … xdp obj`, Aya, or cilium/ebpf's own `LoadCollectionSpec`.
+If you want to create an ELF binary that can be loaded via `bpftool` that is also possible.
+`go2bpf -elf probe.o` writes the kernel side as an ELF object file. That is for when the userland side is not
+Go, or not yours: libbpf and its skeletons, `bpftool`, `ip link … xdp obj`, Aya, or cilium/ebpf's own
+`LoadCollectionSpec`.
 
 ```
 go2bpf -elf probe.o
@@ -182,8 +184,8 @@ from the Go declarations alone.
 
 ## 2. Program types
 
-A program is a plain function with a `//bpf:` directive in its doc comment. It takes one parameter, the
-context, and returns an integer.
+A eBPF program is a plain function with a `//bpf:` directive in its doc comment. It takes one parameter, the
+context, and returns an integer (i.e. return like C functions).
 
 The directives are the names libbpf has for the kinds of program, what C gives to `SEC()`: `//bpf:xdp` is
 `SEC("xdp")` and `//bpf:kprobe do_sys_openat2` is `SEC("kprobe/do_sys_openat2")`. There is no need to know
@@ -1020,16 +1022,16 @@ the equivalents of `ntohs` and `ntohl`.
 The packet that `ctx.Packet()` gives is a `bpf.Packet`: a `[]byte` with methods that find the headers of an
 Ethernet frame in it, so most programs need no offsets and no casts.
 
-| Method                              | What it gives                                                                                        |
-| ----------------------------------- | ---------------------------------------------------------------------------------------------------- |
-| `p.EtherType() uint16`              | what the frame carries, `syscall.ETH_P_IP` for IPv4; 0 if `p` is shorter than an Ethernet header     |
-| `p.IPv4() (bpf.IPv4, bool)`         | a copy of the IPv4 header, and whether there is one                                                  |
-| `p.IPv6() (bpf.IPv6, bool)`         | the same for IPv6                                                                                    |
-| `p.Src()`, `p.Dst()` `netip.Addr`   | where the packet comes from and goes to, IPv4 or IPv6; the `Addr` that is none if it is not IP       |
-| `p.UDP(more) (off int, v6 bool)`    | where the UDP header is, if at least `more` bytes follow it; 0 if it is not UDP                      |
-| `p.ReplyUDP(off, v6)`               | turns the datagram round in place: addresses, ports, lengths and checksums, for the packet as it is  |
-| `p.Sum() uint32`, `bpf.Fold(sum)`   | the checksum of IP, UDP and TCP: the sum of `p`, eight bytes at a time, and the checksum of a sum    |
-| `bpf.Move(dst, src)`                | `copy` eight bytes at a time, for runs of bytes too long for the verifier one by one                 |
+| Method                            | What it gives                                                                                       |
+| --------------------------------- | --------------------------------------------------------------------------------------------------- |
+| `p.EtherType() uint16`            | what the frame carries, `syscall.ETH_P_IP` for IPv4; 0 if `p` is shorter than an Ethernet header    |
+| `p.IPv4() (bpf.IPv4, bool)`       | a copy of the IPv4 header, and whether there is one                                                 |
+| `p.IPv6() (bpf.IPv6, bool)`       | the same for IPv6                                                                                   |
+| `p.Src()`, `p.Dst()` `netip.Addr` | where the packet comes from and goes to, IPv4 or IPv6; the `Addr` that is none if it is not IP      |
+| `p.UDP(more) (off int, v6 bool)`  | where the UDP header is, if at least `more` bytes follow it; 0 if it is not UDP                     |
+| `p.ReplyUDP(off, v6)`             | turns the datagram round in place: addresses, ports, lengths and checksums, for the packet as it is |
+| `p.Sum() uint32`, `bpf.Fold(sum)` | the checksum of IP, UDP and TCP: the sum of `p`, eight bytes at a time, and the checksum of a sum   |
+| `bpf.Move(dst, src)`              | `copy` eight bytes at a time, for runs of bytes too long for the verifier one by one                |
 
 ```go
 p := ctx.Packet()
