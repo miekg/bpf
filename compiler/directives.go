@@ -88,50 +88,6 @@ func directivesOn(on string) string {
 	return orList(names)
 }
 
-// didYouMean gives the directive, of those that go on one of these kinds
-// of thing, that a misspelt one is closest to: " (did you mean //bpf:xdp?)"
-// for xpd, or nothing.
-func didYouMean(name string, on ...string) string {
-	name = strings.TrimSuffix(name, ".s")
-	best, bestDist := "", 3
-	for _, d := range Directives {
-		for _, o := range on {
-			if dist := editDistance(name, d.Name); d.On == o && dist < bestDist {
-				best, bestDist = d.Name, dist
-			}
-		}
-	}
-	if best == "" {
-		return ""
-	}
-	return " (did you mean //bpf:" + best + "?)"
-}
-
-// editDistance counts the letters to add, drop, change or swap with the
-// next to make b of a.
-func editDistance(a, b string) int {
-	prev2, prev := []int(nil), make([]int, len(b)+1)
-	for j := range prev {
-		prev[j] = j
-	}
-	for i := 1; i <= len(a); i++ {
-		cur := make([]int, len(b)+1)
-		cur[0] = i
-		for j := 1; j <= len(b); j++ {
-			cost := 1
-			if a[i-1] == b[j-1] {
-				cost = 0
-			}
-			cur[j] = min(prev[j]+1, cur[j-1]+1, prev[j-1]+cost)
-			if i > 1 && j > 1 && a[i-1] == b[j-2] && a[i-2] == b[j-1] {
-				cur[j] = min(cur[j], prev2[j-2]+1)
-			}
-		}
-		prev2, prev = prev, cur
-	}
-	return prev[len(b)]
-}
-
 func orList(names []string) string {
 	switch len(names) {
 	case 0:

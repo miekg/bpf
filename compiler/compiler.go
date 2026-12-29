@@ -685,7 +685,7 @@ func Compile(dir string) (*Result, error) {
 				c.errorf(e.decl.Pos(), "//bpf:%s goes above a %s, not above a function", d.Name, d.On)
 				continue
 			}
-			c.errorf(e.decl.Pos(), "unknown directive //bpf:%s%s; go2bpf -directives lists the ones there are", e.kind, didYouMean(e.kind, "program", "function"))
+			c.errorf(e.decl.Pos(), "unknown directive //bpf:%s; go2bpf -directives lists the ones there are", e.kind)
 			continue
 		}
 		c.checkContext(e.decl, e.kind)
@@ -852,7 +852,7 @@ func (c *compiler) collectVars(d *ast.GenDecl, res *Result) {
 						if d, ok := directive(dir); ok {
 							c.errorf(name.Pos(), "//bpf:%s goes above a %s, not above a map (which takes %s)", d.Name, d.On, directivesOn("map"))
 						} else {
-							c.errorf(name.Pos(), "unknown map directive //bpf:%s%s (want %s)", dir, didYouMean(dir, "map"), directivesOn("map"))
+							c.errorf(name.Pos(), "unknown map directive //bpf:%s (want %s)", dir, directivesOn("map"))
 						}
 					}
 				}
@@ -957,7 +957,7 @@ func (c *compiler) collectVars(d *ast.GenDecl, res *Result) {
 					case "stack":
 						m.Type = ebpf.Stack
 					default:
-						c.errorf(name.Pos(), "unknown channel directive //bpf:%s%s (want %s)", dir, didYouMean(dir, "channel"), directivesOn("channel"))
+						c.errorf(name.Pos(), "unknown channel directive //bpf:%s (want %s)", dir, directivesOn("channel"))
 					}
 				}
 				if m.Type != ebpf.RingBuf {

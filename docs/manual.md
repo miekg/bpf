@@ -135,7 +135,7 @@ If the kernel changes, `zbpf.go` should be regenerated.
 ### go2bpf command
 
 ```
-go2bpf [-o file] [-elf file] [-dump] [dir]
+go2bpf [-o file] [-dump] [dir]
 go2bpf -kernel [-o file] [-pkg name] [-btf file] struct[:field,field...] ...
 go2bpf -directives
 ```
@@ -147,40 +147,6 @@ writing the file.
 
 `-directives` prints every `//bpf:` directive there is: what it goes above, the context a program of that
 kind takes, and the name C has for it in `SEC()`.
-
-### ELF object file
-
-If you want to create an ELF binary that can be loaded via `bpftool` that is also possible.
-`go2bpf -elf probe.o` writes the kernel side as an ELF object file. That is for when the userland side is not
-Go, or not yours: libbpf and its skeletons, `bpftool`, `ip link … xdp obj`, Aya, or cilium/ebpf's own
-`LoadCollectionSpec`.
-
-```
-go2bpf -elf probe.o
-bpftool prog loadall probe.o /sys/fs/bpf/probe      # load and pin
-bpftool gen skeleton probe.o > probe.skel.h         # for a userland in C
-```
-
-Everything in the package is in it, under the names it has in Go:
-
-- **Programs** by function name, each in the section libbpf expects for its kind (`xdp`, `tc`,
-  `tracepoint/syscalls/sys_enter_execve`, `fentry/vfs_read`, `lsm.s/file_open`, `iter/task`, …), so libbpf
-  knows their type and where they attach without being told.
-- **Maps** by variable name, defined in `.maps` with the types of their keys and values, which is what makes
-  `bpftool map dump` print fields. The slots a program array is declared with are filled in by the loader.
-- **Package-level variables** are the `.data` section. libbpf makes one map of it, and a skeleton has a
-  field for each variable.
-- **Kernel structs and kernel functions** are CO-RE relocations and typed external symbols: the loader finds
-  each field and function in the kernel it loads into, as it does for C.
-- Source lines, so the verifier quotes Go in its log.
-
-What is not in it is everything the generated Go file does for you: typed maps and variables, the channel
-that reads a ring buffer, `Attach` methods. The loader's own ways replace them.
-
-With `-elf`, go2bpf looks at the type information of the kernel it runs on (or of the file given with
-`-btf`), only to get right what a Go declaration cannot say: that a field or a parameter is an enum, which in
-Go is just a `uint32`, and a loader is particular about that. Without it the object file is still written,
-from the Go declarations alone.
 
 ## 2. Program types
 
@@ -196,7 +162,7 @@ write when one is missing, misspelt or above the wrong thing:
 ```
 probe.go:14:1: //bpf:xdp goes above a func(ctx *bpf.XDP) int, and shape takes a *bpf.SKB, which is the
                context of //bpf:tc, //bpf:socket_filter or //bpf:cgroup_skb
-probe.go:21:1: unknown directive //bpf:xpd (did you mean //bpf:xdp?)
+probe.go:21:1: unknown directive //bpf:xpd; go2bpf -directives lists the ones there are
 ```
 
 | Directive                                         | Context                                                     | Generated attach method      |

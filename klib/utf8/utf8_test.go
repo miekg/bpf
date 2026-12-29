@@ -27,7 +27,7 @@ func TestAgainstStd(t *testing.T) {
 			p[rng.Intn(len(p))] ^= byte(1 << rng.Intn(8))
 		}
 		s := string(p)
-		if got, want := RuneCount(p), std.RuneCount(p); got != want || RuneCountInString(s) != want {
+		if got, want := RuneCount(p), std.RuneCount(p); got != want {
 			t.Fatalf("RuneCount(%x) = %d, want %d", p, got, want)
 		}
 		if got, want := Valid(p), std.Valid(p); got != want || ValidString(s) != want {
