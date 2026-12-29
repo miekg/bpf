@@ -44,18 +44,35 @@ var stdSource = map[string][]string{
 	"encoding/binary":  {"PutUvarint", "PutVarint"},
 	"encoding/hex":     {"Encode", "EncodedLen", "DecodedLen"},
 	"hash/adler32":     {"Checksum"},
+	"math/bits":        bitsFuncs(),
 	"slices":           {"BinarySearchFunc", "Compact", "Compare", "CompareFunc", "ContainsFunc", "EqualFunc", "IndexFunc", "IsSorted", "IsSortedFunc", "MaxFunc", "MinFunc"},
 	"sort":             {"Ints", "Search", "SearchInts"},
 	"strings":          {"ContainsFunc", "IndexFunc", "TrimLeftFunc"},
 	"time":             {"Duration.Abs", "Duration.Round", "Duration.Truncate"},
 	"unicode":          {"IsControl"},
 	"unicode/utf16":    {"DecodeRune", "EncodeRune", "IsSurrogate", "RuneLen"},
-	"unicode/utf8":     {"RuneLen", "ValidRune", "RuneStart", "EncodeRune", "DecodeRune", "DecodeRuneInString", "DecodeLastRune", "DecodeLastRuneInString", "FullRune", "FullRuneInString"},
+	"unicode/utf8":     {"RuneLen", "ValidRune", "RuneStart", "EncodeRune", "DecodeRune", "DecodeRuneInString", "DecodeLastRune", "DecodeLastRuneInString", "FullRune", "FullRuneInString", "RuneCountInString"},
 }
 
 // stdLoaded reports whether the package of this path is loaded with its
 // source, for the functions of it that are compiled from there.
 func stdLoaded(path string) bool { return len(stdSource[path]) > 0 }
+
+// bitsFuncs lists what is compiled of math/bits: each function for a uint
+// and for the four sizes, and those with a carry for a uint, 32 and 64
+// bits. The ReverseBytes functions are one instruction, and an intrinsic.
+func bitsFuncs() []string {
+	var names []string
+	for _, size := range []string{"", "8", "16", "32", "64"} {
+		for _, fn := range []string{"OnesCount", "Len", "LeadingZeros", "TrailingZeros", "RotateLeft", "Reverse"} {
+			names = append(names, fn+size)
+		}
+		if size != "8" && size != "16" {
+			names = append(names, "Add"+size, "Sub"+size, "Mul"+size)
+		}
+	}
+	return names
+}
 
 // fromSource reports whether fn is a function that is compiled from the
 // standard library's source: one that is listed, by its name or as

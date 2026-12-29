@@ -20,7 +20,7 @@ asm.Instructions (cilium/ebpf)   one stream per //bpf: program
 zbpf.go (//go:build !bpf)        instruction literals, Load(), Attach methods
 ```
 
-There is no C, clang or LLVM step, and no ELF file (`gobpf -elf` generates it though). The generated Go file holds
+There is no C, clang or LLVM step, and no ELF file. The generated Go file holds
 the instructions as Go literals and hands them to _cilium/ebpf_, which is loaded into the kernel.
 
 The compiler does very little analysis of its own. Go's SSA package has already turned the source into simple
@@ -47,7 +47,6 @@ for each. There is little optimisations. Most of the code is about producing som
 | `compiler/strrange.go`   | A range over a string: the call of `klib/lang` every round, and its iterator.                                                                                      |
 | `compiler/recover.go`    | `recover`: the panic state of a function, and the way back from a panic.                                                                                           |
 | `compiler/timer.go`      | `time.AfterFunc`: the kernel's timers, in a map the compiler makes.                                                                                                |
-| `compiler/bits.go`       | `math/bits`: counting bits, rotating, adding with a carry.                                                                                                         |
 | `compiler/kernel.go`     | `go2bpf -kernel`: Go declarations of kernel structs, from the kernel's BTF.                                                                                        |
 | `compiler/storage.go`    | Maps keyed by a kernel object: the storage helpers, and BTF from `go/types`.                                                                                       |
 | `compiler/closures.go`   | Function literals that use the variables around them.                                                                                                              |
@@ -55,10 +54,6 @@ for each. There is little optimisations. Most of the code is about producing som
 | `compiler/global.go`     | `//bpf:global` functions, which the kernel verifies on their own.                                                                                                  |
 | `compiler/maptypes.go`   | Queues and stacks, bloom filters, maps of maps, redirect maps.                                                                                                     |
 | `compiler/tailcall.go`   | Arrays of programs and the tail calls into them.                                                                                                                   |
-| `compiler/peephole.go`   | Removing loads from the frame of values a register still holds.                                                                                                    |
-| `compiler/copies.go`     | Removing moves between registers.                                                                                                                                  |
-| `compiler/elf.go`        | Writing the package as an ELF object file for other loaders.                                                                                                       |
-| `compiler/elfcore.go`    | What that file says about kernel structs and kernel functions.                                                                                                     |
 | `compiler/progs.go`      | Helpers of one kind of program: socket filters, sockops, iterators, sleepable programs.                                                                            |
 | `compiler/each.go`       | `range` over a map: the body as a function the kernel calls for every entry.                                                                                       |
 | `compiler/cmp.go`        | Package `cmp`, and the builtin `clear` on slices and maps.                                                                                                         |
@@ -277,47 +272,6 @@ so a second access to lower offsets needs no new check. Resizing the packet clea
 
 The cost of laziness: when an address _is_ needed as a value (passed to a function, say), `use` computes it on
 the spot.
-
-## Loads that were not needed
-
-Code is generated one SSA instruction at a time, and each fetches what it needs from the frame: the packet
-pointer for every access to the packet, the end of the packet for every bounds check, a value that was stored
-the instruction before. Often a register still has it.
-
-When the code of a function is complete, `emitter.forward` (`peephole.go`) goes over it once and follows, for
-every 8-byte slot of the frame, which registers hold its value and whether the value is a known number. A
-load of a slot into a register that already holds it is removed; a load of a slot that another register
-holds becomes a move, and a load of a known number becomes that number. It only ever looks at loads from the
-frame, so nothing else about the code changes.
-
-What is known is dropped wherever it could be wrong: for a register when it is written, for a slot when it
-is written through the frame pointer, and for everything at a call or a store through any other pointer,
-either of which can reach into the frame. At a label that is only jumped to from further up, what is known is
-what all of those jumps and the instruction before agree on; at a label that is jumped back to, at the start
-of a function and in the body of a map loop, nothing is.
-
-## Moves that were not needed
-
-The code generator computes a value in whichever register is free and then moves it to where it is to live,
-or moves a value to a scratch register only to use it there once. `emitter.copies` (`copies.go`) runs after
-`forward`, which itself turns loads into moves, and takes such moves out in two ways:
-
-- **Forward.** After `rA = rB`, while neither register changes, `rA` can be read as `rB`. If every reader of
-  `rA` up to the point where it is dead can be rewritten so, the move goes.
-- **Backward.** If `rH = rT` is the last use of `rT`, and `rT` was computed just before in a straight line of
-  code that does not touch `rH`, that code computes in `rH` to begin with.
-
-Both only rename registers within code that has no label and no jump in it, so the verifier sees the same
-values with the same relations between them. No register becomes a copy of another that was not one before,
-which matters: `third` and the search for a byte go out of their way to make a value the verifier does _not_
-link to its source. Whether a register is dead comes from a liveness analysis over the instructions of the
-function (`liveOut`), redone after every move that is taken out. `operandsOf` is the one place that says
-which registers an instruction reads and writes; a call reads R1 to R5 and writes R0 to R5 as far as these
-passes are concerned.
-
-Together the two passes take 7% of the instructions out of the test programs (a quarter of the loads from
-the frame, a fifth of the moves), and the verifier has 2 to 8% less to do. Run time is not measurably
-different. `GO2BPF_NOFORWARD=1` turns both off, to compare.
 
 ## Slices
 
@@ -724,8 +678,8 @@ the same name there; and `static`, which is `StaticCallee` with that applied, is
 where a call goes uses. From there on it is a call of a library function.
 
 Only what cannot be compiled as it stands is written again. `utf8.RuneCount` and `utf8.Valid` are loops
-the verifier does not follow, and use what the compiler does not have (a slice with three indices, `range`
-over a string), so `klib/utf8` has ones that go a byte at a time; `utf8.RuneLen`, `utf8.EncodeRune` and
+the verifier does not follow, and use what the compiler does not have (a slice with three indices), so
+`klib/utf8` has ones that are a `range` over the text; `utf8.RuneLen`, `utf8.EncodeRune` and
 `utf8.DecodeRune`, with its tables in package-level variables, are plain Go, and those
 are compiled from the standard library's own source: `stdSource` lists them, `libraries` loads
 the package itself with its source too, and `ours` takes of it the listed functions (`fromSource`), the
@@ -889,37 +843,6 @@ What the kernel calls is three instructions that call the Go function. `Stop` is
 makes the kernel forget what the timer calls, so `Stop` and `Reset` tell it again; that is why they need to
 know, at compile time, which function the timer is for.
 
-## Object Files
-
-`Result.ELF` (`elf.go`, `elfcore.go`) is the second way out of the compiler, next to `Generate`. Nothing in
-code generation knows about it: it takes the same `Program`s, with their symbolic references, `Relos`,
-`Funcs` and `Lines`, and spells out for a foreign loader what package `rt` otherwise does at load time.
-
-- **Code.** A program is marshalled whole, which resolves its jumps, and then cut at its `Funcs`. The
-  program's own function goes in the section named for its kind; the functions it calls go in `.text`. A
-  call becomes a relocation: against the `.text` section symbol with the callee's position in the
-  instruction for an ordinary function (this is how clang does it, and the only form cilium/ebpf takes),
-  against the function's own symbol for a `//bpf:global` one. The address of a map-loop body is a
-  relocation against `.text` too. libbpf insists on this split: it does not accept a call inside a program
-  section without one.
-- **Maps** are variables in `.maps` whose BTF type is a struct of pointers, libbpf's `__uint` and `__type`
-  convention (`mapDef`). The initial contents of a program array are relocations in `.rel.maps`.
-- **Variables.** A `LoadMapValue` on the data map becomes a relocation against `.data` with the offset in
-  the instruction.
-- **Kernel fields.** Each `rt.Relo` becomes a CO-RE record in `.BTF.ext`. The loader wants a local
-  description of the struct to match against the kernel's, so `core` collects the fields the programs use
-  and lays them out in an order and at offsets of its own; the instruction is patched to hold that made-up
-  offset, which the loader checks before it replaces it. What kind of type each field is comes from the
-  kernel's BTF when there is one at hand (`reduce`), else from the Go declaration (`fromGo`).
-- **Kernel functions** are undefined symbols with an extern `FUNC` in the `.ksyms` section of the BTF.
-- **Type information.** cilium/ebpf's `btf.Builder` writes the types. Its string table only has the names of
-  types, and `.BTF.ext` needs more strings (section names, file names, source lines, field paths), so those
-  are appended behind it afterwards and the header is patched.
-
-`TestELF` loads every test package and example from its object file with cilium/ebpf's ELF reader and runs
-the XDP programs both ways. libbpf is not a Go dependency, so that half is checked by hand with
-`bpftool prog loadall`.
-
 ## Kernel Structs
 
 A struct marked `//bpf:kernel task_struct` mirrors a few fields of a kernel type. The field offsets differ
@@ -996,10 +919,12 @@ real attachment (TC, cgroup, uprobe, perf event), and that the generated file ty
 **A helper.** Add a stub with a doc comment to `bpf/helpers.go`, and one line to `intrinsics` in `calls.go`.
 For a helper whose arguments are all scalars that line is `helper(asm.FnXxx)`. Add a use to a test package.
 
-**A standard library function.** If BPF has an instruction or helper with the same meaning, or it is a
-handful of instructions (`bits.go`) or a loop over a string that makes no new one (`strfuncs.go`), add it to
-`intrinsics` under its full name (`"math/bits.ReverseBytes16"`) with a function that emits the code. A
-function that gives back a part of its argument also goes in `partOfArg`.
+**A standard library function.** First try its own source: add its name to `stdSource` in `std.go` and a
+call to `internal/tests/stdsrc`. That is how all of `math/bits` but the `ReverseBytes` functions is there.
+If the verifier does not get through it, and BPF has an instruction or helper with the same meaning, or it is
+a loop over a string that makes no new one (`strfuncs.go`), add it to `intrinsics` under its full name
+(`"math/bits.ReverseBytes16"`) with a function that emits the code. A function that gives back a part of its
+argument also goes in `partOfArg`.
 
 **A program type.** Four places: the directive switch in `Compile` (program and attach type), the `Attach`
 method in `Generate`, a context type in `bpf/` if the kernel passes a new one, and the table in the manual.

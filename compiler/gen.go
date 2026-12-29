@@ -1342,11 +1342,6 @@ func (g *fgen) assign(dst, src ssa.Value) {
 
 func (g *fgen) run() {
 	f := g.f
-	start := len(g.e.insns)
-	defer func() { // once the code is all there
-		g.e.forward(start)
-		g.e.copies(start)
-	}()
 	defer g.clearFuncs() // behind the function, and behind the bodies of its map loops
 	g.prepare()
 	g.allocRegs()
